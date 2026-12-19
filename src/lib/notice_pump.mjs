@@ -17,7 +17,7 @@
 // notice (review r5 #1).
 // The claiming pauses when the last claim in flight ends with no claim in hand (nothing due, a
 // failed claim, a backoff, a throw), or at once when a delivery id comes back within the tick (a
-// re-offered row). With a `stamp` (a cheap local read, here the user-route watermark's mtime) it
+// re-offered row). With a `stamp` (a cheap local read, here the user-route watermark's stat key) it
 // resumes when the stamp has moved since the last claim began: a notice that falls due while a
 // send is in flight is claimed then, not when the tick ends. A re-offered row or a failing claim
 // does not move the stamp, so it cannot spin the tick. Without a `stamp` a pause lasts to the end

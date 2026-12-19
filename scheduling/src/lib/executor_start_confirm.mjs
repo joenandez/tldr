@@ -191,11 +191,6 @@ export async function runPreparedAdapterUntilStarted({
   recordAdapterIdentityEvidence,
   snapshotSidecarIds,
 }) {
-  if (adapter.name === "academy") {
-    process.stderr.write(
-      `[🪳 TEMP ACADEMY_RUNTIME] provider=${adapter.name} session_owner=${sessionAgent}\n`,
-    );
-  }
   const sidecarBefore = prepared.sidecar
     ? snapshotSidecarIds(prepared.sidecar, cwd)
     : [];

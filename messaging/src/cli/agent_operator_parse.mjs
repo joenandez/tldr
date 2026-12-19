@@ -46,3 +46,24 @@ export function parseOperatorFlags(args, parsed, fail) {
   readOperator(args, parsed, fail);
   readTimeout(args, parsed, fail);
 }
+
+/** Reads --work and --by off `args` onto `parsed`; `required` and `usage` are the agent parser's. */
+export function parseSupersede(args, parsed, { required, usage }) {
+  parsed.workId = required(args, "work");
+  parsed.byWorkId = required(args, "by");
+  if (parsed.workId === parsed.byWorkId)
+    usage("--by must name different work than --work", "supersede");
+}
+
+/** Reads --work, --body and the optional --key off `args` onto `parsed` (`agent nudge`); `tools` are the agent parser's. */
+export function parseNudge(
+  args,
+  parsed,
+  { requiredNonblank, takeFlag, usage },
+) {
+  parsed.workId = requiredNonblank(args, "work");
+  parsed.body = requiredNonblank(args, "body");
+  parsed.key = takeFlag(args, "key");
+  if (parsed.key !== undefined && parsed.key.trim().length === 0)
+    usage("--key must be nonblank", "nudge");
+}

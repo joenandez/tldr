@@ -8,14 +8,16 @@
 
 import { AgentCommandError } from './agent_commands.mjs';
 import { deriveSessionState, SESSION_LIST_LIMIT, sessionHandlesFor, sessionRow } from './agent_sessions.mjs';
-import { lookupAcademyAgent, prepareNewAgent } from './new_agent.mjs';
+import { prepareNewAgent } from './new_agent.mjs';
 import { tightbeamRecipeCommand } from './package_context.mjs';
+import { isProxySession, remoteLabel, remoteUsage, requireWireTarget, splitHost } from './remote_address.mjs';
+import { ACADEMY_NAME_RE, academyAgentAt, lookupAcademyAgent } from '../integrations/academy_directory.mjs';
 import { uniqueShortIds } from '../protocol/ids.mjs';
 
 const MIN_SESSION_PREFIX = 4;
-// Copied from Academy's agent-name rule (scripts/cli/core.mjs NAME_RE).
-const ACADEMY_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const shortId = (id) => String(id ?? '').slice(0, 8);
+// The most threads thread.list returns; the unrelated-session check reads them all.
+const THREAD_CHECK_LIMIT = 1000;
 
 // parseAgentCommand narrows this to the verb's own help.
 function usage(message) {
@@ -59,7 +61,22 @@ export function parseAgentAddress(value) {
   return null;
 }
 
+/**
+ * parseAgentAddress, plus `@<host>` on an enrolled machine (host.json under `stateRoot`): `session:<id>@<peer>`
+ * and `agent:<runtime>:<cwd>@<peer>` carry `host: {host_id}`; `@<own host>` is the local form.
+ */
+export function parseRecipient(value, { stateRoot } = {}) {
+  const split = typeof value === 'string' && stateRoot ? splitHost(value, stateRoot) : null;
+  if (!split) return parseAgentAddress(value);
+  const address = parseAgentAddress(split.base);
+  if (!split.host) return address;
+  if (address.kind !== 'session' && address.kind !== 'agent') remoteUsage(`${address.kind}: addresses cannot name a host; use session:<id>@<host> or agent:<runtime>:<cwd>@<host>`);
+  requireWireTarget(address);
+  return { ...address, host: split.host };
+}
+
 export function formatAddress(target) {
+  if (target.host) return remoteLabel(target);
   if (target.kind === 'session') return `session:${target.id}`;
   if (target.kind === 'agent') return `agent:${target.ref}`;
   if (target.kind === 'academy') return `academy:${target.name}`;
@@ -76,20 +93,28 @@ function debugLog(fields) {
   }
 }
 
-async function completeEndpointRows(client, payload) {
+// A new topic starts its own thread: where the folder is a named agent's home,
+// `--to academy:<name>` is the command that does that, so it comes first.
+const academyCommand = (verb, name) => `${tightbeamRecipeCommand()} agent ${verb} --to academy:${name} …`;
+
+// The folder (and so the named agent) is known only when the read is narrowed to one
+// (`authority_reference`); a prefix read spans folders, so no home can be named for it.
+async function completeEndpointRows(client, payload, verb) {
   const listed = await client.request('endpoint.list', { ...payload, limit: SESSION_LIST_LIMIT });
   if (listed.truncated) {
-    throw new AgentCommandError('session_list_truncated', `More than ${SESSION_LIST_LIMIT} sessions matched, so the address cannot be resolved exactly.`, {
-      details: { limit: SESSION_LIST_LIMIT, truncated: true },
-      next_action: `${tightbeamRecipeCommand()} agent sessions --runtime <runtime>`,
+    const academy = payload.authority_reference ? academyAgentAt(payload.authority_reference) : null;
+    debugLog({ event: 'agent_address.truncated', params: { verb }, result: { academy_agent: academy ?? null }, status: 'refused' });
+    throw new AgentCommandError('session_list_truncated', `More than ${SESSION_LIST_LIMIT} sessions matched, so the address cannot be resolved exactly.${academy ? ` Start a new thread with ${academy} instead.` : ''}`, {
+      details: { limit: SESSION_LIST_LIMIT, truncated: true, ...(academy ? { academy_agent: academy } : {}) },
+      next_action: [academy ? academyCommand(verb, academy) : null, `${tightbeamRecipeCommand()} agent sessions --runtime <runtime>`].filter(Boolean).join('\n'),
     });
   }
   return listed.endpoints ?? [];
 }
 
-async function completeEndpointList(client, payload) {
+async function completeEndpointList(client, payload, verb) {
   // A sessionless placeholder is not a session anyone can address.
-  return (await completeEndpointRows(client, payload)).filter((row) => typeof row.provider_session_id === 'string' && row.provider_session_id.length > 0);
+  return (await completeEndpointRows(client, payload, verb)).filter((row) => typeof row.provider_session_id === 'string' && row.provider_session_id.length > 0 && !isProxySession(row.provider_session_id, row.authority_name));
 }
 
 const isLive = (row) => deriveSessionState(row).state !== 'ended';
@@ -105,12 +130,17 @@ function sessionAmbiguous(address, rows, verb) {
   const handles = uniqueShortIds(rows.map((row) => row.provider_session_id));
   const commands = rows.map((row) => `${tightbeamRecipeCommand()} agent ${verb} --to session:${row.provider_session_id} …`);
   const lines = rows.map((row, index) => candidateLine(row, handles[index]));
-  return new AgentCommandError('session_ambiguous', [`${rows.length} ${label} match ${address}. Choose one:`, ...lines].join('\n'), {
+  // Sessions that all sit in one named agent's home: a new topic belongs in a new thread there.
+  const folders = new Set(rows.map((row) => row.authority_reference));
+  const academy = folders.size === 1 ? academyAgentAt(rows[0].authority_reference) : null;
+  debugLog({ event: 'agent_address.ambiguous', params: { verb, candidates: rows.length }, result: { academy_agent: academy ?? null }, status: 'refused' });
+  return new AgentCommandError('session_ambiguous', [`${rows.length} ${label} match ${address}. Choose one:`, ...lines, ...(academy ? [`For a new topic, start a new thread with ${academy}.`] : [])].join('\n'), {
     details: {
       address,
+      ...(academy ? { academy_agent: academy } : {}),
       candidates: rows.map((row, index) => ({ ...sessionRow(row), short_id: handles[index], command: commands[index] })),
     },
-    next_action: commands.join('\n'),
+    next_action: [...(academy ? [academyCommand(verb, academy)] : []), ...commands].join('\n'),
   });
 }
 
@@ -151,7 +181,7 @@ async function resolveSessionId(client, target, verb) {
 // exactly one live session resolves to it, as session:<id> would; several
 // are session_ambiguous with one command each; none is ended or not found.
 async function liveSessionInCwd(client, { address, runtime, cwd, verb }) {
-  const here = await completeEndpointList(client, { runtime, authority_reference: cwd });
+  const here = await completeEndpointList(client, { runtime, authority_reference: cwd }, verb);
   const live = here.filter(isLive);
   if (live.length === 1) return live[0];
   if (live.length > 1) throw sessionAmbiguous(address, live, verb);
@@ -175,6 +205,89 @@ async function resolveAgentRef(client, session, target, verb) {
   const row = (await completeEndpointList(client, { runtime, endpoint_id: resolved.endpoint_id })).find((candidate) => candidate.principal_id === resolved.principal_id);
   if (!row || !isLive(row)) throw sessionNotFound(address, `${tightbeamRecipeCommand()} agent sessions --cwd ${cwd}`);
   return row;
+}
+
+// Does the sender share a thread with this session? thread.list is the caller's own
+// read-only view; a thread's participants include every session in it, whether it
+// holds the thread's work or only received a message. Resume lineage counts: the
+// same provider session on a replacement endpoint is still the session.
+async function sharesThreadWith(client, session, row) {
+  const listed = await client.request('thread.list', {
+    principal_id: session.principal_id, endpoint_id: session.endpoint_id, process_generation: session.process_generation, all: true, limit: THREAD_CHECK_LIMIT,
+  });
+  const shared = (listed.threads ?? []).some((thread) => (thread.participants ?? []).some((participant) => participant.kind === 'session' && !participant.is_self
+    && (participant.endpoint_id === row.endpoint_id || (Boolean(row.provider_session_id) && participant.provider_session_id === row.provider_session_id))));
+  // A truncated list that does not show the session proves nothing either way.
+  return shared || listed.truncated !== true ? shared : null;
+}
+
+const unrelatedParams = ({ verb }, row) => ({ verb, session: shortId(row.provider_session_id) });
+
+// Only `request` and `send` are checked, `send --no-reply` included (the incident was one).
+// `delegate` and `transfer` move work the sender already holds; `send --thread` never resolves an address.
+const unrelatedApplies = (ctx, row) => (ctx.verb === 'send' || ctx.verb === 'request') && row.endpoint_id !== ctx.session.endpoint_id;
+
+// true: shares a thread; false: shares none; null: could not be told (never blocks the send).
+async function threadsShared(ctx, row) {
+  const params = unrelatedParams(ctx, row);
+  let shared = null;
+  try {
+    shared = await sharesThreadWith(ctx.client, ctx.session, row);
+  } catch (error) {
+    ctx.log({ event: 'agent_address.unrelated', params, result: { code: error?.code ?? 'error', message: error?.message }, status: 'unchecked' });
+    return null;
+  }
+  if (shared !== false) ctx.log({ event: 'agent_address.unrelated', params, result: { shared }, status: shared ? 'shared' : 'unchecked' });
+  return shared;
+}
+
+// Siblings (acad-48 T2): sessions that hold open work under one parent work, or a parent and the session
+// holding its child work, are not unrelated; the daemon answers from the work they hold. true/false is the
+// daemon's verdict; null (a read that failed) never blocks, like an unreadable thread list.
+async function siblingOfCaller(ctx, row) {
+  const params = unrelatedParams(ctx, row);
+  const { client, session } = ctx;
+  try {
+    const answer = await client.request('work.sibling_check', {
+      principal_id: session.principal_id, endpoint_id: session.endpoint_id, process_generation: session.process_generation, target_endpoint_id: row.endpoint_id,
+    });
+    if (answer.sibling === true) ctx.log({ event: 'agent_address.unrelated', params, result: { parent_work_id: answer.parent_work_id ?? null }, status: 'sibling' });
+    return answer.sibling === true;
+  } catch (error) {
+    // A daemon that predates the op cannot name siblings: not a sibling, so the guard still applies.
+    const legacy = ['unknown_operation', 'unsupported_operation'].includes(error?.code) || /unknown operation: work\.sibling_check/.test(error?.message ?? '');
+    ctx.log({ event: 'agent_address.unrelated', params, result: { code: error?.code ?? 'error', message: error?.message }, status: legacy ? 'unsupported' : 'unchecked' });
+    return legacy ? false : null;
+  }
+}
+
+/**
+ * New messages start new threads. `request` and `send` addressed to a session the
+ * sender shares no thread with are refused when it sits in a named agent's home
+ * (`unrelated_session`, next action `--to academy:<name>`), and delivered with a warning in
+ * any other folder. A check that cannot be made (no agent directory, a daemon read that
+ * fails) never blocks the message.
+ * @param {{client: {request: Function}, session: object, verb: string, log: Function}} ctx
+ * @returns {Promise<string|null>} the warning text, or null when there is none
+ */
+async function checkUnrelatedSession(ctx, row) {
+  if (!unrelatedApplies(ctx, row) || (await threadsShared(ctx, row)) !== false) return null;
+  const params = unrelatedParams(ctx, row);
+  const academy = academyAgentAt(row.authority_reference);
+  if (academy === undefined) ctx.log({ event: 'agent_address.unrelated', params, result: { reason: 'academy_list_unavailable' }, status: 'unchecked' });
+  // Only where the guard would refuse (an Academy home) is a sibling exempt; any other folder is exactly as before.
+  if (academy === undefined || (typeof academy === 'string' && (await siblingOfCaller(ctx, row)) !== false)) return null;
+  const handle = shortId(row.provider_session_id);
+  const folder = row.authority_reference ?? 'unknown cwd';
+  if (academy === null) {
+    ctx.log({ event: 'agent_address.unrelated', params, result: { cwd: folder }, status: 'warned' });
+    return `Session ${handle} (${folder}) shares no thread with you, so this message reaches whatever it is doing. A new topic should start its own thread: ${tightbeamRecipeCommand()} agent ${ctx.verb} --to new:${row.runtime}:${folder} …`;
+  }
+  ctx.log({ event: 'agent_address.unrelated', params, result: { academy_agent: academy }, status: 'refused' });
+  throw new AgentCommandError('unrelated_session', `Session ${handle} is in ${academy}'s Academy home and shares no thread with you. A new topic starts a new thread with ${academy}; to continue a thread you are already in, use send --thread <handle>.`, {
+    details: { academy_agent: academy, session: { ...sessionRow(row), short_id: handle } },
+    next_action: academyCommand(ctx.verb, academy),
+  });
 }
 
 const CONFIRMATION_WARNINGS = {
@@ -237,16 +350,18 @@ export async function routedRecipient(client, resolved, committed, { log = debug
  * Resolves a `session:` or `agent:` address to exactly one open endpoint.
  * @returns {Promise<{principal_id: string, endpoint_id: string, resolved: {session_id: string, runtime: string|null, cwd: string|null, state: string}}>}
  */
-export async function resolveAgentAddress(client, session, target, { verb, log = debugLog, replay = null } = {}) {
+export async function resolveAgentAddress(client, session, target, { verb, log = debugLog, replay = null, beforeWrite = null } = {}) {
   const started = Date.now();
   const params = { form: target.kind, verb };
   try {
-    if (target.kind === 'academy') return await prepareNewAgent(client, session, lookupAcademyAgent(target.name, { log }), { log, replay, academyAgentName: target.name });
-    if (target.kind === 'new') return await prepareNewAgent(client, session, target, { log, replay });
+    if (target.kind === 'academy') return await prepareNewAgent(client, session, lookupAcademyAgent(target.name, { log }), { log, replay, academyAgentName: target.name, beforeWrite });
+    if (target.kind === 'new') return await prepareNewAgent(client, session, target, { log, replay, beforeWrite });
     const row = target.kind === 'session' ? await resolveSessionId(client, target, verb) : await resolveAgentRef(client, session, target, verb);
     const { state } = deriveSessionState(row);
     log({ event: 'agent_address.resolve', params, result: { session: shortId(row.provider_session_id), state, candidates: 1 }, status: 'resolved', latency_ms: Date.now() - started });
+    const unrelatedWarning = await checkUnrelatedSession({ client, session, verb, log }, row);
     return {
+      ...(unrelatedWarning ? { unrelated_warning: unrelatedWarning } : {}),
       principal_id: row.principal_id,
       endpoint_id: row.endpoint_id,
       resolved: { session_id: row.provider_session_id, runtime: row.runtime ?? null, cwd: row.authority_reference ?? null, state },

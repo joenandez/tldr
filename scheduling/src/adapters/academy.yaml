@@ -23,6 +23,29 @@ session_id:
     parse: jsonl
     path: $.session_id
 
+# `academy run` does work before the runtime prints its session id: an owner heartbeat's Beads and
+# follow-up checks took up to 77 s on 2026-11-27, then the launch chain 7-41 s. Under load that missed
+# Helm's 90 s managed default and the run was killed. 300 s still catches a hung launch.
+timeouts:
+  startup_sec: 300
+
+# This provider launches another runtime. Core reads these facts generically.
+delegates:
+  config_key: academy_runtime # provider_config key that names the delegated runtime
+  default: claude
+  runtimes: [claude, codex, copilot]
+  required_config: academy_agent # provider_config field that names the agent to run
+  # Strict option specs for runtimes that need their own; other runtimes use their direct specs.
+  runtime_options:
+    copilot:
+      permission_mode:
+        required: true
+        error_slug: permission
+        values: [approve-all, approve-reads, deny-all]
+        argv: [--permission-mode, "{value}"]
+
+# Variants select the runtime with --runtime-once: a scheduled run must never
+# persist it into the home or re-register the agent's jobs (`--agent` does both).
 variants:
   claude:
     command:
@@ -52,7 +75,7 @@ variants:
           academy,
           run,
           "{{provider_config.academy_agent}}",
-          --agent,
+          --runtime-once,
           codex,
           --,
           exec,
@@ -74,7 +97,7 @@ variants:
           academy,
           run,
           "{{provider_config.academy_agent}}",
-          --agent,
+          --runtime-once,
           copilot,
           --,
           --output-format,

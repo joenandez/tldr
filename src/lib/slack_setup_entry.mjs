@@ -15,7 +15,7 @@ import { createTightbeamSlackChannel } from "./tightbeam_slack_channel.mjs";
 
 const OPERATIONS = new Set(["setup", "status", "repair", "configure"]);
 const usage =
-  "tldr-agents setup|status|repair|configure --channel slack [--agents <names> | --agents-json <file|-> (rows of {name,cwd,runtime,command})]";
+  "tldr-agents setup|status|repair|configure --channel slack [--agents <names> | --agents-json <file|-> (rows of {name,cwd}, plus runtime for standalone agents)]";
 
 const refuse = (code, message) => ({
   ok: false,

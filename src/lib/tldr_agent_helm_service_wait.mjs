@@ -61,3 +61,39 @@ export async function waitForHelmLaunchdServices({
     }
   }
 }
+
+export const HELM_ACTIVE_RUNS_WAIT_MS = 10 * 60_000;
+export const HELM_ACTIVE_RUNS_RETRY_MS = 15_000;
+
+// Helm refuses while runs it launched are live, and on a busy host heartbeats start every few
+// minutes, so one try keeps losing. A refusal changes nothing: wait and retry to a deadline (ac-8xmoh).
+const ACTIVE_RUNS = "active_runs_in_progress";
+const mayWaitForRuns = (error, waited) =>
+  error.refusal_code === ACTIVE_RUNS &&
+  waited + HELM_ACTIVE_RUNS_RETRY_MS <= HELM_ACTIVE_RUNS_WAIT_MS;
+
+function withWait(error, attempt, waited) {
+  if (error.refusal_code === ACTIVE_RUNS && attempt > 1) {
+    error.message += ` (still refused after waiting ${waited} ms)`;
+  }
+  return error;
+}
+
+export async function retryHelmActiveRunsRefusal({ run, now, sleep, log }) {
+  const started = now();
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      const waited = now() - started;
+      if (!mayWaitForRuns(error, waited))
+        throw withWait(error, attempt, waited);
+      log("warn", "helm_service_update_waiting_for_runs", {
+        attempt,
+        retry_in_ms: HELM_ACTIVE_RUNS_RETRY_MS,
+        remaining_ms: HELM_ACTIVE_RUNS_WAIT_MS - waited,
+      });
+      await sleep(HELM_ACTIVE_RUNS_RETRY_MS);
+    }
+  }
+}

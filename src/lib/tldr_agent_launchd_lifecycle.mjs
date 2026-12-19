@@ -59,17 +59,6 @@ export function createTldrAgentInstallLifecycle({
     }
     return result;
   }
-  async function blockDaemonStart(reason) {
-    if (typeof desiredState?.set !== "function") return null;
-    const state = await desiredState.set({
-      mode: "disabled",
-      reason,
-    });
-    if (state?.allowed_to_start !== false) {
-      throw new Error("tldr; desired state did not block daemon start");
-    }
-    return state;
-  }
   async function removeOwnedState(action, daemon) {
     const cleanup = await cleanupOwnedState?.();
     if (cleanup?.cleaned !== true) {
@@ -106,8 +95,29 @@ export function createTldrAgentInstallLifecycle({
     }
     return stopped;
   }
+  // tldr-9: a failed step must not leave a previously running job booted out
+  // (reload()/quiesce can throw after bootout). KeepAlive takes it from here.
+  // A quiesce timeout means launchd is still draining a bootout: wait it out
+  // through reload() (past launchd's 20 s SIGKILL), then bootstrap.
+  async function restoreLoaded(error) {
+    try {
+      const timedOut = [error, error?.cause].some(
+        (item) => item?.code === "DAEMON_QUIESCE_TIMEOUT",
+      );
+      if (timedOut && typeof launchd.reload === "function") {
+        await launchd.reload();
+      } else if (launchd.status?.()?.loaded !== true) {
+        await launchd.load?.();
+      }
+    } catch (loadError) {
+      error.restore_load_error = loadError;
+    }
+  }
+  // tldr-9: a failed readiness check leaves desired_state live and the job
+  // loaded. It used to disable and unload the daemon, and nothing turned it
+  // back on (Slack, email, tasks down 16.5 h). A caller that swaps files must
+  // quiesce() first; reload() and bootout quiesce on their own.
   async function verifiedDaemon(startDaemon) {
-    let primaryError = null;
     try {
       const observation = await startDaemon();
       if (typeof verifyDaemon !== "function") return observation;
@@ -118,46 +128,28 @@ export function createTldrAgentInstallLifecycle({
         throw new Error("tldr; daemon did not become ready");
       }
       return launchd.status();
-    } catch (error) {
-      primaryError = error;
+    } catch (cause) {
+      const error = new Error("tldr; daemon readiness check failed", {
+        cause,
+      });
+      await restoreLoaded(error);
+      throw error;
     }
-    const cleanupErrors = [];
-    try {
-      await blockDaemonStart("tldr_agent_readiness_failed");
-    } catch (error) {
-      cleanupErrors.push(error);
-    }
-    try {
-      const requestedStop = await launchd.unload();
-      const stopped =
-        typeof launchd.waitForUnloaded === "function"
-          ? await launchd.waitForUnloaded(requestedStop)
-          : requestedStop;
-      if (stopped?.loaded || stopped?.running || stopped?.previous_running) {
-        cleanupErrors.push(
-          lifecycleError(
-            "DAEMON_QUIESCE_TIMEOUT",
-            "tldr; failed daemon did not quiesce before rollback",
-          ),
-        );
-      }
-    } catch (error) {
-      cleanupErrors.push(error);
-    }
-    const error = new Error("tldr; daemon readiness check failed", {
-      cause: primaryError || cleanupErrors[0],
-    });
-    if (cleanupErrors.length > 0) error.cleanup_errors = cleanupErrors;
-    throw error;
   }
   return Object.freeze({
     async install() {
       const hookReport = await hooks("install");
       await ensureReadBoundary();
-      await prepareLifecycleState?.({
-        action: "install",
-        quiesce: () => quiesceDaemon("lifecycle migration"),
-      });
+      const wasLoaded = launchd.status?.()?.loaded === true;
+      try {
+        await prepareLifecycleState?.({
+          action: "install",
+          quiesce: () => quiesceDaemon("lifecycle migration"),
+        });
+      } catch (error) {
+        if (wasLoaded) await restoreLoaded(error);
+        throw error;
+      }
       const desired = await allowDaemonStart("tldr_agent_install");
       const daemon = await verifiedDaemon(() =>
         typeof launchd.converge === "function"
@@ -174,9 +166,18 @@ export function createTldrAgentInstallLifecycle({
     },
     async prepareUpdate() {
       const hookReport = await hooks("install");
-      await quiesceDaemon("update");
-      const lifecycle = await prepareLifecycleState?.({ action: "update" });
-      return Object.freeze({ hookReport, lifecycle });
+      const wasLoaded = launchd.status?.()?.loaded === true;
+      try {
+        await quiesceDaemon("update");
+        const lifecycle = await prepareLifecycleState?.({ action: "update" });
+        return Object.freeze({ hookReport, lifecycle });
+      } catch (error) {
+        if (wasLoaded) await restoreLoaded(error);
+        throw error;
+      }
+    },
+    async quiesce() {
+      return quiesceDaemon("rollback");
     },
     async activatePreparedUpdate(prepared) {
       if (!prepared || !Array.isArray(prepared.hookReport)) {

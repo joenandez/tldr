@@ -11,6 +11,10 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { daemonLockPid } from "../../messaging/src/cli/bootstrap.mjs";
+import {
+  launchdApplies,
+  removeDaemonLaunchdJob,
+} from "../../messaging/src/cli/daemon_launchd.mjs";
 import { isProcessAlive } from "./process_liveness.mjs";
 import { defaultStateRoot } from "./state_root_layout.mjs";
 
@@ -80,6 +84,7 @@ export function createProductStateRemoval({
   sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
   stopTimeoutMs = TIGHTBEAM_STOP_TIMEOUT_MS,
   userHome = homedir(),
+  daemonJob = { applies: launchdApplies, remove: removeDaemonLaunchdJob },
 }) {
   // Removal order: messaging, then tasks, then the lifecycle (agent) root
   // that holds the running runtime.
@@ -179,8 +184,27 @@ export function createProductStateRemoval({
     return String(listed?.stdout || "").includes("tightbeam-daemon");
   }
 
+  // The real root's daemon may run as a launchd job (ac-jfv.254): boot it out first, which also
+  // stops its daemon, so nothing is left loaded once the root is gone.
+  function bootOutDaemonJob(root) {
+    if (!daemonJob.applies(root)) return;
+    const job = daemonJob.remove({ run: commandRunner });
+    if (!job.removed && job.reason !== "not_loaded") {
+      throw removalError(
+        "tightbeam_launchd_job_still_loaded",
+        "Tightbeam launchd job is still loaded after uninstall",
+        { reason: job.reason, status: job.status ?? null },
+      );
+    }
+    logRemoval("info", "product_removal_step", {
+      component: "tightbeam_launchd_job",
+      result: job.removed ? "removed" : job.reason,
+    });
+  }
+
   async function stopTightbeamDaemon() {
     const root = roots.tightbeam;
+    bootOutDaemonJob(root);
     const pid = readLockPid(root);
     if (!pid || !isAlive(pid) || !isTightbeamDaemon(pid)) {
       logRemoval("info", "product_removal_step", {

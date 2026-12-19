@@ -8,6 +8,8 @@
 
 import { execFile as nodeExecFile } from 'node:child_process';
 
+import { isProxySession } from './remote_address.mjs';
+import { oneLine, requestOf, withHeldWork } from './session_request.mjs';
 import { shortId as protocolShortId, uniqueShortIds } from '../protocol/ids.mjs';
 
 export const SESSION_STATES = Object.freeze(['busy', 'idle', 'stopped', 'ended', 'unknown']);
@@ -76,6 +78,7 @@ export function sessionRow(endpoint, { callerEndpointId = null, callerCwd = null
     created_at: endpoint.created_at,
     tachyon_armed: endpoint.tachyon_armed === true,
     ...ownerFacts(endpoint, state),
+    ...(Array.isArray(endpoint.held_work) ? { request: requestOf(endpoint) } : {}),
     is_self: isSelf,
     you: isSelf,
     group: callerCwd !== null && cwd === callerCwd ? 'this_folder' : 'elsewhere',
@@ -125,6 +128,14 @@ async function branchesByCwd(cwds, readBranch) {
   return branches;
 }
 
+// The endpoint.list read: --all is the 200 most recently active, else live or active in the last day.
+function listPayload(filters, showEnded, now) {
+  const window = filters.all === true
+    ? { order_by: 'updated_at', limit: SESSION_ALL_LIMIT }
+    : { active_after: new Date(now - RECENT_WINDOW_MS).toISOString(), order_by: 'updated_at', limit: SESSION_LIST_LIMIT };
+  return { include_closed: showEnded, ...window, ...(filters.runtime ? { runtime: filters.runtime } : {}) };
+}
+
 // The caller's facts for the listing; empty when the caller is not an agent session.
 function callerView(session) {
   if (!session) return { endpointId: null, cwd: null, ids: [], you: null };
@@ -137,6 +148,17 @@ function callerView(session) {
   };
 }
 
+function listCandidates(endpoints, { filters, showEnded, callerCwd }) {
+  const wantedCwd = filters.cwd ?? null;
+  return endpoints
+    .filter((endpoint) => typeof endpoint.provider_session_id === 'string' && endpoint.provider_session_id.length > 0 && !isProxySession(endpoint.provider_session_id, endpoint.authority_name))
+    .map((endpoint) => ({ endpoint, derived: deriveSessionState(endpoint) }))
+    .filter(({ derived }) => showEnded || derived.state !== 'ended')
+    .filter(({ derived }) => !filters.state || derived.state === filters.state)
+    .filter(({ endpoint }) => wantedCwd === null || endpoint.authority_reference === wantedCwd)
+    .filter(({ endpoint }) => !filters.here || (callerCwd !== null && endpoint.authority_reference === callerCwd));
+}
+
 /**
  * Lists the caller's sessions that are live or were active in the last 24
  * hours; with `all`, the 200 most recently active, ended ones included.
@@ -146,29 +168,24 @@ function callerView(session) {
  * @returns {Promise<{outcome: 'committed', complete: boolean, truncated: boolean, count: number, you: object|null, here_cwd: string|null, sessions: object[], rendered: string}>}
  */
 export async function listAgentSessions(client, session, filters = {}, { readBranch = readGitBranch, now = Date.now(), log = debugLog } = {}) {
+  // --agent (tldr-27) has its own view; imported lazily because that module reuses sessionRow from this one.
+  if (filters.agent) return (await import('./agent_sessions_agent.mjs')).listOneAgent(client, { session, filters, now, log });
   const started = Date.now();
   const showEnded = filters.all === true || filters.state === 'ended';
-  const window = filters.all === true
-    ? { order_by: 'updated_at', limit: SESSION_ALL_LIMIT }
-    : { active_after: new Date(now - RECENT_WINDOW_MS).toISOString(), order_by: 'updated_at', limit: SESSION_LIST_LIMIT };
-  const payload = { include_closed: showEnded, ...window, ...(filters.runtime ? { runtime: filters.runtime } : {}) };
+  const payload = listPayload(filters, showEnded, now);
   const listed = await client.request('endpoint.list', payload);
   const truncated = listed.truncated === true;
 
   const caller = callerView(session);
   const callerCwd = caller.cwd;
-  const wantedCwd = filters.cwd ?? null;
-  const candidates = (listed.endpoints ?? [])
-    .filter((endpoint) => typeof endpoint.provider_session_id === 'string' && endpoint.provider_session_id.length > 0)
-    .map((endpoint) => ({ endpoint, derived: deriveSessionState(endpoint) }))
-    .filter(({ derived }) => showEnded || derived.state !== 'ended')
-    .filter(({ derived }) => !filters.state || derived.state === filters.state)
-    .filter(({ endpoint }) => wantedCwd === null || endpoint.authority_reference === wantedCwd)
-    .filter(({ endpoint }) => !filters.here || (callerCwd !== null && endpoint.authority_reference === callerCwd));
+  const candidates = listCandidates(listed.endpoints ?? [], { filters, showEnded, callerCwd });
 
   const branches = await branchesByCwd(new Set(candidates.map(({ endpoint }) => endpoint.authority_reference).filter(Boolean)), readBranch);
-  const rows = candidates
-    .map(({ endpoint }) => sessionRow(endpoint, { callerEndpointId: caller.endpointId, callerCwd, branch: branches.get(endpoint.authority_reference) ?? null }))
+  // Requests for running sessions first: they get one row each; stopped ones collapse by folder.
+  const running = ({ derived }) => derived.state === 'busy' || derived.state === 'idle';
+  const enriched = await withHeldWork(client, [...candidates.filter(running), ...candidates.filter((c) => !running(c))].map(({ endpoint }) => endpoint), log);
+  const rows = enriched
+    .map((endpoint) => sessionRow(endpoint, { callerEndpointId: caller.endpointId, callerCwd, branch: branches.get(endpoint.authority_reference) ?? null }))
     .sort((a, b) => (a.group === b.group ? byNewestActivity(a, b) : a.group === 'this_folder' ? -1 : 1));
   // The header names the caller beside the rows, so its id is in the set too.
   const handles = uniqueShortIds([...rows.map((row) => row.session_id), ...caller.ids]);
@@ -271,7 +288,8 @@ function age(iso, now) {
 
 function rowLine(row, now) {
   const state = row.state === 'stopped' ? 'stopped · resumable' : row.state;
-  const parts = [`${row.short_id}${row.you ? ' (you)' : ''}`, row.runtime, row.mode, state, row.cwd, row.branch, `active ${age(row.last_active_at, now)}`];
+  const on = row.request ? `on ${oneLine(row.request.beads_id ?? row.request.title ?? row.request.work_id, 60)}` : null;
+  const parts = [`${row.short_id}${row.you ? ' (you)' : ''}`, row.runtime, row.mode, state, row.cwd, row.branch, on, `active ${age(row.last_active_at, now)}`];
   return `  ${parts.filter(Boolean).join(' · ')}`;
 }
 

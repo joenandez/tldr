@@ -24,8 +24,13 @@ export const applicationReregisterOp = {
     const secret = generateAppSecret();
     context.db.prepare('UPDATE applications SET secret_hash = ? WHERE id = ?').run(hashSecret(secret), application.id);
     // Already-open connections lose authority with the old secret; the push
-    // path never re-checks a credential, so drop the app's host subscriptions.
+    // path never re-checks a credential, so drop the app's host and endpoint subscriptions.
     context.eventBus?.unsubscribeHost(application.id);
+    context.eventBus?.refreshEndpointSubscribersForApp(application.id, {
+      grant: null,
+      logger: context.logger,
+      reason: 'credential_replaced',
+    });
 
     return {
       result: {

@@ -47,6 +47,13 @@ export function mergeJobDefinition(existing, input) {
   ) {
     merged.schedule = input.schedule;
   }
+  // A new check replaces the old one: its env must not inherit stale keys.
+  if (isPlainRecord(input.schedule?.next_work_check)) {
+    merged.schedule = {
+      ...merged.schedule,
+      next_work_check: input.schedule.next_work_check,
+    };
+  }
   if (
     isPlainRecord(input.process) &&
     input.process.command &&
@@ -75,6 +82,13 @@ export function isOperatorPaused(state) {
 export const isHeldJobPaused = (job) =>
   job.schedule?.type !== "once" && isOperatorPaused(job.state);
 
+// What identifies a schedule position. next_work_check only advises next-due: adding,
+// changing or (on jobs stored before the field) lacking it must not read as a new schedule.
+export const scheduleSignature = (schedule) => {
+  const { next_work_check: _check, ...position } = schedule || {};
+  return stableStringify(position);
+};
+
 const isOnce = (schedule) => JSON.parse(schedule || "null")?.type === "once";
 
 // Fired wins (fgp.66/.67): a run that fired a once-slot leaves a job whose current schedule is still once fired
@@ -89,7 +103,7 @@ export function settleFiredOnceRun(
 ) {
   if (!runSlot || !isOnce(runSchedule)) return false;
   if (job.schedule?.type !== "once") return true;
-  if (runSchedule !== stableStringify(job.schedule))
+  if (runSchedule !== scheduleSignature(job.schedule))
     process.stderr.write(
       `[helm held] ${JSON.stringify({ event: "finalize.rearm_dropped", status: "warn", job: job.id, slot: runSlot, path, guidance: "re-arm with tasks schedule --replace after the run ends" })}\n`,
     );
@@ -106,7 +120,7 @@ export const staleOncePatch = (
 ) =>
   !runSlot &&
   isOnce(runSchedule) &&
-  runSchedule !== stableStringify(job.schedule);
+  runSchedule !== scheduleSignature(job.schedule);
 
 // Re-registering a job redefines it; it does not reset what has happened to
 // it. Run history and an operator pause carry over. The schedule position
@@ -124,7 +138,7 @@ export function carryRuntimeState(
   const paused = isOperatorPaused(prior);
   const exhausted = prior.enabled === false && !paused;
   const sameSchedule =
-    stableStringify(existing.schedule) === stableStringify(next.schedule);
+    scheduleSignature(existing.schedule) === scheduleSignature(next.schedule);
   const state = { ...next.state, ...prior };
   // --replace re-arms a fired one-off (re-registering it means "run it
   // again"). --merge is idempotent: the same definition leaves it fired.

@@ -9,7 +9,7 @@
 // Decisions made where the docs are silent (reported per ws-10 brief):
 //
 // 1. Exported/imported tables: every table in schema.mjs EXCEPT those
-//    named in NON_EXPORTED_TABLES below, which records WHY each one stays
+//    named in NON_EXPORTED_TABLES (non_exported_tables.mjs), which records WHY each one stays
 //    behind. The split is no longer maintained by hand alone:
 //    findExportAllowlistDrift() compares this module against what the live
 //    database reports (PRAGMA table_list / PRAGMA table_info), and
@@ -55,26 +55,13 @@
 //    all).
 
 import { createHash } from 'node:crypto';
+import { compactImportedDeltas } from './conversation_events.mjs';
 import { validateStoredChannelRouteDescriptor } from './channel_route_contract.mjs';
 import { invalidAcademyField } from './copilot_wake.mjs';
 import { ownerProcessTupleIsAbsent, ownerProcessTupleIssue, sameOwnerProcessTuple } from './owner_process_contract.mjs';
+import { NON_EXPORTED_TABLES } from './non_exported_tables.mjs';
 
-// The tables a state movement deliberately leaves behind, each with the
-// reason it stays: the OTHER half of the export allowlist. A table in neither
-// this set nor TABLE_ORDER is an omission nobody decided, and
-// findExportAllowlistDrift() (below) refuses to let it pass as one. Listing a
-// new table here is a recorded decision with a name; forgetting it is not.
-export const NON_EXPORTED_TABLES = Object.freeze({
-  claims:
-    'bounded dispatch/resume leases held by one specific live client process; a lease has no meaning once replayed into a different daemon, and re-claiming is exactly what a resumed consumer does anyway',
-  schema_migrations: "this daemon's own forward-migration bookkeeping for THIS state root, not migrated application content; the target root records its own",
-  endpoint_host_bindings:
-    'append-only host.message.lookup visibility history, rebuilt from endpoints.host_name by its triggers and the start-up backfill (src/daemon/performance_indexes.mjs); a moved state root keeps only each endpoint\'s current host',
-  thread_owner_dirty: 'in-transaction marker of conversations whose owners await settling (ops/thread_owners.mjs); always empty outside a transaction',
-  import_manifests:
-    "the target root's own import provenance and idempotency ledger; carrying a source root's manifests would make the target claim imports it never applied",
-  holder_stall_watermark: "this root's stalled-holder catch-all install line (ac-4p2j0), not application content",
-});
+export { NON_EXPORTED_TABLES };
 
 // Insertion order matters: every REFERENCES target must be inserted
 // before the row(s) that reference it (PRAGMA foreign_keys = ON). The
@@ -103,6 +90,8 @@ export const TABLE_ORDER = Object.freeze([
   'scheduled_wakes',
   // References applications + obligations, so it follows both.
   'lifecycle_commands',
+  // References applications + two roots, so it follows both (schema 33).
+  'work_supersessions',
   'deliveries',
   'message_effects',
   'handoff_watches',
@@ -305,6 +294,8 @@ export const TABLE_COLUMNS = Object.freeze({
   // Schema 10 bounded Stop-block escape evidence: one row per blocked root
   // (work left open AND made visible, plus the anti-wedge counter).
   root_attention: ['root_obligation_id', 'stop_block_count', 'attention_source', 'first_marked_at', 'last_block_at', 'updated_at'],
+  // Schema 33: the operator's old-work to new-work links (supersession.mjs).
+  work_supersessions: ['old_root_id', 'new_root_id', 'app_id', 'source', 'operator', 'requester_principal_id', 'requester_endpoint_id', 'created_at'],
   // Schema 30: `delegate --at` and Stop-cap wakes, with their fire / 1 h re-wake / notice state.
   scheduled_wakes: ['wake_id', 'attempt_id', 'endpoint_id', 'reason', 'wake_at', 'fired_at', 'rewake_at', 'notified_at', 'cancelled_at'],
   handoff_watches: [
@@ -466,6 +457,7 @@ const TABLE_SORT_KEY = Object.freeze({
   root_attention: (r) => r.root_obligation_id,
   scheduled_wakes: (r) => r.wake_id,
   lifecycle_commands: (r) => r.id,
+  work_supersessions: (r) => r.old_root_id,
   resume_requests: (r) => r.id,
   reply_bindings: (r) => r.id,
   reply_binding_tokens: (r) => r.token_digest,
@@ -830,6 +822,8 @@ function scopeToApp(all, appId) {
     // A wake rides its attempt the same way; its holder endpoint must be in scope too.
     scheduled_wakes: all.scheduled_wakes.filter((w) => includedObligationIds.has(w.attempt_id) && includedEndpointIds.has(w.endpoint_id)),
     lifecycle_commands: lifecycleCommands,
+    // A link belongs to the app that made it and travels only with both roots.
+    work_supersessions: all.work_supersessions.filter((l) => l.app_id === appId && includedObligationIds.has(l.old_root_id) && includedObligationIds.has(l.new_root_id)),
     message_effects: messageEffects,
     handoff_watches: handoffWatches,
     resume_requests: all.resume_requests.filter((r) => includedResumeRequestIds.has(r.id)),
@@ -1390,6 +1384,8 @@ export function insertRecords(db, records) {
   }
   const restoreAckDelivery = db.prepare('UPDATE obligations SET ack_delivery_id = ? WHERE id = ?');
   for (const deferred of deferredAckDeliveries) restoreAckDelivery.run(deferred.delivery_id, deferred.obligation_id);
+
+  compactImportedDeltas(db, records.messages); // imported messages bypass insertMessage
 
   return { defaultedColumns };
 }

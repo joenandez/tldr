@@ -96,10 +96,11 @@ import { authorityIsAllowed, isUniqueConstraintError } from './authority_scope.m
 import { pushLiveDeliveryEvents, refreshWatermarkForAdoptedSession } from './message_shared.mjs';
 import { publishPresentation } from './listener_operations.mjs';
 import { discloseReplacement } from './replacement_disclosure.mjs';
-import { assertObservedDead, availabilityTakeoverReplay, expandStoredRuntimeIds, restampExitedOwnerOnTakeoverReplay, runtimeContract, runtimeIdEquals } from './resume_shared.mjs';
+import { RUNTIME_SWITCHED, restampMovedExpectations } from './recovery_context.mjs';
+import { assertObservedDead, availabilityTakeoverReplay, expandStoredRuntimeIds, lostRegisterOverExitedOwner, restampExitedOwnerOnTakeoverReplay, runtimeContract, runtimeIdEquals } from './resume_shared.mjs';
 import { clearUnprovenPermissionMode, isCopilotWakeRuntime, normalizeAcademyAgentName, normalizeAcademyPermissionMode } from '../copilot_wake.mjs';
 import { dropLaunchTokenOnReopen, tokenHeldByOtherSession } from './launch_token_claims.mjs';
-import { MAX_OWNER_START_IDENTITY_LENGTH, MAX_PROCESS_ID, normalizeStartIdentity, ownerCaptureSourceForRuntime } from '../owner_process_contract.mjs';
+import { clearDroppedOwner, registeredOwnerProcess } from './endpoint_register_owner.mjs';
 import { withoutDaemonReserved } from '../resume_children.mjs';
 import { earlierWorkExistsSql } from './delivery_admission.mjs';
 
@@ -108,32 +109,6 @@ const LAUNCH_MODES = new Set(['interactive', 'non_interactive']);
 // The resumer mints 32 hex characters (src/daemon/resumer.mjs). The bound
 // is generous enough for any future minting shape and still a bound.
 export const MAX_LAUNCH_TOKEN_LENGTH = 128;
-function normalizeOwnerProcess(ownerProcess, expectedSource, providerSessionId) {
-  if (ownerProcess === undefined || ownerProcess === null) return null;
-  if (!ownerProcess || typeof ownerProcess !== 'object' || Array.isArray(ownerProcess) || providerSessionId === null) {
-    throw new TightbeamError('malformed_request', 'owner_process requires a session-backed complete proven owner snapshot', { field: 'owner_process' });
-  }
-  const fields = ['pid', 'start_identity', 'process_group_id', 'capture_source'];
-  if (Object.keys(ownerProcess).length !== fields.length || Object.keys(ownerProcess).some((field) => !fields.includes(field))) {
-    throw new TightbeamError('malformed_request', 'owner_process contains unsupported or partial facts', { field: 'owner_process' });
-  }
-  if (
-    expectedSource === null ||
-    ownerProcess.capture_source !== expectedSource ||
-    !Number.isInteger(ownerProcess.pid) || ownerProcess.pid < 1 || ownerProcess.pid > MAX_PROCESS_ID ||
-    !Number.isInteger(ownerProcess.process_group_id) || ownerProcess.process_group_id < 1 || ownerProcess.process_group_id > MAX_PROCESS_ID ||
-    typeof ownerProcess.start_identity !== 'string' || ownerProcess.start_identity.trim().length === 0 || ownerProcess.start_identity.length > MAX_OWNER_START_IDENTITY_LENGTH
-  ) {
-    throw new TightbeamError('malformed_request', 'owner_process is not a complete supported runtime hook observation', { field: 'owner_process' });
-  }
-  return {
-    pid: ownerProcess.pid,
-    start_identity: normalizeStartIdentity(ownerProcess.start_identity),
-    process_group_id: ownerProcess.process_group_id,
-    capture_source: expectedSource,
-  };
-}
-
 function sameOwnerProcess(endpoint, ownerProcess) {
   return (
     endpoint.owner_process_pid === ownerProcess.pid &&
@@ -388,7 +363,7 @@ export const endpointRegisterOp = {
     const storedRuntime = canonicalize(runtime) ?? runtime;
     const copilotWake = isCopilotWakeRuntime(context.runtimeRegistry, storedRuntime);
     const academyPermissionMode = normalizeAcademyPermissionMode(payload, { wakeRuntime: copilotWake, academyAgentName });
-    let ownerProcess = normalizeOwnerProcess(payload.owner_process, ownerCaptureSourceForRuntime(storedRuntime, copilotWake), providerSessionId);
+    const ownerProcess = registeredOwnerProcess(context, payload, { storedRuntime, providerSessionId });
     // A launch token names one hosted session (see launch_token_claims.mjs).
     if (tokenHeldByOtherSession(context, { launchToken, providerSessionId, runtime: storedRuntime, canonicalize })) {
       launchToken = null; // the owner stays: the run host really is alive and owns this thread's process tree
@@ -478,7 +453,7 @@ export const endpointRegisterOp = {
             // SessionStart can therefore ask only for the matching context.
             const replacement = context.db
               .prepare(
-                `SELECT replacement.id, replacement.replacement_for_request_id
+                `SELECT replacement.id, replacement.replacement_for_request_id, original.replacement_failure_reason AS failure_reason
                    FROM resume_requests replacement
                    JOIN resume_requests original ON original.id = replacement.replacement_for_request_id
                   WHERE replacement.endpoint_id = ?
@@ -501,7 +476,9 @@ export const endpointRegisterOp = {
               // rolls adoption and lineage back, leaving the same identity
               // retryable, and a replay never reaches this branch.
               const disclosureStartedAt = performance.now();
-              try {
+              // A runtime switch is invisible to the thread: no replacement notice, but what the thread waits on follows the new session.
+              if (replacement.failure_reason === RUNTIME_SWITCHED) restampMovedExpectations(context.db, candidates[0].id);
+              else try {
                 disclosure = discloseReplacement(context.db, {
                   appId: connection.appId,
                   replacementRequestId: replacement.id,
@@ -619,8 +596,8 @@ export const endpointRegisterOp = {
           },
         };
       }
-      // ac-x09n0: adopt a pending takeover or nothing; never fall through to the live-owner restamp below.
-      if (payload.takeover_only === true) {
+      // ac-x09n0: adopt a pending takeover or nothing; never fall through to the live-owner restamp below (ac-jfv.318: unless lostRegisterOverExitedOwner).
+      if (payload.takeover_only === true && !lostRegisterOverExitedOwner(existing, ownerProcess)) {
         const reason = existing.state === 'takeover_pending' ? 'takeover_not_adoptable' : 'endpoint_not_takeover_pending';
         throw new TightbeamError('identity_conflict', `endpoint (${authorityName}, ${providerSessionId}) has no availability takeover this launch can adopt`, { field: 'launch_token', reason });
       }
@@ -741,6 +718,7 @@ export const endpointRegisterOp = {
       } else if (launchMode !== null && launchToken === null) {
         context.db.prepare('UPDATE endpoints SET launch_mode = ?, updated_at = ? WHERE id = ?').run(launchMode, now, existing.id);
       }
+      if (ownerProcess === null && (payload.owner_process ?? null) !== null) clearDroppedOwner(context, existing, now);
       if (!bindingReplaced && ownerProcess === null) clearUnprovenPermissionMode(context, existing.id, academyPermissionMode);
       if (academyAgentName !== null) {
         context.db.prepare('UPDATE endpoints SET academy_agent_name = COALESCE(academy_agent_name, ?) WHERE id = ?').run(academyAgentName, existing.id);

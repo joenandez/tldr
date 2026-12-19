@@ -40,7 +40,6 @@ function openWritable(home) {
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec(`CREATE TABLE IF NOT EXISTS sender_channel (sender_principal TEXT PRIMARY KEY, channel_id TEXT NOT NULL UNIQUE, channel_name TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_channel (agent_name TEXT PRIMARY KEY, channel_id TEXT NOT NULL UNIQUE, channel_name TEXT NOT NULL, welcome_ts TEXT, launch_cwd TEXT, launch_runtime TEXT, launch_command TEXT);
-    CREATE TABLE IF NOT EXISTS sender_agent (sender_principal TEXT PRIMARY KEY, agent_name TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS thread_root (channel_id TEXT NOT NULL, root_ts TEXT NOT NULL, reply_binding TEXT, message_id TEXT, conversation_id TEXT, delivery_id TEXT, PRIMARY KEY (channel_id, root_ts));
     CREATE TABLE IF NOT EXISTS inbound_thread (message_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, thread_ts TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS standing_conversation (channel_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL);
@@ -235,26 +234,6 @@ export function lookupThreadLaunch(home, { channelId, rootTs }) {
     "SELECT * FROM thread_launch WHERE channel_id = ? AND root_ts = ?",
     channelId,
     rootTs,
-  );
-}
-
-// Durable principal -> agent name, so the endpoint lookup runs once per principal.
-// agent_name '' means looked up and not a named agent.
-export function recordSenderAgent(home, record) {
-  replaceRow(
-    home,
-    "INSERT OR REPLACE INTO sender_agent VALUES (?, ?)",
-    record.senderPrincipal,
-    record.agentName,
-  );
-}
-
-export function lookupSenderAgent(home, senderPrincipal) {
-  return readOne(
-    home,
-    `SELECT sender_principal AS senderPrincipal, agent_name AS agentName
-       FROM sender_agent WHERE sender_principal = ?`,
-    senderPrincipal,
   );
 }
 

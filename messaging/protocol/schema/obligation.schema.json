@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:obligation",
+  "title": "Obligation chain",
+  "description": "One entry of the chains array in a lifecycle.view result: a root obligation with its attempts and delegations. status is derived when read and is never stored. Further members may be present; consumers ignore them.",
+  "type": "object",
+  "required": [
+    "root_obligation_id",
+    "conversation_id",
+    "subject",
+    "generation",
+    "completion_mode",
+    "status",
+    "accountable_principal_id",
+    "created_at",
+    "updated_at",
+    "resolution",
+    "attempts",
+    "delegations"
+  ],
+  "properties": {
+    "root_obligation_id": { "$ref": "#/$defs/obligationId" },
+    "conversation_id": { "type": "string", "pattern": "^cnv_[0-9a-f]{32}$" },
+    "subject": { "type": ["string", "null"] },
+    "generation": { "type": "integer", "minimum": 1 },
+    "completion_mode": { "enum": ["message_committed", "delivery_confirmed"] },
+    "status": {
+      "description": "working: a holder has the work. awaiting_acceptance: an offered delegation has no holder yet. delegated: a delegation has a holder. needs_attention: open with no usable holder, or a failure was recorded. done: closed, resolution is set.",
+      "enum": [
+        "working",
+        "awaiting_acceptance",
+        "delegated",
+        "needs_attention",
+        "done"
+      ]
+    },
+    "accountable_principal_id": {
+      "type": "string",
+      "pattern": "^prn_[0-9a-f]{32}$"
+    },
+    "first_progress_message_id": { "type": ["string", "null"] },
+    "first_progress_at": { "type": ["string", "null"] },
+    "created_at": { "type": "string", "minLength": 1 },
+    "updated_at": { "type": "string", "minLength": 1 },
+    "resolution": {
+      "description": "Null while the root is open; immutable once set.",
+      "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/resolution" }]
+    },
+    "attempts": { "type": "array", "items": { "$ref": "#/$defs/attempt" } },
+    "delegations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/delegation" }
+    }
+  },
+  "$defs": {
+    "obligationId": { "type": "string", "pattern": "^obl_[0-9a-f]{32}$" },
+    "nodeResolution": {
+      "enum": ["fulfilled", "cancelled", "failed", "superseded", null]
+    },
+    "resolution": {
+      "type": "object",
+      "required": ["resolution", "closed_at"],
+      "properties": {
+        "resolution": {
+          "enum": ["fulfilled", "cancelled", "failed", "superseded"]
+        },
+        "message_id": { "type": ["string", "null"] },
+        "outcome": { "enum": ["success", "failure", "blocked", null] },
+        "reason": { "type": ["string", "null"] },
+        "source": { "type": ["string", "null"] },
+        "replacement_id": { "type": ["string", "null"] },
+        "closed_by_endpoint_id": { "type": ["string", "null"] },
+        "closed_at": { "type": "string", "minLength": 1 }
+      }
+    },
+    "attempt": {
+      "type": "object",
+      "required": [
+        "obligation_id",
+        "generation",
+        "status",
+        "custodian_endpoint_id",
+        "resolution",
+        "closed_at"
+      ],
+      "properties": {
+        "obligation_id": { "$ref": "#/$defs/obligationId" },
+        "generation": { "type": "integer", "minimum": 1 },
+        "status": { "enum": ["open", "closed"] },
+        "custodian_endpoint_id": { "type": ["string", "null"] },
+        "resolution": { "$ref": "#/$defs/nodeResolution" },
+        "resolution_outcome": {
+          "enum": ["success", "failure", "blocked", null]
+        },
+        "closed_at": { "type": ["string", "null"] }
+      }
+    },
+    "delegation": {
+      "type": "object",
+      "required": [
+        "obligation_id",
+        "generation",
+        "status",
+        "custodian_endpoint_id",
+        "resolution",
+        "closed_at",
+        "watch_state"
+      ],
+      "properties": {
+        "obligation_id": { "$ref": "#/$defs/obligationId" },
+        "generation": { "type": "integer", "minimum": 1 },
+        "status": { "enum": ["open", "closed"] },
+        "custodian_endpoint_id": { "type": ["string", "null"] },
+        "accountable_principal_id": { "type": "string" },
+        "resolution": { "$ref": "#/$defs/nodeResolution" },
+        "closed_at": { "type": ["string", "null"] },
+        "watch_state": {
+          "enum": ["awaiting_acceptance", "awaiting_result", "closed", null]
+        },
+        "watch_outcome": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

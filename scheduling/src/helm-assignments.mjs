@@ -31,8 +31,9 @@ import {
   normalizeJob,
   validateJob,
   setNextIfMissing,
-  academyProviderDefault,
+  resolveProviderDefault,
 } from "./lib/job_service.mjs";
+import { explicitAcademyRuntime } from "./lib/integrations/academy_provider.mjs";
 import { buildScheduleFromFlags } from "./lib/schedule_flags.mjs";
 import {
   assignmentHome,
@@ -66,7 +67,12 @@ import {
   renderSchedule,
 } from "./lib/assignment_list.mjs";
 import { handleAssignmentRuns } from "./lib/assignment_runs.mjs";
-import { jobStatus, jobWorkFields } from "./lib/assignment_task_rows.mjs";
+import {
+  jobStatus,
+  jobMetadata,
+  jobTags,
+  jobWorkFields,
+} from "./lib/assignment_task_rows.mjs";
 import {
   applyProviderPatch,
   repointSkill,
@@ -92,14 +98,13 @@ import {
 const isAssignment = (j) =>
   Array.isArray(j.tags) && j.tags.includes("assignment");
 
-function academyProviderConfigFromFlags(flags) {
+function delegatedProviderConfigFromFlags(flags) {
   const config = {};
   if (flags["academy-agent"] !== undefined)
     config.academy_agent =
       flags["academy-agent"] === "null" ? null : flags["academy-agent"];
   if (flags["academy-runtime"] !== undefined)
-    config.academy_runtime =
-      flags["academy-runtime"] === "null" ? null : flags["academy-runtime"];
+    Object.assign(config, explicitAcademyRuntime(flags["academy-runtime"]));
   return Object.keys(config).length > 0 ? config : null;
 }
 
@@ -367,18 +372,18 @@ async function handleCreate(flags, pretty) {
   // Validate BEFORE materializing anything so failures write nothing to disk.
   const callerProvider =
     typeof flags.provider === "string" ? flags.provider : null;
-  const academyDefault =
+  const providerDefault =
     flags["academy-agent"] === undefined
-      ? academyProviderDefault(scope.cwd, callerProvider)
+      ? resolveProviderDefault(scope.cwd, callerProvider)
       : null;
-  const provider = academyDefault?.provider ?? callerProvider;
+  const provider = providerDefault?.provider ?? callerProvider;
   const executionHints = { provider, session_required: true, managed: true };
-  const providerConfig = academyDefault
+  const providerConfig = providerDefault
     ? {
-        ...academyDefault.provider_config,
-        ...academyProviderConfigFromFlags(flags),
+        ...providerDefault.provider_config,
+        ...delegatedProviderConfigFromFlags(flags),
       }
-    : academyProviderConfigFromFlags(flags);
+    : delegatedProviderConfigFromFlags(flags);
   if (providerConfig) executionHints.provider_config = providerConfig;
   const runtime = runtimeOptionsOrFail(
     cmd,
@@ -655,6 +660,8 @@ function handleShow(flags, positionals, pretty) {
         name: job.name,
         description: assignmentDescription(job),
         status: jobStatus(job),
+        tags: jobTags(job),
+        metadata: jobMetadata(job),
         ...(includeTasks ? jobWorkFields(job) : {}),
         completion_delivery: effectiveCompletionDelivery(
           job.metadata?.assignment,
@@ -898,7 +905,7 @@ async function handleUpdate(flags, positionals, pretty) {
   //    and against the provider configuration this call is about to write —
   //    a run-time option is only accepted by the runtime that will run it. ──
   const preConfig = preJob.execution_hints?.provider_config || null;
-  const configPatch = academyProviderConfigFromFlags(flags);
+  const configPatch = delegatedProviderConfigFromFlags(flags);
   const runtime = runtimeOptionsOrFail(
     cmd,
     {

@@ -1,20 +1,19 @@
-// `agent reply` on tracked work (thread-followups A1/A2). A reply to a user
-// request never closes it: while the ack is pending it is the ack, afterwards
-// an `update` posted to the origin. Only `complete` closes. Once the work is
-// closed a reply is a `none` follow-up with no reply wait, and `send --thread`
-// uses the same commit (agent_follow_up.mjs).
+// `agent reply` on tracked work (thread-followups A1/A2, ac-9akau). A reply to an open user
+// request is its answer: it completes the request. Acknowledge with `ack`, ask with `ask`. Once the
+// result is sent (staged or closed) a reply is a `none` follow-up with no reply wait, and
+// `send --thread` uses the same commit (agent_follow_up.mjs).
 
 import {
   AgentCommandError,
   commitKey,
   correspondenceResult,
   readChannelDeliveries,
-  runWorkCommand,
   selectedOutboundChannels,
   withDeliveryWarning,
   workChain,
 } from "./agent_commands.mjs";
-import { tightbeamRecipeCommand } from "./package_context.mjs";
+import { replyOverOpenChildWork } from "./agent_reply_child_work.mjs";
+import { alreadySentFlag } from "./send_once.mjs";
 import { routeOpenTo, slackChannelAdded } from "../protocol/session_env.mjs";
 
 // An explicit Slack choice is refused before any write unless the agent is named and added.
@@ -134,22 +133,34 @@ const ackOwed = (chain) =>
 // An ack already on its way to the user is not sent again (521.14).
 export const ackPending = (chain) =>
   chain.status !== "done" && !chain.ack_in_flight && ackOwed(chain);
-const stillOpenNote = (workId) =>
-  `Request still open; close it with ${tightbeamRecipeCommand()} agent complete --work ${workId}.`;
 
-async function replyChain({ client, session }, message) {
-  if (message.root_obligation_id)
-    return workChain(client, message.root_obligation_id);
-  // Own outbound in a thread: the lifecycle view finds the request it answers.
-  if (message.sender_principal_id !== session.principal_id) return null;
-  return (await conversationUserChain(client, message.conversation_id)).user;
+const holdsWork = (chain, session) =>
+  (chain?.attempts ?? []).some(
+    (node) =>
+      node.status === "open" &&
+      node.custodian_endpoint_id === session.endpoint_id,
+  );
+
+// A message that names no work belongs to the thread's user request: this agent's own outbound, or a
+// user message the open request absorbed (it can answer an agent's earlier post) when this session holds it.
+async function unlinkedChain({ client, session }, message) {
+  const own = message.sender_principal_id === session.principal_id;
+  if (!own && !message.origin_channel_selector) return null;
+  const { user } = await conversationUserChain(client, message.conversation_id);
+  return own || holdsWork(user, session) ? user : null;
 }
+
+const replyChain = (io, message) =>
+  message.root_obligation_id
+    ? workChain(io.client, message.root_obligation_id)
+    : unlinkedChain(io, message);
 
 // A user's follow-up in the work's thread joins the open work: it replies into the thread, so its root is the work's. It answers the work like the canonical request.
 const joinsWork = (message, chain) =>
   typeof chain.user_origin_message_id === "string" &&
-  typeof message.in_reply_to_message_id === "string" &&
-  message.root_obligation_id === chain.root_obligation_id;
+  (message.root_obligation_id === undefined ||
+    (typeof message.in_reply_to_message_id === "string" &&
+      message.root_obligation_id === chain.root_obligation_id));
 
 function guardUserReply(command, message, chain) {
   if (
@@ -195,23 +206,31 @@ async function closedFollowUp({ client, session }, command, chain) {
   });
 }
 
-// Still-open user work: the ack while it is pending, else an update to the origin. Never a close.
-async function continueOpenWork({ client, session, runOnce }, command, chain) {
-  const workId = chain.root_obligation_id;
-  const base = ackPending(chain)
-    ? await runOnce(client, session, {
-        ...command,
-        command: "ack",
-        workId,
-      })
-    : await runWorkCommand(
-        client,
-        session,
-        { ...command, workId },
-        chain,
-        "update",
-      );
-  return { ...base, guidance: stillOpenNote(workId) };
+// Still-open user work (ac-9akau): a reply is the answer, so it completes the request. Acknowledge
+// with `ack`, ask with `ask`; a reply never leaves the request open for a second result message.
+// The request's result is already sent: closed, or staged until its channel confirms it.
+const resultSent = (chain) =>
+  isClosedChain(chain) || Boolean(chain.staged_resolution);
+
+async function continueOpenWork(io, command, chain) {
+  const { runOnce, client, session } = io;
+  const asAck = await replyOverOpenChildWork(io, command, chain);
+  if (asAck) return asAck;
+  try {
+    return await runOnce(client, session, {
+      ...command,
+      command: "complete",
+      workId: chain.root_obligation_id,
+      keyAs: command,
+    });
+  } catch (error) {
+    // Two replies at once: the other one became the result, so this one is a follow-up.
+    const now = await workChain(client, chain.root_obligation_id).catch(() => {
+      throw error;
+    });
+    if (!resultSent(now)) throw error;
+    return closedFollowUp(io, command, now);
+  }
 }
 
 /**
@@ -220,7 +239,7 @@ async function continueOpenWork({ client, session, runOnce }, command, chain) {
  */
 export async function replyOnWork(io, command, message) {
   const chain = await replyChain(io, message);
-  const closed = Boolean(chain) && isClosedChain(chain);
+  const closed = Boolean(chain) && resultSent(chain);
   const sameThread = chain?.conversation_id === message.conversation_id;
   const userWork =
     typeof chain?.user_origin_message_id === "string" ||
@@ -268,6 +287,7 @@ export async function sendClosedFollowUp({ client, session }, command, thread) {
   ].join(" · ");
   const sent = {
     outcome: "committed",
+    ...alreadySentFlag(result),
     message_id: result.message_id,
     conversation_id: result.conversation_id,
     thread_id: result.conversation_id,

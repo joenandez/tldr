@@ -13,7 +13,7 @@ import { assertEnabled, loadDependencies } from "#tldr-agent-notice-child-deps";
 import { drainNotices, withSendTimeout } from "./email_notice_drain.mjs";
 import { TLDR_AGENT_EMAIL_NOTICE } from "./tldr_agent_daemon_phase_timeouts.mjs";
 
-// Setup (load, preflight, adapter) is kept for later wakes; a failed claim drops it, as the claim
+// Setup (load, preflight, adapter) is kept for later wakes; a failed claim drops it (a timed-out one does not), as the claim
 // may have failed on a stale identity, route or verified runtime. A failed setup is an error to the
 // parent and is tried again at the next wake. The lifecycle check runs on every wake.
 export function createNoticeWorker({
@@ -50,7 +50,9 @@ export function createNoticeWorker({
         deadlineMs: now() + tickMs,
         limit,
       });
-      if (outbound.cause === "claim_failed") adapter = null;
+      // A deadline miss keeps the setup and its resolved target (ac-jfv.266).
+      if (outbound.cause === "claim_failed" && !outbound.timed_out)
+        adapter = null;
       return outbound;
     },
   };

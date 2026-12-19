@@ -20,6 +20,7 @@ import net from "node:net";
 import { renderNotification } from "../cli/arrival_notification.mjs";
 import { isSafeSessionId, sessionPaths } from "../protocol/session_paths.mjs";
 import { withTransaction } from "./db.mjs";
+import { RECOVER_KEY_PREFIX } from "./limit_note.mjs";
 import { recordCurrentOwnerReceipt } from "./ops/message_receive_current_owner.mjs";
 import { receiveOrderBy } from "./ops/message_shared.mjs";
 import { asksNothingSql } from "./ops/delivery_admission.mjs";
@@ -116,6 +117,8 @@ export function sendRunInput(
   });
 }
 
+// An unread limit-recover note (tldr-7, agent-origin) also qualifies: the resumer leaves a request whose session
+// has a live run host (run_host_live), so this push is how an alive idle run takes it.
 // A live, daemon/Helm-launched owner only (the token; launch_mode describes the
 // SESSION, so an interactive session resumed headless still qualifies), and never while a resume launch is in
 // flight (a claimed request): that launch's brief already names the mail.
@@ -130,7 +133,8 @@ function liveRunCandidates(db, stateRoot) {
         AND EXISTS (
           SELECT 1 FROM deliveries d JOIN messages m ON m.id = d.message_id
            WHERE d.endpoint_id = e.id AND d.state != 'failed' AND d.read_at IS NULL
-             AND m.origin = 'inbound' AND m.origin_channel_route_id IS NOT NULL
+             AND ((m.origin = 'inbound' AND m.origin_channel_route_id IS NOT NULL)
+                  OR substr(m.idempotency_key, 1, ${RECOVER_KEY_PREFIX.length}) = '${RECOVER_KEY_PREFIX}')
         )`,
     )
     .all()
@@ -292,17 +296,26 @@ async function pushDelivery(context, delivery, push) {
   return recordPushReceipt(context, push, delivery) ? null : "receipt_refused";
 }
 
-// What a refused push waits for besides time: a new socket or a new owner.
-function retryKey(socketPath, endpoint) {
+// What a refused push waits for besides time: a new socket or a new owner. A
+// new bind always writes a new in.pid id: Linux hands a replaced socket the
+// freed inode, so the inode alone misses it.
+function retryKey(stateRoot, endpoint) {
+  const { inputSocket, inputPid } = sessionPaths(
+    stateRoot,
+    endpoint.provider_session_id,
+  );
   let ino = null;
+  let host = null;
   try {
-    ino = fs.lstatSync(socketPath).ino;
+    ino = fs.lstatSync(inputSocket).ino;
+    host = fs.readFileSync(inputPid, "utf8");
   } catch {
     // gone: a later bind makes a new key
   }
   const { process_generation, owner_epoch, owner_launch_token } = endpoint;
   return JSON.stringify([
     ino,
+    host,
     process_generation,
     owner_epoch,
     owner_launch_token,
@@ -323,7 +336,7 @@ async function pushDeliveries(context, push) {
 
 /**
  * One endpoint's push. A refused one backs off: it is retried when the
- * socket inode or owner tuple changes, or after PUSH_RETRY_MS, and it logs
+ * socket's inode or host (in.pid) or the owner tuple changes, or after PUSH_RETRY_MS, and it logs
  * only when its reason changes, so a run that cannot take input costs no
  * per-tick spin or log lines.
  */
@@ -334,7 +347,7 @@ async function pushToRun(context, endpoint, { timeoutMs, nowMs }) {
     context.stateRoot,
     endpoint.provider_session_id,
   );
-  const key = retryKey(socketPath, endpoint);
+  const key = retryKey(context.stateRoot, endpoint);
   const last = backoff.get(endpoint.id);
   if (last?.key === key && nowMs - last.atMs < PUSH_RETRY_MS) return;
   const deliver = endpoint.state === "busy" ? "steer" : "queue";

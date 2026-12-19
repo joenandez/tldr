@@ -205,9 +205,17 @@ export function recordLowLevelAck(loadSession, payload) {
  */
 export function recordAckGateAfter(session, { command, result }) {
   if (command.command === "receive") recordAckGateRead(session, result);
-  else if (command.command === "reply")
-    recordAckGateReplied(session, [command.messageId], {
-      conversationId: result?.conversation_id,
-      received: command.ackGateReceived,
-    });
+  else if (
+    command.command === "reply" ||
+    (command.workMessageId &&
+      (command.command !== "delegate" || command.wakeAt))
+  )
+    recordAckGateReplied(
+      session,
+      [command.workMessageId ?? command.messageId],
+      {
+        conversationId: result?.conversation_id,
+        received: command.ackGateReceived,
+      },
+    );
 }

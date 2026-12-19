@@ -1,6 +1,11 @@
 import { isAbsolute } from "node:path";
 import { statSync } from "node:fs";
 
+import { AgentCommandError } from "../../messaging/src/cli/agent_commands.mjs";
+import {
+  isAcademyHome,
+  lookupAcademyAgentAt,
+} from "../../messaging/src/integrations/academy_directory.mjs";
 import { withRouteLock } from "./email_disconnect_marker.mjs";
 import { createPrivateChannel, invite, postMessage } from "./slack_api.mjs";
 import {
@@ -16,7 +21,7 @@ import {
 } from "./slack_owner_channel.mjs";
 
 // `tldr-agents slack channels add <name>...`: one private channel per name,
-// the owner invited, one welcome post. Safe to rerun; tldr knows no Academy.
+// the owner invited, one welcome post. Safe to rerun.
 
 export class SlackChannelsError extends Error {
   constructor(code, message) {
@@ -50,13 +55,48 @@ export function parseLaunchSpec({ cwd, runtime, command }) {
       "launch cwd must be an absolute path to an existing directory.",
     );
   }
-  if (!LAUNCH_RUNTIMES.includes(runtime)) {
+  // A null provider binds the home to Academy even if the marker later disappears.
+  const managed = isAcademyHome(cwd);
+  if (!managed && !LAUNCH_RUNTIMES.includes(runtime)) {
     throw invalid(
       `launch runtime must be one of: ${LAUNCH_RUNTIMES.join(", ")}.`,
     );
   }
   const commandIgnored = typeof command === "string" && command.trim() !== "";
-  return { cwd, runtime, command: [], commandIgnored };
+  return {
+    cwd,
+    runtime: managed ? null : runtime,
+    command: [],
+    commandIgnored,
+  };
+}
+
+// New Academy channels have no saved runtime. Older ones carry a setup
+// snapshot which must never be used, even when the directory is unavailable.
+export async function resolveSlackLaunch(ctx, agent) {
+  const { agentName, launch } = agent;
+  if (
+    launch.runtime !== null &&
+    launch.runtime !== undefined &&
+    !isAcademyHome(launch.cwd, ctx.env)
+  )
+    return launch;
+  try {
+    const { runtime } = await lookupAcademyAgentAt(agentName, launch.cwd, {
+      env: ctx.env,
+      signal: ctx.signal,
+      log: ctx.logger,
+    });
+    return LAUNCH_RUNTIMES.includes(runtime) ? { ...launch, runtime } : null;
+  } catch (error) {
+    ctx.logger?.({
+      event: "slack_inbound_launch_failed",
+      status: "error",
+      params: { agent: agentName },
+      result: { code: error.code ?? "lookup_failed" },
+    });
+    return error instanceof AgentCommandError ? null : { retry: true };
+  }
 }
 
 // Setup rows: [{ name, cwd, runtime, command }] -> names plus launch info per name.

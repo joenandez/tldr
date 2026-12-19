@@ -53,6 +53,7 @@ import {
   loadConversationOrUnknown,
   maybeCreateResumeRequest,
   newestLineageEndpointId,
+  offerAnswerableBy,
   offerRecipientEndpointIds,
   payloadHash,
   pushLiveDeliveryEvents,
@@ -79,7 +80,10 @@ import { createChannelDeliveries, requireOriginRoute } from './ops/origin_route.
 import { tightbeamCommandName } from '../cli/package_context.mjs';
 import { resolveOriginRouteId } from './origin_route_resolution.mjs';
 import { applyWakeEffects, readUpdateFields } from './update_wakes.mjs';
-import { commitIdempotencyKey, findIdempotentReplay } from './action_id_replay.mjs';
+import { applyCommitEffect, stampInboundAck } from './inbound_request.mjs';
+import { checkSilentClose, checkUserUpdate, readSilentClose } from './user_request_state.mjs';
+import { checkHandedOnClose } from './child_work.mjs';
+import { commitIdempotencyKey, findIdempotentReplay, sendOnce } from './action_id_replay.mjs';
 import { DELIVERY_FAILED_ATTENTION_SOURCE as STAGED_FAILED_SOURCE, ensureHeldCoverage, ensureStagedFailureCoverage, hasActiveStagedResolution, heldRequestStop } from './held_request_stop.mjs';
 import { CALLER_LAUNCH_FIELD, readCallerLaunch, refuseUnlessOwnerLaunch } from './launch_owner_fence.mjs';
 
@@ -91,8 +95,8 @@ const TERMINAL_OUTCOMES = ['success', 'failure', 'blocked'];
 // which is malformed: every post-cutover message carries EXACTLY one effect
 // (INV-02), and effects are never inferred from prose or extra fields.
 const EFFECT_FIELDS = {
-  'open': ['target_principal_id', 'target_endpoint_id', 'completion_mode', 'sender_endpoint_id', 'process_generation'],
-  'update': ['obligation_id', 'generation', 'sender_endpoint_id', 'process_generation', 'acknowledgement', 'wake_at'],
+  'open': ['target_principal_id', 'target_endpoint_id', 'completion_mode', 'sender_endpoint_id', 'process_generation', 'parent_work_id'],
+  'update': ['obligation_id', 'generation', 'sender_endpoint_id', 'process_generation', 'acknowledgement', 'wake_at', 'kind', 'eta_at'],
   'handoff.offer': [
     'obligation_id',
     'generation',
@@ -104,7 +108,7 @@ const EFFECT_FIELDS = {
   ],
   'handoff.accept': ['obligation_id', 'generation', 'sender_endpoint_id', 'process_generation'],
   'handoff.decline': ['obligation_id', 'generation', 'sender_endpoint_id', 'process_generation'],
-  'close.fulfilled': ['obligation_id', 'generation', 'sender_endpoint_id', 'process_generation', 'outcome'],
+  'close.fulfilled': ['obligation_id', 'generation', 'sender_endpoint_id', 'process_generation', 'outcome', 'silent'],
   'close.cancelled': ['obligation_id', 'generation', 'reason', 'source', 'sender_endpoint_id', 'process_generation'],
   'none': ['sender_endpoint_id', 'process_generation'],
 };
@@ -164,6 +168,7 @@ export function validateEffect(declaredEffect) {
       effect.sender_endpoint_id = requireEffectString(declaredEffect, 'sender_endpoint_id');
       effect.process_generation = requireEffectPositiveInteger(declaredEffect, 'process_generation');
     }
+    if (declaredEffect.parent_work_id !== undefined) effect.parent_work_id = requireEffectString(declaredEffect, 'parent_work_id'); // the holder check is parent_work.mjs's, before the commit
     return effect;
   }
 
@@ -208,6 +213,7 @@ export function validateEffect(declaredEffect) {
       });
     }
     effect.outcome = outcome;
+    readSilentClose(declaredEffect, effect);
   }
   return effect;
 }
@@ -430,19 +436,12 @@ function applyUpdate(db, ctxFields) {
   requireOpen(node);
   fenceGeneration(node, effect.generation);
   requireCustody(db, { node, senderEndpointId: effect.sender_endpoint_id });
-
+  const quiet = checkUserUpdate(db, { node, effect, now })?.quiet ? { quiet: true, liveDeliveries: [] } : {};
   let acknowledgement = null;
   if (effect.acknowledgement) {
     const rootId = chainRootOf(db, node.id);
     const root = db.prepare('SELECT * FROM obligations WHERE id = ?').get(rootId);
-    const origin = db
-      .prepare(
-        `SELECT m.id AS message_id, m.origin_channel_route_id AS route_id
-           FROM message_effects me
-           JOIN messages m ON m.id = me.message_id
-          WHERE me.effect = 'open' AND me.obligation_id = ?`,
-      )
-      .get(rootId);
+    const origin = immutableOriginForRoot(db, rootId);
     if (
       !root
       || root.role !== 'root'
@@ -476,7 +475,7 @@ function applyUpdate(db, ctxFields) {
   insertEffectRow(db, { messageId, effect, obligationId: node.id, obligationGeneration: node.generation, now });
   return acknowledgement
     ? { effectObligationId: node.id, effectGeneration: node.generation, stageAcknowledgementRootId: acknowledgement.rootId, acknowledgementOriginRouteId: acknowledgement.originRouteId }
-    : { effectObligationId: node.id, effectGeneration: node.generation };
+    : { effectObligationId: node.id, effectGeneration: node.generation, ...quiet };
 }
 
 /** Typed transport receipt for a contextual user acknowledgement. */
@@ -600,7 +599,7 @@ function loadDelegationForRecipientAction(db, { appId, senderPrincipalId, conver
   // session's lineage successor), not to every session of the recipient
   // principal. An offer with no exact recipient keeps principal semantics.
   const answerers = offerRecipientEndpointIds(db, delegation.id);
-  if (answerers !== null && !answerers.includes(effect.sender_endpoint_id)) {
+  if (!offerAnswerableBy(db, delegation.id, effect.sender_endpoint_id)) {
     logger?.warn({
       event: 'handoff_offer_recipient_refused',
       params: { effect: effect.type, delegation_id: delegation.id, acting_endpoint_id: effect.sender_endpoint_id, offered_endpoint_ids: answerers },
@@ -798,8 +797,7 @@ export function closedWorkNoticeSql(alias = 'd') {
 /**
  * SQL for "this endpoint has unread work that justifies a wake": an unread,
  * non-failed delivery that is not a closed-work notice. A notice waiting
- * beside such work rides the same wake (receive order is oldest first, so
- * the notice is read before the work behind it).
+ * beside such work rides the same wake, admitted after it (ac-jfv.171).
  */
 export function endpointHasWakingUnreadSql(endpointExpr) {
   return `EXISTS (
@@ -1120,8 +1118,10 @@ function applyCloseFulfilled(db, ctxFields) {
   // (markStagedDeliveryFailedAttention). The completion mode itself is a fact
   // of the root's own open effect audit — no extra column exists or is
   // needed (plan «Technical Approach 6»).
+  checkHandedOnClose(db, { node, silent: effect.silent }); // ac-jfv.332: a user request's result waits for handed-on work
   const origin = node.role === 'root' ? immutableOriginForRoot(db, node.id) : null;
-  if (node.role === 'root' && (rootCompletionMode(db, node.id) === 'delivery_confirmed' || origin?.route_id)) {
+  if (effect.silent) checkSilentClose(db, { node }); // a silent close skips staging: the result already reached the user
+  else if (node.role === 'root' && (rootCompletionMode(db, node.id) === 'delivery_confirmed' || origin?.route_id)) {
     return stageDeliveryConfirmedTerminal(db, { node, messageId, effect, now, origin });
   }
 
@@ -1153,7 +1153,7 @@ function applyCloseFulfilled(db, ctxFields) {
 
   insertEffectRow(db, { messageId, effect, obligationId: node.id, obligationGeneration: node.generation, now });
   return routedDeliveries === undefined
-    ? { effectObligationId: node.id, effectGeneration: node.generation }
+    ? { effectObligationId: node.id, effectGeneration: node.generation, ...(effect.silent ? { quiet: true, liveDeliveries: [] } : {}) }
     : { liveDeliveries: routedDeliveries, presentations: routedPresentations, effectObligationId: node.id, effectGeneration: node.generation };
 }
 
@@ -1213,8 +1213,9 @@ function applyNone(db, ctxFields) {
   const { appId, senderPrincipalId, conversationId, messageId, effect, now, exactRoute = null } = ctxFields;
   requireActingEndpoint(db, { appId, senderPrincipalId, senderEndpointId: effect.sender_endpoint_id, processGeneration: effect.process_generation });
   const ownedOpenWork = db
-    .prepare("SELECT id FROM obligations WHERE conversation_id = ? AND custodian_endpoint_id = ? AND status = 'open' ORDER BY id LIMIT 2")
-    .all(conversationId, effect.sender_endpoint_id);
+    .prepare("SELECT id, COALESCE(parent_id, id) AS root_id FROM obligations WHERE conversation_id = ? AND custodian_endpoint_id = ? AND status = 'open' ORDER BY id")
+    .all(conversationId, effect.sender_endpoint_id)
+    .filter((work) => !hasActiveStagedResolution(db, work.root_id)); // its result is in flight: nothing is owed
   if (ownedOpenWork.length > 0) {
     // INV-03: checked before anything persists — the whole commit aborts.
     throw new TightbeamError('obligation_conflict', 'an endpoint holding open work in this conversation cannot send a none effect', { field: 'obligation_effect.type', reason: 'open_work_requires_effect', ...(ownedOpenWork.length === 1 ? { work_id: ownedOpenWork[0].id } : {}) });
@@ -1831,7 +1832,7 @@ export function commitMessageWithEffect(context, connection, request) {
 
   const startedAt = Date.now();
   const outcome = withIdempotency(context.db, { appId: connection.appId, idempotencyKey, hash: accepted[0], accepted }, () =>
-    withTransaction(context.db, () => {
+    withTransaction(context.db, () => sendOnce(context, { appId: connection.appId, senderPrincipalId, idempotencyKey }, () => {
       let conversationId;
       if (hasConversationId) {
         const conversation = loadConversationOrUnknown(context.db, request.conversation_id);
@@ -1921,21 +1922,19 @@ export function commitMessageWithEffect(context, connection, request) {
         inReplyToMessageId,
       });
 
-      const writerResult =
-        APPLY_BY_TYPE[effect.type](context.db, {
-          appId: connection.appId,
-          senderPrincipalId,
-          eventBus: context.eventBus,
-          stateRoot: context.stateRoot,
-          logger: context.logger,
-          conversationId,
-          messageId,
-          effect,
-          now,
-          recipientEndpointId: exactRecipientEndpointId,
-          exactRoute: ownerRecipientEndpointId === null ? null : routeOf(requestedRecipientEndpointId ?? null, ownerRecipientEndpointId),
-        }) ?? {};
-      applyWakeEffects(context.db, { effect, now });
+      // tldr-41: a user's top-level post to one session opens work it holds (inbound_request.mjs).
+      const writerResult = applyCommitEffect(context.db, { applyByType: APPLY_BY_TYPE, fields: {
+        appId: connection.appId,
+        senderPrincipalId,
+        eventBus: context.eventBus,
+        stateRoot: context.stateRoot,
+        logger: context.logger,
+        conversationId,
+        messageId, effect, now,
+        recipientEndpointId: exactRecipientEndpointId,
+        exactRoute: ownerRecipientEndpointId === null ? null : routeOf(requestedRecipientEndpointId ?? null, ownerRecipientEndpointId),
+      }, inbound: { sendBranch, originChannelRouteId, targetEndpointId: inboundTargetEndpointId ?? ownerRecipientEndpointId } }) ?? {};
+      applyWakeEffects(context.db, { effect, now, quiet: writerResult.quiet === true });
 
       // Delivery routing per transitions.yaml: acceptance wakes no one;
       // writers that route their own single wake (decline, CHILD-RESULT)
@@ -1948,7 +1947,7 @@ export function commitMessageWithEffect(context, connection, request) {
       let liveDeliveries = [];
       let presentations = [];
       let replyWaitCount = 0;
-      if (channelRoutes.length > 0) {
+      if (channelRoutes.length > 0 && !writerResult.quiet) { // quiet (ac-9akau): a status or silent close reaches no channel
         const routeReason = writerResult.stageDeliveryConfirmedRootId !== undefined
           ? DELIVERY_CONFIRMED_ROUTE_REASON
           : writerResult.stageAcknowledgementRootId !== undefined
@@ -1995,13 +1994,14 @@ export function commitMessageWithEffect(context, connection, request) {
           routeReasonEndpointIds: noticeEndpointIds.length > 0 ? new Set(noticeEndpointIds) : null,
           typedRouteIsClosedWorkNotice: noticeEndpointIds.length > 0,
           everyCopyIsClosedWorkNotice: cancelNotice?.requesterCancel === true,
-          endpointBindings: resolveEndpointBindings(context.db, { effect, inReplyToMessageId, now, noticeEndpointIds }),
+          endpointBindings: resolveEndpointBindings(context.db, { effect: writerResult.inboundOpen ?? effect, inReplyToMessageId, now, noticeEndpointIds }),
           narrowUnbound: sendBranch === 'agent',
-          hostWakes: effect.type !== 'none', // session_host.mjs: a bare none never host-wakes
+          hostWakes: (writerResult.inboundOpen ?? effect).type !== 'none', // session_host.mjs: a bare none never host-wakes; an opened first post does
           resumeStaleAfterMs: context.resumeStaleAfterMs,
           stateRoot: context.stateRoot,
           logger: context.logger,
         }));
+        if (writerResult.inboundOpen && writerResult.created) stampInboundAck(context.db, { rootId: writerResult.created.root_id, messageId, endpointId: writerResult.inboundOpen.target_endpoint_id, now });
         if (stagedRootId !== null) {
           const eligibleCount = context.db
             .prepare('SELECT COUNT(*) AS n FROM deliveries WHERE message_id = ? AND route_reason = ? AND source_obligation_id = ?')
@@ -2050,7 +2050,7 @@ export function commitMessageWithEffect(context, connection, request) {
         created: writerResult.created ?? null,
         reply_wait_count: replyWaitCount,
       };
-    }),
+    })),
   );
 
   if (!outcome.idempotent_replay) {
@@ -2071,7 +2071,7 @@ export function commitMessageWithEffect(context, connection, request) {
     conversationId: outcome.conversation_id,
     idempotentReplay: Boolean(outcome.idempotent_replay),
   });
-  return { result };
+  return { result: outcome.already_sent ? { ...result, already_sent: true } : result };
 }
 
 // ---------------------------------------------------------------------

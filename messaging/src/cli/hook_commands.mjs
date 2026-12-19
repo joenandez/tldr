@@ -242,16 +242,6 @@ function claimAt(ctx, cwd) {
   return { ...ctx, identity: { ...id, cwd, principal_ref: ref, owner_cwd: id.cwd } };
 }
 
-/**
- * The folder the daemon holds this exact session's claim under (same
- * provider session id, same runtime, this app), or null when it holds none.
- * Read before registering: the daemon row is the only owner of that fact.
- */
-async function storedClaimFolder(client, id) {
-  const row = await storedEndpoint(client, id);
-  return typeof row?.authority_reference === 'string' ? row.authority_reference : null;
-}
-
 async function storedEndpoint(client, id) {
   const { endpoints = [] } = await client.request('endpoint.list', { authority_name: id.authority_name, provider_session_id: id.session_id, runtime: id.runtime, include_closed: true, limit: 1 });
   return endpoints.find((endpoint) => endpoint.authority_name === id.authority_name && endpoint.provider_session_id === id.session_id) ?? null;
@@ -265,18 +255,22 @@ async function storedEndpoint(client, id) {
  * deriving the claim from that folder was refused as identity_conflict.
  * A different session or runtime finds no row here and registers as before.
  */
-async function registerSession(client, ctx) {
+export async function registerSession(client, ctx) {
   const { identity: id } = ctx;
-  const claimed = await storedClaimFolder(client, id);
-  if (claimed === null || claimed === id.cwd) return registerClaim(client, ctx);
+  const stored = await storedEndpoint(client, id);
+  const claimed = typeof stored?.authority_reference === 'string' ? stored.authority_reference : null;
+  // A session already bound to an endpoint keeps that endpoint's principal (tldr-40: a hand-resumed runtime-switch replacement
+  // would otherwise derive its own runtime's principal and be refused as identity_conflict).
+  const principalId = id.principal_ref_derived ? (stored?.principal_id ?? null) : null;
+  if (claimed === null || claimed === id.cwd) return registerClaim(client, ctx, principalId);
   const fields = { level: 'info', status: 'ok', event: 'session_claim_kept_folder', params: { session_id: id.session_id, claim_cwd: claimed, cwd: id.cwd } };
   appendLog(ctx.paths, fields);
   debugLog(fields);
-  return registerClaim(client, claimAt(ctx, claimed));
+  return registerClaim(client, claimAt(ctx, claimed), principalId);
 }
 
 /** Idempotently register one claim and cache the returned endpoint. */
-async function registerClaim(client, { paths, identity, app_id: appId }) {
+async function registerClaim(client, { paths, identity, app_id: appId, runtimeRecord = null }, boundPrincipalId = null) {
   // The owning runtime process (item 42 C), observed only where the
   // endpoint is registered: the tool-boundary verbs never pay for a ps
   // walk. Null (capture failed or unsupported) registers without liveness
@@ -284,11 +278,13 @@ async function registerClaim(client, { paths, identity, app_id: appId }) {
   // own; a caller-supplied snapshot (tests) is forwarded as given.
   const ownerProcess = identity.owner_process !== undefined
     ? identity.owner_process
-    : captureOwnerProcess({ runtime: identity.runtime, copilot: identity.copilot_hook_bound, sessionId: identity.session_id, cwd: identity.owner_cwd ?? identity.cwd, log: (fields) => debugLog({ ...fields, session_id: identity.session_id }) });
-  const principal = await client.request('principal.register', {
-    authority_name: identity.authority_name,
-    external_principal_ref: identity.principal_ref,
-  });
+    : captureOwnerProcess({ runtime: identity.runtime, record: runtimeRecord, sessionId: identity.session_id, cwd: identity.owner_cwd ?? identity.cwd, log: (fields) => debugLog({ ...fields, session_id: identity.session_id }) });
+  const principal = boundPrincipalId
+    ? { principal_id: boundPrincipalId }
+    : await client.request('principal.register', {
+        authority_name: identity.authority_name,
+        external_principal_ref: identity.principal_ref,
+      });
   const endpoint = await client.request('endpoint.register', {
     authority_name: identity.authority_name,
     principal_id: principal.principal_id,
@@ -973,7 +969,7 @@ export async function consumeStopHandoff(paths, key, { waitMs = HANDOFF_WAIT_MS,
  * Without a captured owner the parent check stands alone.
  */
 export function createHostProbe({
-  runtime,
+  runtime, record = null,
   sessionId,
   cwd,
   parentProcessId = () => process.ppid,
@@ -983,7 +979,7 @@ export function createHostProbe({
   log,
 } = {}) {
   const initialParent = parentProcessId();
-  const owner = capture({ runtime, sessionId, cwd, parentProcessId: initialParent, log });
+  const owner = capture({ runtime, record, sessionId, cwd, parentProcessId: initialParent, log });
   const ownerGone = () => {
     try {
       kill(owner.pid);
@@ -1036,7 +1032,7 @@ export const HANDLERS = {
             context: sanitizedRecoveryContext(context),
           })}\n`);
         }
-        await client.request('recovery.retry', {
+        if (context.root) await client.request('recovery.retry', {
           root_obligation_id: context.root.root_obligation_id,
           root_generation: context.root.generation,
           target_endpoint_id: endpoint.endpoint_id,
@@ -1564,7 +1560,7 @@ async function prepareWakeListen(ctx) {
     return { result: { woke: false, decision: record.decision } };
   }
   const hostProbe = createHostProbe({
-    runtime: ctx.identity.runtime,
+    runtime: ctx.identity.runtime, record: ctx.runtimeRecord,
     sessionId,
     cwd: ctx.identity.cwd,
     log: (fields) => debugLog({ ...fields, session_id: sessionId }),
@@ -1734,13 +1730,13 @@ async function runResolvedHookVerb(verb, { stateRoot, flags = {}, env = process.
   }
 
   if (detachSessionStart) {
-    const started = detachSessionStartRegistration({ stateRoot, flags, env, credentials, sessionId, runtime, payload: hookPayload, detach, copilotRecord: copilotRuntime }, { resolveIdentity, captureOwnerProcess, log: debugLog });
+    const started = detachSessionStartRegistration({ stateRoot, flags, env, credentials, sessionId, runtime, payload: hookPayload, detach, copilotRecord: copilotRuntime, runtimeRecord: registry?.get(runtime) ?? null }, { resolveIdentity, captureOwnerProcess, log: debugLog });
     return isCopilot ? copilotDetachedSessionStart(started, runtime, sessionId) : started;
   }
 
   // From here the session directory is known, so a failing handoff gate
   // can tell its listener; identity is filled in once it resolves.
-  const ctx = { paths: sessionPaths(stateRoot, sessionId), identity: { session_id: sessionId }, payload: hookPayload, handoff: flags.handoff === true, ackRemediation: flags.ackRemediation === true, waitMode: flags.waitMode, stdinKey, copilotInput, deferOutputCommit: isCopilot, background: Boolean(flags.background) };
+  const ctx = { paths: sessionPaths(stateRoot, sessionId), identity: { session_id: sessionId }, payload: hookPayload, handoff: flags.handoff === true, ackRemediation: flags.ackRemediation === true, waitMode: flags.waitMode, stdinKey, copilotInput, deferOutputCommit: isCopilot, background: Boolean(flags.background), runtimeRecord: registry?.get(runtime) ?? null };
   // A tagged prompt arms here, before any credential or daemon step: a daemon that is down must not lose the prompt's only arming chance.
   if (verb === 'user-prompt-submit') armPromptNotices(ctx, ctx.payload?.prompt, debugLog);
   // Something armed: the verdict comes from local files alone, before identity or any socket, and it never drains.
@@ -1768,7 +1764,7 @@ async function runResolvedHookVerb(verb, { stateRoot, flags = {}, env = process.
     }
     if (copilotInput && verb !== 'session-start') return await runCopilotHook({ verb, ctx, render: runPostToolUse, handoff: { stateRoot, runtime, detach, drainNeeded: watermarkUnseen, stage: { appendStagedEntry, stagedNotificationEntry, readCache, appId: flags.appId || env.TIGHTBEAM_APP_ID || credentials?.app_id }, log: debugLog } });
     if (verb === 'user-prompt-submit' && !flags.background && !isCopilot) {
-      const ownerProcess = adoptionOwnerProcess(readCache(ctx.paths), ctx.identity, () => captureOwnerProcess({ runtime, sessionId, cwd: ctx.identity.cwd, log: debugLog }));
+      const ownerProcess = adoptionOwnerProcess(readCache(ctx.paths), ctx.identity, () => captureOwnerProcess({ runtime, record: registry?.get(runtime) ?? null, sessionId, cwd: ctx.identity.cwd, log: debugLog }));
       return detachPromptBusy({ ctx, stateRoot, runtime, payload, log: debugLog, ownerProcess });
     }
     if (verb === 'post-tool-use' && !isCopilot) return runPostToolUse(ctx);

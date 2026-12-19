@@ -1,0 +1,324 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:relay-frame",
+  "title": "Relay frame",
+  "description": "One JSON object per WebSocket message between a host connector (C) and a relay (R), at most 1048576 bytes, unknown members refused. t names the frame.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/challenge"
+    },
+    {
+      "$ref": "#/$defs/hello"
+    },
+    {
+      "$ref": "#/$defs/welcome"
+    },
+    {
+      "$ref": "#/$defs/error"
+    },
+    {
+      "$ref": "#/$defs/push"
+    },
+    {
+      "$ref": "#/$defs/accepted"
+    },
+    {
+      "$ref": "#/$defs/rejected"
+    },
+    {
+      "$ref": "#/$defs/pull"
+    },
+    {
+      "$ref": "#/$defs/mail"
+    },
+    {
+      "$ref": "#/$defs/drained"
+    },
+    {
+      "$ref": "#/$defs/ack"
+    },
+    {
+      "$ref": "#/$defs/acked"
+    },
+    {
+      "$ref": "#/$defs/nudge"
+    }
+  ],
+  "$defs": {
+    "hostId": {
+      "type": "string",
+      "pattern": "^hst_[0-9a-f]{32}$"
+    },
+    "seq0": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "seq1": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "env": {
+      "description": "A relay envelope, or a relay receipt (told apart by the receipt member).",
+      "oneOf": [
+        {
+          "$ref": "urn:tldr:protocol:schema:relay-envelope"
+        },
+        {
+          "$ref": "urn:tldr:protocol:schema:relay-receipt"
+        }
+      ]
+    },
+    "challenge": {
+      "description": "R to C. A fresh nonce to sign.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "nonce"],
+      "properties": {
+        "t": {
+          "const": "challenge"
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32,128}$"
+        }
+      }
+    },
+    "hello": {
+      "description": "C to R. sig is a base64 Ed25519 signature over \"tldr-relay-hello\\n<host_id>\\n<nonce>\".",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "v", "host_id", "sig"],
+      "properties": {
+        "t": {
+          "const": "hello"
+        },
+        "v": {
+          "const": 1
+        },
+        "host_id": {
+          "$ref": "#/$defs/hostId"
+        },
+        "sig": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{86}==$"
+        }
+      }
+    },
+    "welcome": {
+      "description": "R to C. Authentication succeeded.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "host_id", "label", "peers", "acked_seq", "head_seq"],
+      "properties": {
+        "t": {
+          "const": "welcome"
+        },
+        "host_id": {
+          "$ref": "#/$defs/hostId"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "^(?!hst_)[a-z0-9][a-z0-9-]{0,62}$"
+        },
+        "peers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["host_id", "label"],
+            "properties": {
+              "host_id": {
+                "$ref": "#/$defs/hostId"
+              },
+              "label": {
+                "type": "string",
+                "pattern": "^(?!hst_)[a-z0-9][a-z0-9-]{0,62}$"
+              }
+            }
+          }
+        },
+        "acked_seq": {
+          "$ref": "#/$defs/seq0"
+        },
+        "head_seq": {
+          "$ref": "#/$defs/seq0"
+        },
+        "conflict": {
+          "type": "boolean"
+        }
+      }
+    },
+    "error": {
+      "description": "R to C, then the relay closes the connection.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "code"],
+      "properties": {
+        "t": {
+          "const": "error"
+        },
+        "code": {
+          "enum": ["auth_failed", "revoked", "duplicate_host"]
+        }
+      }
+    },
+    "push": {
+      "description": "C to R. Submit an envelope or receipt for another host.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "env"],
+      "properties": {
+        "t": {
+          "const": "push"
+        },
+        "env": {
+          "$ref": "#/$defs/env"
+        }
+      }
+    },
+    "accepted": {
+      "description": "R to C. A duplicate push gets the same seq.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "id", "seq", "peer"],
+      "properties": {
+        "t": {
+          "const": "accepted"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^hst_[0-9a-f]{32}/(?:msg|cnv|rcp)_[0-9a-f]{24,32}$"
+        },
+        "seq": {
+          "$ref": "#/$defs/seq1"
+        },
+        "peer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["online", "held"],
+          "properties": {
+            "online": {
+              "type": "boolean"
+            },
+            "held": {
+              "type": ["string", "null"],
+              "pattern": "^[a-z][a-z0-9_]{0,63}$"
+            }
+          }
+        }
+      }
+    },
+    "rejected": {
+      "description": "R to C. The push was refused.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "id", "code"],
+      "properties": {
+        "t": {
+          "const": "rejected"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "code": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        }
+      }
+    },
+    "pull": {
+      "description": "C to R. Ask for mail after a sequence number.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "after_seq", "limit"],
+      "properties": {
+        "t": {
+          "const": "pull"
+        },
+        "after_seq": {
+          "$ref": "#/$defs/seq0"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50
+        }
+      }
+    },
+    "mail": {
+      "description": "R to C. One stored envelope or receipt.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "seq", "env"],
+      "properties": {
+        "t": {
+          "const": "mail"
+        },
+        "seq": {
+          "$ref": "#/$defs/seq1"
+        },
+        "env": {
+          "$ref": "#/$defs/env"
+        }
+      }
+    },
+    "drained": {
+      "description": "R to C. The end of a pull batch.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "head_seq"],
+      "properties": {
+        "t": {
+          "const": "drained"
+        },
+        "head_seq": {
+          "$ref": "#/$defs/seq0"
+        }
+      }
+    },
+    "ack": {
+      "description": "C to R. Cumulative acknowledgement.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "through_seq"],
+      "properties": {
+        "t": {
+          "const": "ack"
+        },
+        "through_seq": {
+          "$ref": "#/$defs/seq0"
+        }
+      }
+    },
+    "acked": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "through_seq"],
+      "properties": {
+        "t": {
+          "const": "acked"
+        },
+        "through_seq": {
+          "$ref": "#/$defs/seq0"
+        }
+      }
+    },
+    "nudge": {
+      "description": "R to C. New mail is waiting for a connected host.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["t", "head_seq"],
+      "properties": {
+        "t": {
+          "const": "nudge"
+        },
+        "head_seq": {
+          "$ref": "#/$defs/seq0"
+        }
+      }
+    }
+  }
+}

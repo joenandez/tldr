@@ -34,7 +34,10 @@ import {
   readVerifiedInstalledPreSplitSource,
 } from "./tldr_agent_presplit_evidence.mjs";
 import { createProductStateRemoval } from "./tldr_agent_product_removal.mjs";
-import { waitForHelmLaunchdServices } from "./tldr_agent_helm_service_wait.mjs";
+import {
+  retryHelmActiveRunsRefusal,
+  waitForHelmLaunchdServices,
+} from "./tldr_agent_helm_service_wait.mjs";
 import {
   SOURCE_ROOT,
   TLDR_AGENT_STATUS_PORT,
@@ -69,8 +72,8 @@ export function requiresFreshPollForAegisStatus(status, override = null) {
       `tldr; Aegis state ${JSON.stringify(status)} blocks source activation`,
     );
   }
-  if (typeof override === "boolean") return override;
-  return status === "ready";
+  // tldr-9: a stale channel poll is degraded health, never a failed start.
+  return override === true;
 }
 export function createTldrAgentSourceInstallLifecycle({
   home = getHelmHome(),
@@ -228,7 +231,9 @@ export function createTldrAgentSourceInstallLifecycle({
     if (Number(result?.status ?? 1) !== 0) {
       let refusal = null;
       try {
-        refusal = JSON.parse(String(result?.stdout || ""))?.error || null;
+        // Helm's fail() writes {ok:false, errors:[{code, message}]} (scheduling/src/lib/json_io.mjs).
+        const parsed = JSON.parse(String(result?.stdout || ""));
+        refusal = parsed?.errors?.[0] || parsed?.error || null;
       } catch {
         refusal = null;
       }
@@ -245,9 +250,17 @@ export function createTldrAgentSourceInstallLifecycle({
         `Helm ${args.join(" ")} failed${detail ? `: ${detail}` : ""}`,
       );
       error.code = "helm_service_update_failed";
+      error.refusal_code = refusal?.code ?? null;
       throw error;
     }
   };
+  const runHelmServiceUpdate = () =>
+    retryHelmActiveRunsRefusal({
+      run: () => runHelmLifecycleCommand(["service", "update"]),
+      now,
+      sleep,
+      log: logLifecycle,
+    });
   const productRemoval = createProductStateRemoval({
     roots: { agent: home, helm: helmHome, tightbeam: tightbeamStateRoot },
     commandRunner,
@@ -262,16 +275,27 @@ export function createTldrAgentSourceInstallLifecycle({
     },
     prepareLifecycleState,
     verifyDaemon: async (daemon, { observeDaemon } = {}) => {
-      const aegisStatus = await readAegisStatus();
+      let aegisStatus = null;
+      try {
+        aegisStatus = await readAegisStatus();
+      } catch (error) {
+        // tldr-9: an unreachable broker is a degraded channel, not a failed
+        // start. A reachable broker in a blocking state still fails it below.
+        logLifecycle("warn", "aegis_status_unavailable", {
+          code: error?.code ?? null,
+          message: String(error?.message ?? error),
+        });
+      }
+      const requirePollFresh =
+        aegisStatus === null
+          ? requireFreshPoll === true
+          : requiresFreshPollForAegisStatus(aegisStatus, requireFreshPoll);
       const health = await waitForDaemonHealth({
         daemon,
         observeDaemon,
         home,
         port: TLDR_AGENT_STATUS_PORT,
-        requirePollFresh: requiresFreshPollForAegisStatus(
-          aegisStatus,
-          requireFreshPoll,
-        ),
+        requirePollFresh,
         expectedRuntimeIdentity: {
           ...tldrAgentSourceIdentity(),
           schema_version: readTldrAgentRuntimeSchemaVersion(home),
@@ -286,7 +310,7 @@ export function createTldrAgentSourceInstallLifecycle({
         throw error;
       }
       try {
-        runHelmLifecycleCommand(["service", "update"]);
+        await runHelmServiceUpdate();
         await waitForHelmLaunchdServices({
           commandRunner,
           nodePath,

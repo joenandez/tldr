@@ -19,7 +19,7 @@ const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 // Folder and runtime only: a stored launch command has no effect, so a retry
 // never presents it as configuration.
 const launchFlags = ({ cwd, runtime }) =>
-  ` --launch-cwd ${quote(cwd)} --launch-runtime ${runtime}`;
+  ` --launch-cwd ${quote(cwd)}${runtime ? ` --launch-runtime ${runtime}` : ""}`;
 // Launch info is per agent, so each launching name gets its own command.
 const retryCommand = (names, launches) => {
   const add = (rest) => `tldr-agents slack channels add ${rest}`;
@@ -40,7 +40,7 @@ export function setupRetryCommand(names, launches = {}) {
     .map((name) => ({
       name,
       cwd: launches[name].cwd,
-      runtime: launches[name].runtime,
+      runtime: launches[name].runtime ?? undefined,
     }));
   if (rows.length) {
     return `printf '%s' ${quote(JSON.stringify(rows))} | ${base} --agents-json -`;

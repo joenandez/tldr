@@ -1,5 +1,6 @@
 const SUPPORTED_AGENTS = new Set(["claude", "codex", "copilot"]);
 const SHELL_COMMANDS = new Set(["sh", "bash", "zsh"]);
+const RUNTIME_FLAGS = ["--agent", "--runtime-once", "--runtime"];
 
 function basename(command) {
   return typeof command === "string" ? command.split("/").pop() : null;
@@ -16,13 +17,17 @@ function academySelectedAgent(args) {
   for (let i = 2; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--") break;
-    if (arg === "--agent") {
-      const value = String(argv[i + 1] || "").trim();
-      return SUPPORTED_AGENTS.has(value) ? value : null;
-    }
-    if (arg.startsWith("--agent=")) {
-      const value = arg.slice("--agent=".length).trim();
-      return SUPPORTED_AGENTS.has(value) ? value : null;
+    // --runtime-once (alias --runtime) selects like --agent without persisting.
+    const flag = RUNTIME_FLAGS.find(
+      (f) => arg === f || arg.startsWith(`${f}=`),
+    );
+    if (flag) {
+      const value = (
+        arg === flag ? String(argv[i + 1] || "") : arg.slice(flag.length + 1)
+      ).trim();
+      // Academy spells Claude "claude-code" in its runtime flags.
+      const agent = value === "claude-code" ? "claude" : value;
+      return SUPPORTED_AGENTS.has(agent) ? agent : null;
     }
   }
   return "claude";

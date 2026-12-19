@@ -51,6 +51,7 @@ import { unifiedPackageFrontDoorPath, unifiedPackageTightbeamPath } from './pack
 import { CLAUDE_ENV, assertEnvObject, planEnv } from './claude_env.mjs';
 import { hookInstallRuntimeIds, installCopilotHooks, planCopilotHookRollback } from './copilot_hooks_install.mjs';
 import { isCopilotPluginHooksPath } from '../runtimes/copilot_contract.mjs';
+import { CODEX_LIFECYCLE_COMPOSE_PATTERNS } from '../integrations/subspace_hooks.mjs';
 import { atomicWriteHookSettings, readHookSettings, serializeHookSettings } from './hooks_install_io.mjs';
 
 export { admitHookContract, HOOK_ADMISSION_ERROR_CODES };
@@ -271,9 +272,8 @@ function isCompatibleCodexLifecycleGroup(event, group) {
     ?.map?.((hook) => hook?.command)
     .filter((command) => typeof command === 'string');
   if (!commands) return false;
-  if (event === 'SessionStart') return commands.some((command) => command.includes('subspace-codex-session-start.sh'));
-  if (event === 'Stop') return commands.some((command) => command.includes('subspace-codex-stop-lifecycle.sh'));
-  return false;
+  const patterns = CODEX_LIFECYCLE_COMPOSE_PATTERNS[event] ?? [];
+  return commands.some((command) => patterns.some((pattern) => command.includes(pattern)));
 }
 
 // Codex names an event in a trust key the way it names it in config.toml:

@@ -14,7 +14,7 @@ function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function logLaunchd(level, event, params) {
+export function logLaunchd(level, event, params) {
   process.stderr.write(
     `${JSON.stringify({ ts: new Date().toISOString(), level, event, params })}\n`,
   );

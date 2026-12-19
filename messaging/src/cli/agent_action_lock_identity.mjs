@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 
-import { observeProcessRow } from "./hook_process_tree.mjs";
+import { PS_COMMAND, observeProcessRow } from "./hook_process_tree.mjs";
 
 // A send fails if this times out, and this machine's load can spike past 200 ms.
 const PROCESS_OBSERVATION_TIMEOUT_MS = 2000;
@@ -18,17 +18,21 @@ function isCanonicalIdentity(identity) {
 }
 
 function observeProcess(pid) {
-  const row = observeProcessRow(pid, (command, args, options) =>
-    execFileSync(command, args, {
-      ...options,
-      env: {
-        ...options.env,
-        TZ: "UTC0",
-        LC_ALL: "C",
-        LANG: "C",
-      },
-      timeout: PROCESS_OBSERVATION_TIMEOUT_MS,
-    }),
+  const row = observeProcessRow(
+    pid,
+    (command, args, options) =>
+      execFileSync(command, args, {
+        ...options,
+        env: {
+          ...options.env,
+          TZ: "UTC0",
+          LC_ALL: "C",
+          LANG: "C",
+        },
+        timeout: PROCESS_OBSERVATION_TIMEOUT_MS,
+      }),
+    // By absolute path: a PATH search for bare `ps` timed sends out under load (ac-jfv.263).
+    PS_COMMAND,
   );
   return row
     ? {

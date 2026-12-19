@@ -1,6 +1,8 @@
 // `agent request --action-id`: the CLI side of a replay. The daemon is asked first (message.action_replay,
 // read-only), so a retry that replays existing work resolves and registers no recipient and creates nothing.
 
+import { parentWorkEffect } from "./agent_parent_work.mjs";
+
 /**
  * The notification channels a request names. A retry that replays must not need the channels to
  * be available now, so a failed selection falls back to the channels the caller typed and its error
@@ -79,6 +81,7 @@ function lookupAction({ client, session }, command, shape) {
       completion_mode: shape.completionMode,
       sender_endpoint_id: session.endpoint_id,
       process_generation: session.process_generation,
+      ...parentWorkEffect(command),
     },
   });
 }

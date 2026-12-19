@@ -6,6 +6,7 @@ import {
 import { runDaemonLoop } from "./daemon.mjs";
 import { runDaemonStatusServer } from "./daemon_status_server.mjs";
 import { fail, output } from "./json_io.mjs";
+import { daemonPath } from "../../../messaging/src/protocol/session_env.mjs";
 
 const PRODUCTION_STATUS_PORT = 45173;
 
@@ -148,6 +149,9 @@ export async function runDaemonCommand({
   command = "daemon.run",
   pretty = false,
 } = {}) {
+  // Whoever started this daemon (a launchd plist's short PATH, `helm-tasks daemon run` from any
+  // shell, an install on a trimmed PATH), the runs it spawns get the daemon PATH (ac-wp3la, ac-z7drh).
+  process.env.PATH = daemonPath();
   writeDaemonStartupCheckpoint({
     checkpoint: "runner_start",
     metadata: { once: Boolean(flags.once) },

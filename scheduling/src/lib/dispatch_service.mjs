@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { providerStartupWindowMs } from "./adapters/builtin_registry.mjs";
 import { executeJob } from "./executor.mjs";
 import { launchRecordedCommandUntilStarted } from "./executor_command_handoff.mjs";
 import {
@@ -1051,7 +1052,10 @@ async function executeAndFinalizeSkyhookAgent(
       runMode: reason === "manual" ? "direct" : "scheduled",
       memoryMode: opts.memoryMode || null,
       resolveOnStarted: true,
-      startupWindowMs: skyhookStartupWindowMs(job),
+      startupWindowMs: skyhookStartupWindowMs(
+        job,
+        providerStartupWindowMs(job),
+      ),
       onSpawn: (processInfo) => {
         spawned = true;
         liveChild = spawnIdentity(processInfo.pid);

@@ -51,7 +51,7 @@ const AWAITS_REPLACEMENT = `r.state = 'failed' AND r.replacement_failure_reason 
 // launch, no replacement awaiting admission, no admitted replacement whose own
 // launch is claimed or recent. Pending launches are judged in JS by the
 // resumer's rule (stillMoving).
-const NOTHING_COMING = `NOT EXISTS (SELECT 1 FROM resume_requests r WHERE r.endpoint_id = e.id
+export const NOTHING_COMING = `NOT EXISTS (SELECT 1 FROM resume_requests r WHERE r.endpoint_id = e.id
            AND (r.state = 'claimed' OR r.updated_at >= :cutoff OR (${AWAITS_REPLACEMENT})))
      AND NOT EXISTS (SELECT 1 FROM resume_requests r JOIN resume_requests rr ON rr.endpoint_id = r.replacement_endpoint_id
           WHERE r.endpoint_id = e.id AND (rr.state = 'claimed' OR rr.updated_at >= :cutoff))`;
@@ -66,14 +66,15 @@ const STOPPED = `e.state NOT IN ('busy', 'closed') AND (e.state = 'dead' OR e.ow
 const RETRY_NOTE = (keyMatch) =>
   `EXISTS (SELECT 1 FROM messages m WHERE m.app_id IN (SELECT id FROM applications) AND ${keyMatch} AND m.created_at >= :watermark)`;
 export const RETRIED_SINCE_INSTALL = `(${RETRY_NOTE(`m.idempotency_key IN (${Array.from({ length: MAX_HOLDER_RETRIES }, (_, i) => `'holder-retry:' || o.id || ':${i + 1}'`).join(", ")})`)}
-       OR ${RETRY_NOTE(`m.idempotency_key >= 'holder-limit:' || o.id || ':' AND m.idempotency_key < 'holder-limit:' || o.id || ';'`)})`;
-const UNFIRED_WAKE = (node) =>
+       OR ${RETRY_NOTE(`m.idempotency_key >= 'holder-limit:' || o.id || ':' AND m.idempotency_key < 'holder-limit:' || o.id || ';'`)}
+       OR ${RETRY_NOTE(`m.idempotency_key >= 'limit-recover:' || o.id || ':' AND m.idempotency_key < 'limit-recover:' || o.id || ';'`)})`;
+export const UNFIRED_WAKE = (node) =>
   `EXISTS (SELECT 1 FROM scheduled_wakes w WHERE w.attempt_id = ${node}.id AND w.fired_at IS NULL AND w.cancelled_at IS NULL)`;
 // ac-3d5.95 x jfv.161: a user's request abandoned on a dead holder is flagged for the brief, never noticed (Joe 2026-11-24).
-const ABANDONED_USER_REQUEST = `(a.resolution_reason = 'dead_holder_abandoned' AND EXISTS (
+export const ABANDONED_USER_REQUEST = `(a.resolution_reason = 'dead_holder_abandoned' AND EXISTS (
        SELECT 1 FROM message_effects me JOIN messages m ON m.id = me.message_id
         WHERE me.obligation_id = root.id AND me.effect = 'open' AND m.origin = 'inbound'))`;
-const OPEN_CHILD = (node) =>
+export const OPEN_CHILD = (node) =>
   `EXISTS (SELECT 1 FROM obligations c WHERE c.parent_id = ${node}.id AND c.status = 'open')`;
 
 const LEAF_SQL = `SELECT o.*, e.process_generation AS endpoint_generation, o.updated_at AS cursor_at, o.id AS cursor_id
@@ -85,7 +86,15 @@ const LEAF_SQL = `SELECT o.*, e.process_generation AS endpoint_generation, o.upd
      AND NOT ${OPEN_CHILD("o")} AND NOT ${UNFIRED_WAKE("o")} AND ${NOTHING_COMING}
    ORDER BY o.updated_at, o.id LIMIT :limit`;
 
-const ROOT_SQL = `SELECT a.*, root.updated_at AS cursor_at, root.id AS cursor_id
+// The cheap terms (status, ages, cursor, watermark, no live attempt) run in `root_stage`, MATERIALIZED, before any of the
+// costly correlated ones: SQLite runs a root-only term at the root loop, ahead of the join to `a`, so with every term in
+// one WHERE the told check ran for each open root (306 live) before the watermark cut them to 7 (ac-srg29.5). `root_stage`
+// keeps the ids in cursor order; the outer query reads the same rows by key under the same aliases and applies the rest,
+// scanning `root_stage` in that order (SQLite sees the stage's ORDER BY, so the outer needs no sort and LIMIT ends the scan at
+// the page's last row, as the old index walk did). So the rows, their order, the cursor columns and the LIMIT are the
+// single-WHERE form's.
+const ROOT_SQL = `WITH root_stage AS MATERIALIZED (
+    SELECT root.id AS root_id, a.id AS attempt_id, root.updated_at AS root_updated_at
     FROM obligations root
     JOIN obligations a ON a.id = (SELECT n.id FROM obligations n WHERE n.parent_id = root.id AND n.role = 'attempt' ORDER BY n.generation DESC LIMIT 1)
     JOIN endpoints e ON e.id = a.custodian_endpoint_id
@@ -95,9 +104,15 @@ const ROOT_SQL = `SELECT a.*, root.updated_at AS cursor_at, root.id AS cursor_id
      AND e.updated_at < :cutoff AND COALESCE(e.owner_process_exited_at, '') < :cutoff
      AND max(root.updated_at, a.updated_at) >= :watermark
      AND NOT EXISTS (SELECT 1 FROM obligations live WHERE live.parent_id = root.id AND live.role = 'attempt' AND live.status = 'open')
-     AND NOT ${ROOT_TOLD_SQL("root.id")} AND NOT ${ABANDONED_USER_REQUEST}
+   ORDER BY root.updated_at, root.id)
+  SELECT a.*, root.updated_at AS cursor_at, root.id AS cursor_id
+    FROM root_stage
+    JOIN obligations root ON root.id = root_stage.root_id
+    JOIN obligations a ON a.id = root_stage.attempt_id
+    JOIN endpoints e ON e.id = a.custodian_endpoint_id
+   WHERE NOT ${ROOT_TOLD_SQL("root.id")} AND NOT ${ABANDONED_USER_REQUEST}
      AND NOT ${OPEN_CHILD("a")} AND NOT ${UNFIRED_WAKE("a")} AND ${NOTHING_COMING}
-   ORDER BY root.updated_at, root.id LIMIT :limit`;
+   ORDER BY root_stage.root_updated_at, root_stage.root_id LIMIT :limit`;
 
 export const STALL_QUERIES = Object.freeze({ leaf: LEAF_SQL, root: ROOT_SQL });
 

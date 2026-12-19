@@ -1,16 +1,16 @@
 import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { Writable } from "node:stream";
 
+import { maskDestination } from "./owner_credentials.mjs";
 import {
-  maskDestination,
-  readOwnerCredentials,
-  writeOwnerCredentials,
-} from "./owner_credentials.mjs";
+  createPrompt,
+  ensureCredentials,
+  readCredentials,
+} from "./linux_setup_credentials.mjs";
 import { EMAIL_ROUTE } from "./starport_email_route.mjs";
 import { createEmailDisconnectMarker } from "./email_disconnect_marker.mjs";
 import { tldrAgentHomeFor } from "./store.mjs";
@@ -19,6 +19,7 @@ import {
   wslPlatformSteps,
   wslPlatformStatus,
 } from "./wsl_setup.mjs";
+import { lingerStep, unitActive, unitsStatus } from "./linux_units.mjs";
 import { registerOwnCopilotRuntime } from "./copilot_runtime_registration.mjs";
 import { projectCapabilities } from "./tldr_capabilities.mjs";
 import {
@@ -37,6 +38,11 @@ const UNIT = "helm-tasks.service";
 const KEY_FLAGS = /^--(api-?key|key|agentmail-key)(=|$)/;
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
+
+// Written when setup or repair finishes every step, removed when one starts:
+// with no email, it is the proof that the last run completed.
+const completeMarker = (env, home) =>
+  join(tldrAgentHomeFor({ env, userHome: home }), "linux-setup.complete");
 
 function log(level, event, fields = {}) {
   // stderr: stdout carries the JSON result. Never put the key in `fields`.
@@ -57,64 +63,11 @@ async function defaultRun(command, args) {
   }
 }
 
+export { createPrompt };
+
 const agents = (run, args) =>
   run(join(PACKAGE_ROOT, "bin", "tldr-agents"), args);
 const tasks = (run, args) => agents(run, ["tasks", ...args]);
-
-// Secret answers are not echoed on a TTY; piped input is one answer per line.
-export function createPrompt({
-  input = process.stdin,
-  output = process.stderr,
-} = {}) {
-  let muted = false;
-  const sink = new Writable({
-    write(chunk, _encoding, done) {
-      if (!muted) output.write(chunk);
-      done();
-    },
-  });
-  const rl = createInterface({ input, output: sink, terminal: !!input.isTTY });
-  const lines = input.isTTY ? null : rl[Symbol.asyncIterator]();
-  const ask = async (question, { secret = false } = {}) => {
-    if (!lines) {
-      // Show the question first; mute only the typed answer.
-      if (secret) output.write(question);
-      muted = secret;
-      const answer = await new Promise((done) =>
-        rl.question(secret ? "" : question, done),
-      );
-      if (secret) output.write("\n");
-      muted = false;
-      return answer.trim();
-    }
-    output.write(question);
-    const next = await lines.next();
-    return next.done ? "" : String(next.value).trim();
-  };
-  return { ask, close: () => rl.close() };
-}
-
-async function collectCredentials(prompt, given) {
-  const credentials = {
-    apiKey: await prompt.ask("AgentMail API key (hidden): ", { secret: true }),
-    inboxId: given.inboxId || (await prompt.ask("AgentMail inbox id: ")),
-    ownerAddress: given.ownerAddress || (await prompt.ask("Owner email: ")),
-  };
-  return credentials;
-}
-
-function readCredentials(home) {
-  try {
-    return { valid: true, credentials: readOwnerCredentials({ home }) };
-  } catch (error) {
-    return { valid: false, code: error.code ?? "owner_credentials_invalid" };
-  }
-}
-
-async function unitActive(run) {
-  const result = await run("systemctl", ["--user", "is-active", UNIT]);
-  return result.ok && result.stdout.trim() === "active";
-}
 
 async function defaultPoller() {
   return import("./linux_email_poller.mjs");
@@ -135,6 +88,25 @@ async function readRoutes(tightbeam) {
   }
 }
 
+function linuxState({
+  connected,
+  nativeStatus,
+  platformUp,
+  pollerRunnable,
+  setupComplete,
+  servicesHealthy,
+}) {
+  if (connected)
+    return platformUp && pollerRunnable ? "ready" : "repair-required";
+  // Email is optional: with no owner.json, ready needs a completed setup
+  // (marker) and live health; "not started" reads healthy, hence the marker.
+  const emailOff = nativeStatus === "unconfigured";
+  if (emailOff && !setupComplete) return "setup-required";
+  return emailOff && platformUp && servicesHealthy
+    ? "ready"
+    : "repair-required";
+}
+
 export async function linuxStatus({
   env = process.env,
   home = homedir(),
@@ -147,8 +119,9 @@ export async function linuxStatus({
 } = {}) {
   const cold = await probe();
   const credential = readCredentials(home);
-  const [active, pollerState, routes] = await Promise.all([
-    unitActive(run),
+  const [active, up, pollerState, routes] = await Promise.all([
+    unitActive(run, UNIT),
+    unitsStatus({ run, env, home, wsl }),
     poller()
       .then((mod) => mod.linuxEmailPollerStatus({ env, platform }))
       .catch(() => ({ present: false })),
@@ -174,13 +147,17 @@ export async function linuxStatus({
   });
   const wslState = wsl ? await wslPlatformStatus({ env, run, ...wsl }) : null;
   const connected = capabilities.email.state === "connected";
-  const state = connected
-    ? active && pollerState.runnable === true && !wslState?.missing.length
-      ? "ready"
-      : "repair-required"
-    : nativeStatus === "unconfigured"
-      ? "setup-required"
-      : "repair-required";
+  const platformUp = active && up.up && !wslState?.missing.length;
+  const state = linuxState({
+    connected,
+    nativeStatus,
+    platformUp,
+    pollerRunnable: pollerState.runnable === true,
+    setupComplete: existsSync(completeMarker(env, home)),
+    servicesHealthy:
+      capabilities.messaging.state === "ready" &&
+      capabilities.tasks.state === "ready",
+  });
   log("info", "linux_status", { state, email: capabilities.email.state });
   return {
     ok: true,
@@ -193,6 +170,7 @@ export async function linuxStatus({
             ? "setup"
             : "repair",
       capabilities,
+      warnings: up.warnings,
       linux: {
         credential: credential.valid
           ? { valid: true }
@@ -201,6 +179,10 @@ export async function linuxStatus({
           ? maskDestination(credential.credentials.ownerAddress)
           : null,
         unit: { name: UNIT, active },
+        units: up.units,
+        skipped: up.skipped,
+        relay: up.relay,
+        linger: up.linger,
         poller: pollerState,
         wsl: wslState,
       },
@@ -209,17 +191,8 @@ export async function linuxStatus({
   };
 }
 
-async function ensureCredentials({ home, given, prompt }) {
-  const current = readCredentials(home);
-  if (current.valid) return;
-  log("info", "linux_setup_prompt", { reason: current.code });
-  const p = prompt ?? createPrompt();
-  try {
-    writeOwnerCredentials(await collectCredentials(p, given), { home });
-  } finally {
-    if (!prompt) p.close();
-  }
-}
+const EMAIL_OFF_LINE =
+  "Email is off. Messaging and tasks work without it. To add it later, run: tldr-agents setup\n";
 
 const setupFailure = (operation, error) => ({
   ok: false,
@@ -245,11 +218,13 @@ export async function linuxSetup({
   poller = defaultPoller,
   tightbeam,
   status = linuxStatus,
+  probe = probeColdCapabilities,
   wsl = detectWsl({ env }),
   copilotRuntime = registerOwnCopilotRuntime,
 } = {}) {
   const steps = [];
   let copilot = null;
+  let email = false;
   const step = async (name, fn) => {
     log("info", "linux_setup_step", { operation, step: name });
     try {
@@ -273,7 +248,10 @@ export async function linuxSetup({
     const stop =
       wsl && (await wslPlatformSteps({ step, steps, env, run, ...wsl }));
     if (stop) return stop;
-    await step("credentials", () => ensureCredentials({ home, given, prompt }));
+    rmSync(completeMarker(env, home), { force: true });
+    await step("credentials", async () => {
+      email = await ensureCredentials({ home, given, prompt });
+    });
     await step("desired_state", async () =>
       checked(
         "desired_state",
@@ -287,6 +265,7 @@ export async function linuxSetup({
         ]),
       ),
     );
+    await lingerStep({ wsl, step, env, home, run });
     await step("service", async () =>
       checked("service", await tasks(run, ["service", "update"])),
     );
@@ -305,18 +284,31 @@ export async function linuxSetup({
         messaging: (args) => agents(run, ["messaging", ...args]),
       });
     });
-    await step("email_route", async () => {
-      const channel = tightbeam ?? (await defaultTightbeam(env, home));
-      const preflight = await channel.preflight();
-      if (preflight?.ok === false)
-        throw fail("tightbeam_preflight_failed", "tightbeam preflight failed");
-      const route = await channel.registerEmailChannel(EMAIL_ROUTE);
-      if (route?.ok === false)
-        throw fail("email_route_failed", "email route registration failed");
-    });
-    await step("poller", async () => {
-      const mod = await poller();
-      await mod.installLinuxEmailPoller({ env, platform });
+    if (email) {
+      await step("email_route", async () => {
+        const channel = tightbeam ?? (await defaultTightbeam(env, home));
+        const preflight = await channel.preflight();
+        if (preflight?.ok === false)
+          throw fail(
+            "tightbeam_preflight_failed",
+            "tightbeam preflight failed",
+          );
+        const route = await channel.registerEmailChannel(EMAIL_ROUTE);
+        if (route?.ok === false)
+          throw fail("email_route_failed", "email route registration failed");
+      });
+      await step("poller", async () => {
+        const mod = await poller();
+        await mod.installLinuxEmailPoller({ env, platform });
+      });
+    } else {
+      // Plain text for the person running setup; stdout stays JSON.
+      process.stderr.write(EMAIL_OFF_LINE);
+    }
+    await step("complete", async () => {
+      const marker = completeMarker(env, home);
+      mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
+      writeFileSync(marker, `${new Date().toISOString()}\n`);
     });
   } catch (error) {
     return setupFailure(operation, error);
@@ -326,6 +318,7 @@ export async function linuxSetup({
     home,
     platform,
     run,
+    probe,
     poller,
     tightbeam,
     wsl,

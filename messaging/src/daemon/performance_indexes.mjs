@@ -1,10 +1,28 @@
 import { withTransaction } from "./db.mjs";
 
+const CLOSE_COPY =
+  "CREATE INDEX deliveries_close_copy ON deliveries(source_obligation_id) WHERE route_reason = 'close.delivery_confirmed' AND created_at >= ''";
+
 // never-wait busy-line sweep (busy_line.mjs): range reads past its low-water mark and joins
 // deliveries by message, so no full scans. Performance only, so deliberately not a schema
 // version: a rolled-back schema-30 daemon must still open this database.
 // Returns `version` so openSchema can return the migrated schema version through it.
 export function ensurePerformanceIndexes(db, version) {
+  // Earlier builds of ac-srg29.5 made deliveries_close_copy with created_at > '', which drops a row whose created_at
+  // is ''. Replace a definition that differs (sqlite_master keeps the text without IF NOT EXISTS). Check, drop and
+  // create hold one write lock, as in ensureHolderStallIndexes: with the create outside it, an older build opening
+  // the same file between the two remade its own definition and this one kept it. Same name, so the plan tests and
+  // older daemons see one index.
+  withTransaction(db, () => {
+    const stored = db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'deliveries_close_copy'",
+      )
+      .get()?.sql;
+    if (stored === CLOSE_COPY) return;
+    if (stored !== undefined) db.exec("DROP INDEX deliveries_close_copy");
+    db.exec(CLOSE_COPY);
+  });
   db.exec(`
     CREATE INDEX IF NOT EXISTS messages_routed_inbound_created ON messages(created_at, id) WHERE origin = 'inbound' AND origin_channel_route_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS messages_agent_created ON messages(created_at) WHERE origin = 'agent';
@@ -19,7 +37,11 @@ export function ensurePerformanceIndexes(db, version) {
     CREATE INDEX IF NOT EXISTS reply_bindings_conversation ON reply_bindings(conversation_id);
     CREATE INDEX IF NOT EXISTS message_effects_handoff_offer ON message_effects(effect) WHERE effect = 'handoff.offer';
     -- A delivery's latest claim (delivery.claim's offer order) is a seek, not a scan of claim history.
-    CREATE INDEX IF NOT EXISTS claims_resource_latest ON claims(resource_type, resource_id, id);
+    -- resource_id leads (ac-srg29.5): with resource_type first, the planner (no statistics) took this
+    -- whole-history index for every "resource_type = ? AND state = 'claimed'" read over the
+    -- claimed-only partial index, and the resumer's 1 s tick walked every claim of the type.
+    DROP INDEX IF EXISTS claims_resource_latest;
+    CREATE INDEX IF NOT EXISTS claims_resource_id_latest ON claims(resource_id, resource_type, id);
     -- The channel-copy sweep and route retire (channel_copy_sweep.mjs) read only unfinished channel copies (ac-uc6tr).
     CREATE INDEX IF NOT EXISTS deliveries_channel_open ON deliveries(created_at) WHERE channel_route_id IS NOT NULL AND state IN ('pending', 'claimed') AND read_at IS NULL;
     -- Owner-process reconciliation, every listener pass: each WHERE repeats its query's own terms
@@ -27,7 +49,60 @@ export function ensurePerformanceIndexes(db, version) {
     -- rows instead of every endpoint (ac-srg29.3).
     CREATE INDEX IF NOT EXISTS endpoints_owner_unexited ON endpoints(state) WHERE owner_process_pid IS NOT NULL AND owner_process_exited_at IS NULL;
     CREATE INDEX IF NOT EXISTS endpoints_owner_exited_busy ON endpoints(state) WHERE state = 'busy' AND owner_process_pid IS NOT NULL AND owner_process_exited_at IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS endpoints_owner_exited_revivable ON endpoints(state) WHERE state = 'idle' AND launch_mode IS NOT 'non_interactive' AND owner_process_pid IS NOT NULL AND owner_process_exited_at IS NOT NULL`);
+    CREATE INDEX IF NOT EXISTS endpoints_owner_exited_revivable ON endpoints(state) WHERE state = 'idle' AND launch_mode IS NOT 'non_interactive' AND owner_process_pid IS NOT NULL AND owner_process_exited_at IS NOT NULL;
+    -- ac-jfv.204: the false-exit clear looks up recorded exits by the pids a snapshot shows alive (owner_absence.mjs).
+    CREATE INDEX IF NOT EXISTS endpoints_owner_exited_pid ON endpoints(owner_process_pid) WHERE owner_process_exited_at IS NOT NULL;
+    -- ac-jfv.204: the idle gate reads only recent recorded exits (owner_absence.mjs ANY_EXITED_OWNER): a range seek, not a scan of every recorded exit.
+    CREATE INDEX IF NOT EXISTS endpoints_owner_exited_at ON endpoints(owner_process_exited_at) WHERE owner_process_exited_at IS NOT NULL;
+    -- lifecycle.view and delivery.claim on the live database (ac-srg29.5): each read scanned a whole table on the
+    -- daemon's main thread. A database with no planner statistics plans from the SQL and the indexes alone, and an
+    -- older daemon after a rollback runs its own SQL against these, so each index is opt-in: SQLite uses a partial
+    -- index only for a query whose WHERE implies every term of the index's WHERE, so its terms admit only the
+    -- statements it is for, and each of those reads a subset of the rows its old plan read, for any data.
+    -- test/unit/index_plan_differential.test.mjs holds the statements each one serves; add an index only with that diff.
+    -- Round-2 builds of this step made these three; a database that ran one still holds them.
+    DROP INDEX IF EXISTS endpoints_principal;
+    DROP INDEX IF EXISTS deliveries_source_obligation;
+    DROP INDEX IF EXISTS deliveries_open_endpoint_route_created;
+    -- One root's acknowledgements in flight (lifecycle.view ack_in_flight, and an acknowledging update's guard): only active
+    -- acks, so any statement that can use it reads a subset of the active rows it scanned before. No opt-in term.
+    CREATE INDEX IF NOT EXISTS deliveries_ack_in_flight ON deliveries(source_obligation_id) WHERE route_reason = 'ack.provider_confirmed' AND state IN ('pending', 'claimed');
+    -- One root's staged close copies (rootResolution's staged CTE). created_at >= '' holds for every non-NULL text,
+    -- '' included (TEXT NOT NULL admits it and state import does not check it), and is the opt-in: only a query
+    -- that states it verbatim can use the index, so the readers that start from the root's close effects and fetch
+    -- copies by message (hasActiveStagedResolution, activeStagedResolution, the latest-resolution read,
+    -- stagedResolutionFacts, here and in older daemons) keep that plan. created_at IS NOT NULL would not do: SQLite
+    -- drops that term from a query, created_at being NOT NULL. Created above, under the write lock (CLOSE_COPY).
+    -- One root's scheduled wakes after a time (lifecycle.view operator wake count). A query's created_at > ? implies
+    -- created_at IS NOT NULL, so only a ranged read of the literal 'scheduled.wake' opts in; the dead-holder lookup
+    -- (endpoint, root, no time) keeps its endpoint seek.
+    CREATE INDEX IF NOT EXISTS deliveries_scheduled_wake ON deliveries(source_obligation_id, created_at) WHERE route_reason = 'scheduled.wake' AND created_at IS NOT NULL;
+    -- One endpoint's open copies oldest first (delivery.claim by endpoint, with or without channel_route_id): only
+    -- active rows, in claim order, so no temp b-tree. Every user names one endpoint and the active states, and before
+    -- it read that endpoint's rows (deliveries_endpoint_unread) or every active row; live has one route per endpoint,
+    -- so the consumer's poll reads the same rows as it would on (endpoint, route). No opt-in term.
+    CREATE INDEX IF NOT EXISTS deliveries_open_endpoint_created ON deliveries(endpoint_id, created_at, id) WHERE state IN ('pending', 'claimed');
+    -- The resumer's 1 s tick (ac-srg29.5 step 2). Each index's WHERE is a term its statements state verbatim and no
+    -- other statement needs, so only they opt in; each reads a subset of the rows the old plan read, for any data.
+    -- The pending queue in claim order (the resumer's candidates read, which adds the term; before, a
+    -- scan of every resume request). created_at >= '' is the opt-in and holds for every row (TEXT NOT NULL, '' included):
+    -- a read of one message's or endpoint's pending requests states state = 'pending' without it and keeps its seek,
+    -- where a bare state = 'pending' index would make it read the whole queue. The key leads with the constant state
+    -- so it plans as a seek and the ORDER BY needs no sort.
+    CREATE INDEX IF NOT EXISTS resume_requests_pending ON resume_requests(state, created_at, id) WHERE state = 'pending' AND created_at >= '';
+    -- Failed requests with no replacement, by the typed reason (the replacement-recovery read; before, every request with
+    -- no replacement). Both key columns are the read's own equalities, so it reads a subset of the rows it did.
+    CREATE INDEX IF NOT EXISTS resume_requests_failed_reason ON resume_requests(replacement_failure_reason, replacement_endpoint_id) WHERE state = 'failed';
+    -- Endpoints with a live launch-token owner (run_input liveRunCandidates; before, every endpoint).
+    CREATE INDEX IF NOT EXISTS endpoints_live_owned ON endpoints(state) WHERE owner_launch_token IS NOT NULL AND owner_process_exited_at IS NULL;
+    -- Endpoints holding unread mail, then each one's unread copies by age (the resumer's successor read, a loose index scan:
+    -- min(endpoint_id) seeks one endpoint per step, and a surviving endpoint's window is a range seek). created_at >= '' is
+    -- the opt-in and holds for every row (TEXT NOT NULL, '' included): the read states it verbatim, and the other unread
+    -- readers (deliveries_unread_created's, the by-endpoint ones) do not, so they keep their plans. Only unread rows, so
+    -- for any data a plan that can use it reads a subset of the unread rows the old stage read.
+    CREATE INDEX IF NOT EXISTS deliveries_unread_endpoint_created ON deliveries(endpoint_id, created_at) WHERE read_at IS NULL AND state != 'failed' AND created_at >= '';
+    -- Deliveries whose takeover was decided (availabilityTakeoverReplay; before, every delivery of the endpoint).
+    CREATE INDEX IF NOT EXISTS deliveries_takeover_decided ON deliveries(endpoint_id, message_id) WHERE takeover_decided_at IS NOT NULL`);
   ensureSenderEndpointIndex(db);
   ensureHostBindings(db);
   return version;

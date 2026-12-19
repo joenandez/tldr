@@ -3,18 +3,23 @@
 // §2, §3; the state ownership contract "State root layout".
 
 import fs from 'node:fs';
+import { DAEMON_DRAIN_DEADLINE_MS, DAEMON_EXIT_MARGIN_MS } from '../protocol/daemon_stop_policy.mjs';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 
 import { DAEMON_VERSION, PROTOCOL_VERSION } from '../protocol/envelope.mjs';
 import { resolveStateRoot, ensureStateRoot, acquireDaemonLock } from './state_root.mjs';
 import { openDatabase } from './db.mjs';
+import { startIdleCheckpoint } from '../protocol/sqlite_idle_checkpoint.mjs';
+import { logStateFsCheck } from '../protocol/state_fs_check.mjs';
 import { openSchema } from './schema.mjs';
 import { createRuntimeSnapshot, loadPersistedRuntimeEntries } from './runtime_store.mjs';
 import { buildOpTable } from './ops/index.mjs';
 import { createServer } from './server.mjs';
 import { createEventBus } from './event_bus.mjs';
+import { installEndpointChangeFeed } from './endpoint_change_feed.mjs';
 import { startResumer, resolveResumerSettings } from './resumer.mjs';
 import { startListenerReconciler } from './listener_reconciler.mjs';
+import { startListenerWatchdog } from './listener_watchdog.mjs';
 import { resolveResumeStaleAfterMs } from './ops/message_shared.mjs';
 import { registerUserRouteSignal } from '../protocol/user_route_signal.mjs';
 
@@ -61,6 +66,10 @@ export async function startDaemon({
   // test/conformance/helpers/daemon_process.mjs constructs its daemon with
   // `withResumer: false`.
   withResumer = true,
+  // How long stop() waits for in-flight reconcile passes (ac-498gc); tests pass a short one.
+  drainDeadlineMs = DAEMON_DRAIN_DEADLINE_MS,
+  // Idle WAL checkpoint timing ({ idleMs, tickMs }); tests pass short ones (acad-104).
+  idleCheckpoint = {},
 } = {}) {
   const paths = ensureStateRoot(stateRoot);
   const lock = acquireDaemonLock(stateRoot);
@@ -76,6 +85,9 @@ export async function startDaemon({
   let loopLagTimer;
   try {
     db = openDatabase(paths.db);
+    const log = (level, entry) => logger[level](entry);
+    logStateFsCheck({ log, stateDir: stateRoot });
+    startIdleCheckpoint(db, paths.db, { log, ...idleCheckpoint }); // db.close() stops it
     db.logger = logger; // read by settleThreadOwners
     const schemaVersion = openSchema(db);
 
@@ -112,6 +124,9 @@ export async function startDaemon({
       // this window are never resume candidates (message_shared.mjs).
       resumeStaleAfterMs: resolveResumeStaleAfterMs(process.env),
     };
+
+    // After openSchema: a table-rebuild migration drops TEMP triggers.
+    installEndpointChangeFeed(context);
 
     registerUserRouteSignal(db, { stateRoot, logger });
     const opTable = buildOpTable();
@@ -162,9 +177,22 @@ export async function startDaemon({
       if (stopping) return stopping;
       stopping = (async () => {
         logger.info({ event: 'daemon_stopping' });
+        const startedAt = Date.now();
         clearInterval(loopLagTimer);
         loopDelay.disable();
-        await listenerReconciler.stop();
+        // ac-498gc: a reconcile pass ran p90 54 s, max 93 s under load, and stop() used to wait for
+        // it with no bound, past launchd's kill. Past the drain deadline the pass is abandoned: it
+        // is re-runnable work the next daemon redoes. The database stays open under it (ac-srg29:
+        // no teardown under a pass); the process exit right after this stop ends both.
+        let deadline;
+        const drained = await Promise.race([
+          listenerReconciler.stop().then(() => true),
+          new Promise((resolve) => { deadline = setTimeout(() => resolve(false), drainDeadlineMs); }),
+        ]);
+        clearTimeout(deadline);
+        if (!drained) {
+          logger.warn({ event: 'daemon_stop_drain_deadline', params: { deadline_ms: drainDeadlineMs }, result: { abandoned: 'reconcile_pass' }, status: 'abandoned', latency_ms: Date.now() - startedAt });
+        }
         resumer.stop();
         await handle.close();
         try {
@@ -172,9 +200,9 @@ export async function startDaemon({
         } catch (err) {
           if (err.code !== 'ENOENT') logger.warn({ event: 'socket_unlink_failed', message: err.message });
         }
-        db.close();
+        if (drained) db.close();
         lock.release();
-        logger.info({ event: 'daemon_stopped' });
+        logger.info({ event: 'daemon_stopped', params: { drained }, latency_ms: Date.now() - startedAt });
         await new Promise((resolve) => logStream.end(resolve));
       })();
       return stopping;
@@ -206,20 +234,36 @@ export async function startDaemon({
 /**
  * Wires SIGINT/SIGTERM to a graceful stop() + process.exit(0), and logs an
  * uncaughtException / unhandledRejection as a lifecycle error before
- * re-throwing. Kept separate from startDaemon so the daemon lifecycle
- * itself stays testable without touching process-global signal state.
+ * re-throwing. Also starts the listener watchdog (acad-102): a daemon whose
+ * own socket stopped answering while its event loop is healthy stops the
+ * same way and exits 1, so systemd (Restart=always) starts a fresh one; on
+ * macOS the next client's ensureDaemon does. Kept separate from startDaemon
+ * so the daemon lifecycle itself stays testable without touching
+ * process-global signal state. `exit` and `listener` (probe settings) are
+ * test seams.
  */
-export function attachProcessLifecycle(daemon) {
-  const shutdown = (signal) => {
+export function attachProcessLifecycle(daemon, { exit = process.exit, listener = {} } = {}) {
+  const shutdown = (signal, code = 0) => {
+    watchdog.stop();
     daemon.logger.info({ event: 'signal_received', signal });
     daemon
       .stop()
-      .then(() => process.exit(0))
+      .then(() => exit(code))
       .catch((err) => {
         daemon.logger.error({ event: 'shutdown_failed', message: err.message });
-        process.exit(1);
+        exit(1);
       });
   };
+  const watchdog = startListenerWatchdog({
+    socketPath: daemon.paths.socket,
+    logger: daemon.logger,
+    ...listener,
+    onDead: () => {
+      // A stop stuck past its own bounds must not keep a deaf daemon alive.
+      setTimeout(() => exit(1), DAEMON_DRAIN_DEADLINE_MS + DAEMON_EXIT_MARGIN_MS).unref();
+      shutdown('LISTENER_DEAD', 1);
+    },
+  });
   process.once('SIGINT', () => shutdown('SIGINT'));
   process.once('SIGTERM', () => shutdown('SIGTERM'));
 

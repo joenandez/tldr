@@ -34,10 +34,10 @@ import {
   wakeMessageKey,
 } from "./scheduled_wakes.mjs";
 
+import { heldRule } from "./held_rule.mjs";
+
 export const REWAKE_AFTER_MS = 60 * 60 * 1000;
 
-const RULE =
-  "answer, or say what you're doing and when you'll report back; `reply` keeps the request open; only `complete` closes it; `delegate --at` parks it.";
 const USER_NOTICE =
   "The agent holding your request was woken to continue it an hour ago and has not reported back. Your request remains open.";
 const USER_LAUNCH_NOTICE =
@@ -79,7 +79,7 @@ function wakeBody(rootId, rewake) {
   const head = rewake
     ? `No update arrived after your scheduled wake. You are being woken again for your held request ${rootId}.`
     : `You were woken for your held request ${rootId}.`;
-  return `${head} Please ${RULE}`;
+  return `${head} ${heldRule(rootId)}`;
 }
 
 // `work.note` ({ key, body, notice }) replaces the wake's own text (ac-4p2j0).

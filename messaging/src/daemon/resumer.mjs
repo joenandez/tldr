@@ -2,7 +2,8 @@
 //
 // Plan phase 4 «Resume: the daemon spawns directly». This is not a
 // scheduler (plan Out-of-Bounds 1): it holds no queue of future work, no
-// cron, no capacity control, and no retry policy of its own. It reads the
+// cron, no capacity control of its own and no retry policy of its own (the one
+// bound is how long a tick's candidate loop may run: resume_tick_budget.mjs). It reads the
 // durable `resume_requests` queue the daemon already writes, admits the
 // oldest pending request per endpoint through the existing bounded-lease
 // primitive (`ops/claims_shared.mjs`), and starts one child per admitted
@@ -34,6 +35,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -49,8 +51,11 @@ import { MAX_RESUME_ATTEMPTS, USAGE_LIMIT_NOTICE, USAGE_LIMIT_REASON, holdClaimF
 import { selectablePendingSql, selectableRuntimes } from './resume_candidate.mjs';
 import { prepareResumeDebugLog, stderrTail } from './resume_debug_log.mjs';
 export { RESUME_DEBUG_RETAINED_BYTES, RESUME_DEBUG_RETAINED_LOGS } from './resume_debug_log.mjs';
+import { removeWakePromptFile, withBriefFile, writeWakeBriefFile } from './wake_prompt_file.mjs';
 import { COPILOT_SESSION_UNAVAILABLE, copilotLoadFailed, planCopilotWake, refuseCopilotWake, wakeStdin } from './copilot_wake.mjs';
+import { fenceSnapshotFor, fencedAgentOf, refuseFencedHome } from './home_fence.mjs';
 import { WAKE_MESSAGE_ID } from '../runtimes/copilot_wake_contract.mjs';
+import { launchCommand } from '../runtimes/launch_seam.mjs';
 import { createRuntimeRegistry } from '../runtimes/registry.mjs';
 import { generateId } from '../protocol/ids.mjs';
 import { parseBodyMessageIds } from '../protocol/arrival_block.mjs';
@@ -63,12 +68,12 @@ import { hasUnreadScheduledWake } from './scheduled_wakes.mjs';
 import { endpointHasWakingUnreadSql, RECOVERY_REPLACEMENT_ROUTE_REASON, stageTerminalResumeFailureNotice } from './lifecycle_transition.mjs';
 import { stageCwdGoneSenderNotice } from './cwd_gone_notice.mjs';
 import { DEAD_HEADLESS_EXIT_SQL, successorBranchFor } from './listener_owner_loss.mjs';
-import { DEFAULT_RESUME_STALE_AFTER_MS, ELIGIBLE_SUCCESSOR_DELIVERY_SQL, pushLiveDeliveryEvents, UNRESUMED_UNREAD_MESSAGES_SQL } from './ops/message_shared.mjs';
+import { DEFAULT_RESUME_STALE_AFTER_MS, ELIGIBLE_SUCCESSOR_DELIVERY_SQL, pushLiveDeliveryEvents } from './ops/message_shared.mjs';
 import { publishPresentation } from './ops/listener_operations.mjs';
 import { maybeRequestHostWake } from './session_host.mjs';
 import { runBusyLineSweep } from './busy_line.mjs';
 import { renderNotification } from '../cli/arrival_notification.mjs';
-import { withoutSessionEnv } from '../protocol/session_env.mjs';
+import { daemonEnv, withoutSessionEnv } from '../protocol/session_env.mjs';
 import { notificationContext } from './ops/notification_context.mjs';
 import { endpointReadsInbox } from './ops/session_notice.mjs';
 import { processObserverFor } from './process_table.mjs';
@@ -77,7 +82,10 @@ import { classifyQueueRefusal, isHostProbePending, isThreadWriterConflict, onHos
 import { liveRunHost, pushToLiveRuns } from './run_input.mjs';
 import { isSafeSessionId } from '../protocol/session_paths.mjs';
 import { restoreTakeoverPredecessor } from './ops/takeover_reclaim.mjs';
-import { earlierWorkExistsSql } from './ops/delivery_admission.mjs';
+import { asksNothingSql, earlierWorkExistsSql } from './ops/delivery_admission.mjs';
+import { budgetedCandidates } from './resume_tick_budget.mjs';
+import { UNRESOLVABLE_HOME, academyPrincipalRef, checkHomeRuntime, runtimeSwitchWake } from './runtime_follows_home.mjs';
+import { homeAwareTick, homeKeepsRuntime } from './runtime_home_lookup.mjs';
 
 // One indexed query per second against the pending queue. Not a schedule:
 // nothing is planned for a future time, the tick only asks whether the
@@ -245,13 +253,13 @@ function checkLaunchFence(db, endpointId, observeProcess, liveOwners, nowMs) {
   const before = readOwnerFence(db, endpointId);
   const observation = recentlyAlive(liveOwners, endpointId, before, nowMs) ?? observeOwnerLiveness(before, observeProcess);
   const after = readOwnerFence(db, endpointId);
-  if (!sameOwnerFence(before, after)) return { outcome: 'deferred', liveness: observation.liveness, reason: 'owner_changed' };
+  if (!sameOwnerFence(before, after)) return { outcome: 'deferred', liveness: observation.liveness, reason: 'owner_changed', owner: before };
   if (observation.liveness === 'alive' || observation.liveness === 'pending') {
     if (observation.liveness === 'alive' && !observation.reused) liveOwners.set(endpointId, { owner: before, observedAtMs: nowMs });
-    return { outcome: 'deferred', liveness: observation.liveness, reason: observation.liveness === 'alive' ? 'owner_alive' : 'owner_observation_pending' };
+    return { outcome: 'deferred', liveness: observation.liveness, reason: observation.liveness === 'alive' ? 'owner_alive' : 'owner_observation_pending', owner: before };
   }
   liveOwners.delete(endpointId);
-  return { outcome: 'launch', liveness: observation.liveness, reason: observation.reason, error: observation.error };
+  return { outcome: 'launch', liveness: observation.liveness, reason: observation.reason, error: observation.error, owner: before };
 }
 
 // A live owner is re-observed at most once per window instead of running `ps`
@@ -269,6 +277,9 @@ function liveOwnersFor(context) {
   }
   return liveOwners;
 }
+
+// True while the fence's cached live-owner reading still holds: a wake it defers needs no home lookup in that window.
+export const ownerRecentlyAlive = (context, endpointId, nowMs) => recentlyAlive(liveOwnersFor(context), endpointId, readOwnerFence(context.db, endpointId), nowMs) !== null;
 
 function recentlyAlive(liveOwners, endpointId, owner, nowMs) {
   const cached = liveOwners.get(endpointId);
@@ -304,6 +315,49 @@ function logLaunchFence(context, request, fence) {
   });
 }
 
+// What stops a launch whatever its owner is doing: the endpoint woke or closed, or a sibling request holds a live claim.
+// Reads only. The loop asks it before it builds a brief; the claim transaction asks again under the write lock.
+function claimBlock(db, request, nowIso) {
+  const current = db.prepare('SELECT state, launch_mode, owner_process_exited_at FROM endpoints WHERE id = ?').get(request.endpoint_id);
+  if (!isResumerEligibleEndpoint(db, request.endpoint_id, request.id) || !endpointHasWakingUnread(db, request.endpoint_id)) {
+    return { skipped: true, endpointState: current?.state ?? null, endpointLaunchMode: current?.launch_mode ?? null };
+  }
+  const activeEndpointClaim = db
+    .prepare(
+      `SELECT active.id AS active_request_id, active_claim.lease_expires_at AS lease_expires_at
+         FROM resume_requests active
+         JOIN claims active_claim ON active_claim.resource_type = 'resume_request' AND active_claim.resource_id = active.id AND active_claim.state = 'claimed'
+        WHERE active.endpoint_id = ? AND active.id != ? AND active.state = 'claimed' AND active_claim.lease_expires_at > ?
+        ORDER BY active_claim.claimed_at ASC, active.id ASC
+        LIMIT 1`,
+    )
+    .get(request.endpoint_id, request.id, nowIso);
+  return activeEndpointClaim ? { skipped: true, activeEndpointClaim } : { current };
+}
+
+// The request stays pending for a later tick; no attempt is spent.
+function logClaimSkip({ context, request, claim, now }) {
+  if (claim.launchFence) {
+    logLaunchFence(context, request, claim.launchFence);
+    if (claim.launchFence.reason === 'owner_alive') maybeRequestHostWake(context, { endpointId: request.endpoint_id, wakeId: request.id, now });
+  } else if (claim.activeEndpointClaim) {
+    logEndpointLaunchCoalesced(context.logger, {
+      endpointId: request.endpoint_id,
+      queuedRequestId: request.id,
+      activeRequestId: claim.activeEndpointClaim.active_request_id,
+      leaseExpiresAt: claim.activeEndpointClaim.lease_expires_at,
+    });
+  } else {
+    context.logger?.info({
+      event: 'resume_skipped_endpoint_not_resumable',
+      resume_request_id: request.id,
+      endpoint_id: request.endpoint_id,
+      endpoint_state: claim.endpointState,
+      endpoint_launch_mode: claim.endpointLaunchMode,
+    });
+  }
+}
+
 export function resumableEndpointParams() {
   return [RESUMER_LAUNCH_MODE, ...RESUMABLE_ENDPOINT_STATES, RESUMER_LAUNCH_MODE, RESUMER_LAUNCH_MODE];
 }
@@ -332,17 +386,17 @@ function unreadDeliveriesForEndpoint(db, endpointId) {
               m.origin = 'inbound' AND m.origin_channel_route_id IS NOT NULL AS has_external_origin
          FROM deliveries d JOIN messages m ON m.id = d.message_id
         WHERE d.endpoint_id = ? AND d.state != 'failed' AND d.read_at IS NULL
-        ORDER BY d.created_at ASC, d.id ASC`,
+        ORDER BY ${asksNothingSql('d')} ASC, d.created_at ASC, d.id ASC`,
     )
     .all(endpointId);
 }
 
 /**
  * ac-kf9rt: the unread user messages whose body rides the brief (id -> body).
- * Only a leading run of them, in receive order: a message is receipted
- * oldest-first, so a body shown behind a bodiless unread one could never be
- * marked read. A typed notice, a delivery a takeover decided, and every
- * delivery of an availability-takeover relaunch carry none (no receipt path
+ * Only a leading run of them, in admission order (live work, then closed work;
+ * ac-jfv.254.2.4): the busy mark receipts so, and a body shown behind a bodiless
+ * unread one could never be marked read. A typed notice, a takeover-decided
+ * delivery and every takeover-relaunch delivery carry none (no receipt path
  * could mark them from a shown body), and they end the run.
  */
 export function briefBodies(unread, { pendingContext = new Map(), takeover = false } = {}) {
@@ -359,8 +413,8 @@ export function briefBodies(unread, { pendingContext = new Map(), takeover = fal
 /**
  * ac-kf9rt v2: the ids whose body this launch's stdin brief shows (its rendered
  * `bodies=`, so the cap is respected) carry the launch token; that launch's
- * own busy mark receipts them (ops/endpoint_state_set.mjs). An argv, queue or
- * Copilot brief has no body, so nothing is stamped. Never a read.
+ * own busy mark receipts them (ops/endpoint_state_set.mjs). A Copilot wake stamps its
+ * brief file's text. An argv or queue brief has no body, so nothing is stamped. Never a read.
  */
 function stampBriefLaunch(db, { endpointId, prompt, launchToken }) {
   const ids = parseBodyMessageIds(prompt);
@@ -420,9 +474,36 @@ function materializeSuccessorRequests(db, now, { staleAfterMs = DEFAULT_RESUME_S
   const staleBefore = new Date(nowMs - staleAfterMs).toISOString();
   const endpointIds = db
     .prepare(
-      `SELECT e.id
-         FROM endpoints e -- driven by the few endpoints holding an eligible delivery, not a walk of every endpoint (ac-srg29)
-        WHERE e.id IN (SELECT d.endpoint_id FROM deliveries d WHERE d.message_id IN (${UNRESUMED_UNREAD_MESSAGES_SQL}) AND ${ELIGIBLE_SUCCESSOR_DELIVERY_SQL}) AND (${successorEligiblePredicate()})
+      // Driven by the few endpoints holding an eligible delivery, not a walk of every endpoint (ac-srg29), and the
+      // unread window is cut to deliveries whose endpoint could be eligible before the per-message checks run
+      // (ac-srg29.5): most unread mail waits on endpoints with no owner exit (a live or placeholder session), and each
+      // of its copies cost two seeks to reject. The MATERIALIZED stage (unread_window) fixes that order, and it is a
+      // loose index scan: `ep` walks the distinct endpoints holding unread mail, one seek each, then the endpoint test
+      // runs, then only a survivor's window rows are read (endpoint_id = ?, created_at >= ?). Bridge endpoints
+      // (launch_mode NULL, never read) hold most of the pile and cost one seek, not one row each. The walk costs one step per
+      // endpoint holding any unread copy, of any age (stale mail is never read or deleted), so it grows with those endpoints,
+      // not with the window. The window bound comes before the opt-in term: SQLite seeks on the first of two equal-cost
+      // lower bounds, and a seek at '' reads a survivor's whole stale backlog. Same rows for any
+      // data: `ep` lists every endpoint with an unread non-failed copy, and the join's own terms are the old stage's,
+      // the endpoint test a conjunct of every branch of successorEligiblePredicate (dead, or idle with launch_mode = ?
+      // and an owner exit; a provider session id); ELIGIBLE_SUCCESSOR_DELIVERY_SQL still runs on the staged rows in
+      // full. Every deliveries term but the window start repeats deliveries_unread_endpoint_created's WHERE, which
+      // opts the statement in (created_at >= '' holds for every row); no INDEXED BY. The stage's `?`s are staleBefore and
+      // RESUMER_LAUNCH_MODE, as in the idle branch.
+      `WITH RECURSIVE ep(id) AS (
+          SELECT min(endpoint_id) FROM deliveries WHERE read_at IS NULL AND state != 'failed' AND created_at >= ''
+          UNION ALL
+          SELECT (SELECT min(endpoint_id) FROM deliveries WHERE read_at IS NULL AND state != 'failed' AND created_at >= '' AND endpoint_id > ep.id)
+            FROM ep WHERE ep.id IS NOT NULL),
+       unread_window AS MATERIALIZED (
+          SELECT u.id, u.endpoint_id, u.message_id, u.state, u.read_at, u.created_at
+            FROM ep JOIN endpoints c ON c.id = ep.id
+            JOIN deliveries u ON u.endpoint_id = c.id AND u.read_at IS NULL AND u.state != 'failed' AND u.created_at >= ? AND u.created_at >= ''
+           WHERE (c.state = 'dead' OR (c.state = 'idle' AND c.launch_mode = ? AND c.owner_process_exited_at IS NOT NULL))
+             AND c.provider_session_id IS NOT NULL AND length(c.provider_session_id) > 0)
+       SELECT e.id
+         FROM endpoints e
+        WHERE e.id IN (SELECT d.endpoint_id FROM unread_window d WHERE ${ELIGIBLE_SUCCESSOR_DELIVERY_SQL}) AND (${successorEligiblePredicate()})
           AND ${NOT_SUPERSEDED_ENDPOINT}
           AND ${endpointHasWakingUnreadSql('e.id')}
           AND NOT EXISTS (
@@ -432,7 +513,7 @@ function materializeSuccessorRequests(db, now, { staleAfterMs = DEFAULT_RESUME_S
           AND (max(coalesce(julianday(e.updated_at), 0), coalesce(julianday(e.created_at), 0)) >= julianday(?) - 1.0 / 1440
                OR EXISTS (SELECT 1 FROM deliveries sw WHERE sw.endpoint_id = e.id AND sw.route_reason = 'scheduled.wake' AND sw.read_at IS NULL AND sw.state != 'failed'))`,
     ) // stale test: a minute wider than the exact JS check below (the authority); assumes Z-suffixed ISO times, as the daemon writes
-    .all(staleBefore, staleBefore, ...successorEligibleParams(), staleBefore).map((row) => row.id);
+    .all(staleBefore, RESUMER_LAUNCH_MODE, staleBefore, ...successorEligibleParams(), staleBefore).map((row) => row.id);
   for (const endpointId of endpointIds) {
     const outcome = withTransaction(db, () => {
       const endpoint = db
@@ -494,9 +575,10 @@ function materializeSuccessorRequests(db, now, { staleAfterMs = DEFAULT_RESUME_S
 }
 
 // A memory bound on one SELECT, not capacity control: it caps how many
-// rows a single query materialises, sits far above any real pending
-// queue, and nothing is withheld from execution by it — every candidate
-// the query returns is acted on in this pass.
+// rows a single query materialises and sits far above any real pending
+// queue. It is not what limits a tick: the candidate loop stops at its wall-clock
+// budget and the next tick resumes after the last candidate taken
+// (resume_tick_budget.mjs), so a candidate the query returns can wait a tick.
 const CANDIDATE_QUERY_LIMIT = 1000;
 
 // The confirmation window for the SPAWN form. A cold start is strictly
@@ -1000,38 +1082,33 @@ export function resumeBrief({ messageId, messageIds = [messageId], externalMessa
  * record; the slots substitute whole-element only, exactly where the
  * template carries '{sessionId}' / '{prompt}'.
  */
-export function buildChildInvocation({ record, sessionId, messageId, messageIds = [messageId], academyAgentName = null, externalMessageIds = new Set(), pendingContext = new Map(), bodies = new Map(), debugFile = null }) {
+export function buildChildInvocation({ record, sessionId, messageId, messageIds = [messageId], academyAgentName = null, externalMessageIds = new Set(), pendingContext = new Map(), bodies = new Map(), debugFile = null, briefLead = '' }) {
   if (!record || record.resumeStrategy !== 'daemon') return null;
-  // The argv brief never has a body. Only a run-hosted runtime whose launch busy mark receipts the bodies (briefBodyReceipt) reads one from stdin.
-  const argvBrief = resumeBrief({ messageId, messageIds, externalMessageIds, pendingContext });
-  const brief = RUN_HOST_RUNTIME_ARGS[record.id] && record.briefBodyReceipt === true && bodies.size > 0 ? resumeBrief({ messageId, messageIds, externalMessageIds, pendingContext, bodies }) : argvBrief;
+  // tldr-42: a brief on stdin shows user bodies on every runtime; the launch's own busy mark (its first
+  // UserPromptSubmit pass, which every adapter must send with TIGHTBEAM_LAUNCH_TOKEN) receipts them.
+  // An argv brief never has one: it would put untrusted text in a process listing.
+  const argvBrief = briefLead + resumeBrief({ messageId, messageIds, externalMessageIds, pendingContext });
+  const brief = bodies.size > 0 ? briefLead + resumeBrief({ messageId, messageIds, externalMessageIds, pendingContext, bodies }) : argvBrief;
+  // Only Claude takes --debug-file; under a launcher wrapper it follows `--` to claude. Both wake forms carry it, so either form's startup can be timed.
+  const debug = record.id === 'claude-code' && debugFile ? ['--debug-file', debugFile] : [];
   if (typeof sessionId === 'string' && sessionId.length > 0) {
-    // Only Claude takes --debug-file; under academy it follows `--` to claude.
-    const debug = record.id === 'claude-code' && debugFile ? ['--debug-file', debugFile] : [];
     const runtimeArgs = [...record.resumeArgsTemplate.map((element) => (element === '{sessionId}' ? sessionId : element)), ...debug];
     return hostedForRunHost(record, { sessionId, resume: true }, {
       form: 'resume',
-      ...withAcademyWrapper(record, academyAgentName, runtimeArgs),
+      ...launchCommand(record, academyAgentName, runtimeArgs),
       prompt: brief,
       debugFile: debug.length > 0 ? debugFile : null,
     });
   }
   // A hosted spawn names its session up front, so the run host's socket path is known before the run registers.
   const mintedSessionId = record.id === 'claude-code' ? randomUUID() : null;
-  const spawnArgs = record.spawnArgsTemplate.map((element) => (element === '{prompt}' ? argvBrief : element === '{sessionId}' ? mintedSessionId : element));
+  const spawnArgs = [...record.spawnArgsTemplate.map((element) => (element === '{prompt}' ? argvBrief : element === '{sessionId}' ? mintedSessionId : element)), ...debug];
   return hostedForRunHost(record, { sessionId: mintedSessionId, resume: false }, {
     form: 'spawn',
-    ...withAcademyWrapper(record, academyAgentName, spawnArgs),
+    ...launchCommand(record, academyAgentName, spawnArgs),
     prompt: record.spawnArgsTemplate.includes('{prompt}') ? null : brief,
-    debugFile: null,
+    debugFile: debug.length > 0 ? debugFile : null,
   });
-}
-
-function withAcademyWrapper(record, academyAgentName, runtimeArgs) {
-  return {
-    command: academyAgentName ? 'academy' : record.command,
-    args: academyAgentName ? ['run', academyAgentName, '--runtime-once', record.id, '--', ...runtimeArgs] : runtimeArgs, // --runtime-once pins the session's own provider without persisting it; --agent would rewrite agent.yaml and re-register Helm jobs
-  };
 }
 
 const RUN_HOST = fileURLToPath(new URL('../cli/run_host.mjs', import.meta.url));
@@ -1045,7 +1122,7 @@ const RUN_HOST_RUNTIME_ARGS = {
 };
 
 // never-wait 2.3.1: the run host owns the agent's stdin and is outermost, so
-// the original command (academy wrapper included) follows `--`. A Codex spawn
+// the original command (launch wrapper included) follows `--`. A Codex spawn
 // has no session yet: the run host learns the thread id from the app-server.
 function hostedForRunHost(record, { sessionId, resume }, invocation) {
   const runtimeArgs = RUN_HOST_RUNTIME_ARGS[record.id];
@@ -1116,9 +1193,12 @@ function mintLaunchToken() {
   return randomBytes(16).toString('hex');
 }
 
-function childEnv(stateRoot, launchToken, placeholderEndpointId = null) {
+function childEnv(context, launchToken, { placeholderEndpointId = null, principalRef = null } = {}) {
+  const { stateRoot } = context;
   // Also covers a daemon that an older client or another starter launched with its own session env.
-  const env = { ...withoutSessionEnv(process.env), TIGHTBEAM_LAUNCH_MODE: 'non_interactive' };
+  // Whoever started the daemon, a woken run gets the daemon env: the daemon PATH, never the starter's
+  // PATH or npm run env (ac-wp3la, ac-z7drh).
+  const env = { ...daemonEnv(withoutSessionEnv(process.env), stateRoot), TIGHTBEAM_LAUNCH_MODE: 'non_interactive' };
   // ac-jfv.254: a headless run shows no one a diff, but in bypass mode Claude Code
   // git-snapshots the cwd before each Bash call (18-105 s live in a large untracked tree).
   env.CLAUDE_CODE_BASH_EDIT_DIFF = '0';
@@ -1132,6 +1212,7 @@ function childEnv(stateRoot, launchToken, placeholderEndpointId = null) {
   // SessionStart adopts that row and never a concurrent sibling placeholder
   // of the same principal (endpoint_register.mjs exact adoption).
   if (placeholderEndpointId) env.TIGHTBEAM_PLACEHOLDER_ENDPOINT_ID = placeholderEndpointId;
+  if (principalRef) env.TIGHTBEAM_PRINCIPAL_REF = principalRef; // an Academy endpoint keeps the principal it was made with, whatever runtime its session is on
   return env;
 }
 
@@ -1239,7 +1320,7 @@ function admitReplacement(db, { requestId, now, logger }) {
   return superseded && { replacementId, endpointId, ...superseded };
 }
 
-function seedReplacement(db, { request, endpointId, replacementId, now }) {
+export function seedReplacement(db, { request, endpointId, replacementId, now }) {
   db.prepare(
     `INSERT INTO resume_requests
       (id, endpoint_id, principal_id, session_id, conversation_id, message_id, reason, authority_reference, state, created_at, updated_at, recovery_mode, replacement_for_request_id)
@@ -1983,6 +2064,21 @@ function reconcileSupervisedEvidence(context, evidence) {
   return outcome;
 }
 
+// A woken run is an agent session, not the daemon (ac-jfv.254): on macOS the daemon runs as a
+// launchd job at nice 0 so it is served first, and its children would inherit that. Woken runs keep
+// the nice agent sessions run at (5), so the daemon stays ahead of the runs it serves. Only a
+// process we really spawned is reniced; a unit test's fake child never is.
+export const WOKEN_RUN_NICE = 5;
+export function lowerWokenRunPriority(child, { logger, requestId, setPriority = os.setPriority, getPriority = os.getPriority } = {}) {
+  if (child?.constructor?.name !== 'ChildProcess' || !Number.isInteger(child.pid)) return;
+  try {
+    const nice = Math.max(getPriority(), WOKEN_RUN_NICE);
+    if (getPriority(child.pid) < nice) setPriority(child.pid, nice);
+  } catch (err) {
+    if (err?.code !== 'ESRCH') logger?.warn({ event: 'resume_priority_failed', resume_request_id: requestId, message: err.message });
+  }
+}
+
 /**
  * One pass over the pending resume queue. Synchronous except for the
  * child's own lifetime: node:sqlite is synchronous and Node is
@@ -1993,7 +2089,8 @@ function reconcileSupervisedEvidence(context, evidence) {
  * `clock` is when a child's later exit or error is decided (a takeover
  * backoff starts then); tests on a simulated clock pass their own.
  */
-export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEASE_MS, spawnLeaseMs = SPAWN_LEASE_MS, now = new Date(), clock = () => new Date(), observeProcess = processObserverFor(context), observeThreadHost = threadHostObserverFor(context) } = {}) {
+export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEASE_MS, spawnLeaseMs = SPAWN_LEASE_MS, now = new Date(), clock = () => new Date(), observeProcess = processObserverFor(context), observeThreadHost = threadHostObserverFor(context), budgetMs, liveRuntimes = null } = {}) {
+  const startedAtMs = clock().getTime();
   const db = context.db;
   const logger = context.logger;
   // Watch expiry reconciliation runs FIRST inside the same pass (plan
@@ -2131,22 +2228,26 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
   }
   const candidates = db
     .prepare(
+      // created_at >= '' is true of every row (TEXT NOT NULL): it opts this whole-queue read into resume_requests_pending
+      // (performance_indexes.mjs). holder_stall shares selectable.sql per endpoint and must not opt in.
       // A sessionless request whose placeholder a child already adopted
       // resumes that adopted session: a placeholder is cold-started at most
       // once, never beside the session it became (capture adaptation A2).
       `SELECT r.id AS id, COALESCE(r.session_id, e.provider_session_id) AS session_id, r.message_id AS message_id, r.endpoint_id AS endpoint_id, r.reason AS reason,
               r.principal_id AS principal_id, r.authority_reference AS authority_reference, e.runtime AS runtime, e.academy_agent_name AS academy_agent_name,
-              e.academy_permission_mode AS academy_permission_mode, e.provider_session_id AS endpoint_session_id
+              e.academy_permission_mode AS academy_permission_mode, e.provider_session_id AS endpoint_session_id, r.created_at AS created_at
          FROM resume_requests r
          JOIN endpoints e ON e.id = r.endpoint_id
         WHERE ${selectable.sql}
+          AND r.created_at >= ''
         ORDER BY r.created_at ASC, r.id ASC
         LIMIT ?`,
     )
     .all(...selectable.params, CANDIDATE_QUERY_LIMIT);
   summary.candidates = candidates.length;
 
-  for (const request of candidates) {
+  const fence = fenceSnapshotFor(context); // acad-43: one read of homes.json and agents.json per tick
+  for (const request of budgetedCandidates(context, candidates, { clock, startedAtMs, budgetMs })) {
     // Duplicate-start guard (plan §2.5, item 48): one in-flight launch per
     // endpoint, for every reason. A lapsed lease is not proof the child
     // exited, so a live child this daemon launched defers both the retry
@@ -2159,6 +2260,11 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
       continue;
     }
     forgetDeferral(context, request.id);
+    const fencedId = fencedAgentOf(context, fence, request); // acad-43: home is on another host, so no wake or spawn on any path
+    if (fencedId) {
+      summary.failed += refuseFencedHome({ context, request, agentId: fencedId, now, ops: { failRequest, surfaceLaunchFailure, stageTerminalFailureNotice, releaseExhaustedTakeover } });
+      continue;
+    }
 
     // The retry bound, read off the claim primitive rather than a column
     // of our own: once this many attempts have been made and none
@@ -2223,51 +2329,36 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
       continue;
     }
 
-    // The record comes from the SAME captured snapshot as the candidate
-    // list; registry.get canonicalizes a stored legacy spelling ('claude')
-    // to its daemon-strategy record without touching the stored cell.
+    // Everything that can end or defer this request without a brief runs first, in its old order; then a live owner defers
+    // it before the brief is paid for (ac-uzvtr).
     const unread = unreadDeliveriesForEndpoint(db, request.endpoint_id);
     const messageIds = unread.map((row) => row.message_id);
     const externalMessageIds = new Set(db.prepare(`SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
       WHERE d.endpoint_id = ? AND d.state != 'failed' AND d.read_at IS NULL AND m.origin = 'inbound' AND m.origin_channel_route_id IS NOT NULL`).all(request.endpoint_id).map((row) => row.id));
+    // Same captured snapshot as the candidate list; registry.get canonicalizes a stored legacy spelling ('claude').
     const runtimeRecord = registry.get(request.runtime);
-    const pendingContext = new Map(unread.map((row) => [row.message_id, notificationContext(db, row.message_id, { deliveryId: row.id })]));
-    // No body without the owning app's read_inbox grant (review v2): the brief is bodyless and nothing is stamped.
-    const bodies = endpointReadsInbox(db, request.endpoint_id) ? briefBodies(unread, { pendingContext, takeover: request.reason === 'availability_takeover' }) : new Map();
-    const wake = planCopilotWake({ record: runtimeRecord, request, messageIds, externalMessageIds, pendingContext, briefFor: resumeBrief });
-    if (wake?.refusal) {
-      summary.failed += refuseCopilotWake({ context, request, refusal: wake.refusal, now, ops: { failRequest, stageTerminalFailureNotice } });
+    // tldr-40: the home decides first, Copilot included: a wake whose home is not confirmed on this runtime plans no Copilot wake or refusal.
+    const homeDecides = Boolean(liveRuntimes && request.academy_agent_name && !homeKeepsRuntime({ request, liveRuntimes, registry }));
+    const wakePlan = homeDecides ? null : planCopilotWake({ record: runtimeRecord, request, messageIds, externalMessageIds, pendingContext: new Map(), briefFor: resumeBrief });
+    if (wakePlan?.refusal) {
+      summary.failed += refuseCopilotWake({ context, request, refusal: wakePlan.refusal, now, ops: { failRequest, stageTerminalFailureNotice } });
       continue;
     }
-    let invocation = wake?.invocation ?? buildChildInvocation({
-      record: runtimeRecord,
-      sessionId: request.session_id,
-      messageId: messageIds[0] ?? request.message_id,
-      messageIds,
-      academyAgentName: request.academy_agent_name,
-      externalMessageIds,
-      pendingContext,
-      bodies,
-      // Named by a fresh nonce, never a stored id: no database column may
-      // reach an argument vector (test/unit/no_child_process.test.mjs), and
-      // an imported request id could otherwise walk out of the directory.
-      // resume_spawned records the pairing with resume_request_id.
-      debugFile: context.stateRoot ? path.join(context.stateRoot, 'resume-debug', `${randomBytes(16).toString('hex')}.log`) : null,
-    });
-    if (!invocation) {
-      // Unreachable: the query already filtered to daemon-strategy ids of
-      // this snapshot. Kept so a future query change cannot turn into an
-      // untyped spawn.
-      summary.skipped += 1;
+    if (!wakePlan && !homeDecides && runtimeRecord?.resumeStrategy !== 'daemon') {
+      summary.skipped += 1; // unreachable: the query keeps daemon-strategy ids; guards a future change from an untyped spawn
       continue;
     }
+    // One context per unread message, built the first time a brief needs it.
+    let pendingContext = null;
+    const contextOf = () => (pendingContext ??= new Map(unread.map((row) => [row.message_id, notificationContext(db, row.message_id, { deliveryId: row.id })])));
 
     // F34: a session a live app-server hosts cannot be resumed by a second
     // writer. Deliver through the app-server; a takeover (which needs a
     // fresh process under a rotated owner token) and a runtime with no queue
     // wait instead, spending nothing, until the host lets go.
     let hostedVehicle = false;
-    if (invocation.form === 'resume' && Array.isArray(runtimeRecord?.hostedQueueArgsTemplate)) {
+    let queued = null;
+    if (!wakePlan && request.session_id && Array.isArray(runtimeRecord?.hostedQueueArgsTemplate)) {
       let host = observeHostedSession(context, { request, observeThreadHost, nowMs: now.getTime() });
       if (host.hosted === null) {
         // Nobody can say whether an app-server holds the thread, so no writer
@@ -2305,15 +2396,14 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
       }
       unknownHostSince.get(context)?.delete(request.id);
       if (host.hosted === true) {
-        const queued = request.reason === 'availability_takeover' || request.academy_agent_name
+        queued = request.reason === 'availability_takeover' || request.academy_agent_name
           ? null
-          : buildHostedQueueInvocation({ record: runtimeRecord, sessionId: request.session_id, messageIds, externalMessageIds, pendingContext });
+          : buildHostedQueueInvocation({ record: runtimeRecord, sessionId: request.session_id, messageIds, externalMessageIds, pendingContext: contextOf() });
         if (queued === null) {
           summary.skipped += 1;
           logHostedDeferral(context, request, host, request.reason === 'availability_takeover' ? 'takeover_waits_for_host' : 'no_queue_vehicle_waits_for_host');
           continue;
         }
-        invocation = queued;
         hostedVehicle = true;
         logHostedDeferral(context, request, host, 'deliver_through_app_server');
       } else {
@@ -2325,6 +2415,56 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
         // request starts fresh anyway.
       }
     }
+
+    const blocked = claimBlock(db, request, nowIso);
+    if (blocked.skipped) {
+      summary.skipped += 1;
+      logClaimSkip({ context, request, claim: blocked, now });
+      continue;
+    }
+    const earlyFence = request.session_id ? checkLaunchFence(db, request.endpoint_id, observeProcess, liveOwnersFor(context), now.getTime()) : null;
+    if (earlyFence?.outcome === 'deferred') {
+      summary.skipped += 1;
+      logClaimSkip({ context, request, claim: { launchFence: earlyFence }, now });
+      continue;
+    }
+
+    // tldr-40: the home's runtime at wake time decides, never the stored one. It runs only for a wake that can launch (no
+    // live owner, host or claim), and the switch re-asks that inside its own transaction. A null map (direct callers) skips it.
+    if (liveRuntimes && request.academy_agent_name) {
+      const launchable = () => !claimBlock(db, request, nowIso).skipped && (!request.session_id || checkLaunchFence(db, request.endpoint_id, observeProcess, liveOwnersFor(context), now.getTime()).outcome !== 'deferred');
+      const home = checkHomeRuntime(context, { request, liveRuntimes, registry, now, launchable });
+      if (home === 'terminal') {
+        failRequest(db, { requestId: request.id, now, refusal: { reason: UNRESOLVABLE_HOME, attentionSource: 'resume.runtime_unresolvable' } });
+        stageTerminalFailureNotice(context, { requestId: request.id });
+        surfaceLaunchFailure(context, { requestId: request.id, reason: UNRESOLVABLE_HOME });
+        summary.failed += 1;
+        continue;
+      }
+      if (home !== 'same') {
+        summary.skipped += 1;
+        continue;
+      }
+    }
+
+    // The brief: only a request that can launch pays for it. No body without the app's read_inbox grant (review v2).
+    const briefContext = contextOf();
+    const bodies = endpointReadsInbox(db, request.endpoint_id) ? briefBodies(unread, { pendingContext: briefContext, takeover: request.reason === 'availability_takeover' }) : new Map();
+    const wake = wakePlan && planCopilotWake({ record: runtimeRecord, request, messageIds, externalMessageIds, pendingContext: briefContext, bodies, briefFor: resumeBrief });
+    const switchWake = runtimeSwitchWake(db, request);
+    let invocation = queued ?? wake?.invocation ?? buildChildInvocation({
+      briefLead: switchWake?.briefLead,
+      record: runtimeRecord,
+      sessionId: request.session_id,
+      messageId: messageIds[0] ?? request.message_id,
+      messageIds,
+      academyAgentName: request.academy_agent_name,
+      externalMessageIds,
+      pendingContext: briefContext,
+      bodies,
+      // A fresh nonce, never a stored id: no database column may reach an argument vector (test/unit/no_child_process.test.mjs).
+      debugFile: context.stateRoot ? path.join(context.stateRoot, 'resume-debug', `${randomBytes(16).toString('hex')}.log`) : null,
+    });
 
     // The lease IS the confirmation window, so it is sized per form: a
     // cold start has more to do before its first `message.read` than a
@@ -2338,35 +2478,16 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
     try {
       claim = withTransaction(db, () => {
         // The endpoint state, re-read inside the transaction that takes
-        // the claim. The SELECT above is a separate statement, and a
-        // session can start a turn between the two: whatever the query
-        // saw, only a state that is STILL resumable at claim time may be
-        // spawned for. Returning null leaves the request pending.
-        const current = db.prepare('SELECT state, launch_mode, owner_process_exited_at FROM endpoints WHERE id = ?').get(request.endpoint_id);
-        if (!isResumerEligibleEndpoint(db, request.endpoint_id, request.id) || !endpointHasWakingUnread(db, request.endpoint_id)) {
-          return { skipped: true, endpointState: current?.state ?? null, endpointLaunchMode: current?.launch_mode ?? null };
-        }
-        resumePath = resumePathFor(current);
-        endpointLaunchMode = current?.launch_mode ?? null;
-        const activeEndpointClaim = db
-          .prepare(
-            `SELECT active.id AS active_request_id, active_claim.lease_expires_at AS lease_expires_at
-               FROM resume_requests active
-               JOIN claims active_claim
-                 ON active_claim.resource_type = 'resume_request'
-                AND active_claim.resource_id = active.id
-                AND active_claim.state = 'claimed'
-              WHERE active.endpoint_id = ?
-                AND active.id != ?
-                AND active.state = 'claimed'
-                AND active_claim.lease_expires_at > ?
-              ORDER BY active_claim.claimed_at ASC, active.id ASC
-              LIMIT 1`,
-          )
-          .get(request.endpoint_id, request.id, nowIso);
-        if (activeEndpointClaim) return { skipped: true, activeEndpointClaim };
+        // the claim. The reads before it are separate statements, and a
+        // session can start a turn between them: whatever they saw, only a
+        // state that is STILL resumable at claim time may be spawned for.
+        // A skip leaves the request pending.
+        const gate = claimBlock(db, request, nowIso);
+        if (gate.skipped) return gate;
+        resumePath = resumePathFor(gate.current);
+        endpointLaunchMode = gate.current?.launch_mode ?? null;
         if (request.session_id) {
-          launchFence = checkLaunchFence(db, request.endpoint_id, observeProcess, liveOwnersFor(context), now.getTime());
+          launchFence = earlyFence && sameOwnerFence(earlyFence.owner, readOwnerFence(db, request.endpoint_id)) ? earlyFence : checkLaunchFence(db, request.endpoint_id, observeProcess, liveOwnersFor(context), now.getTime());
           if (launchFence.outcome === 'deferred') return { skipped: true, launchFence };
         }
         const acquired = acquireClaim(db, { resourceType: 'resume_request', resourceId: request.id, leaseMs: confirmationWindowMs, now });
@@ -2382,29 +2503,10 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
     }
 
     if (claim.skipped) {
-      // The endpoint woke up (or was closed) between selection and claim.
-      // No attempt is spent: the request stays pending for a later tick,
-    // and a live session needs an exact listener before receipt.
+      // The endpoint woke up (or was closed) between selection and claim, or a live session needs an exact listener
+      // before receipt.
       summary.skipped += 1;
-      if (claim.launchFence) {
-        logLaunchFence(context, request, claim.launchFence);
-        if (claim.launchFence.reason === 'owner_alive') maybeRequestHostWake(context, { endpointId: request.endpoint_id, wakeId: request.id, now });
-      } else if (claim.activeEndpointClaim) {
-        logEndpointLaunchCoalesced(logger, {
-          endpointId: request.endpoint_id,
-          queuedRequestId: request.id,
-          activeRequestId: claim.activeEndpointClaim.active_request_id,
-          leaseExpiresAt: claim.activeEndpointClaim.lease_expires_at,
-        });
-      } else {
-        logger?.info({
-          event: 'resume_skipped_endpoint_not_resumable',
-          resume_request_id: request.id,
-          endpoint_id: request.endpoint_id,
-          endpoint_state: claim.endpointState,
-          endpoint_launch_mode: claim.endpointLaunchMode,
-        });
-      }
+      logClaimSkip({ context, request, claim, now });
       continue;
     }
 
@@ -2451,21 +2553,24 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
     }
     const custodyCapture = captureLaunchCustody(db, request.endpoint_id, launchToken);
     if (invocation.debugFile) prepareResumeDebugLog(invocation.debugFile, logger, request.id);
+    // A Copilot wake's shown body rides a private file Academy reads; the stamp follows that file (wake_prompt_file.mjs).
+    const briefFile = writeWakeBriefFile({ stateRoot: context.stateRoot, logger, requestId: request.id, text: invocation.briefFile });
+    if (!hostedVehicle) stampBriefLaunch(db, { endpointId: request.endpoint_id, prompt: briefFile ? invocation.briefFile : invocation.prompt, launchToken });
     if (wake && invocation.form === 'resume') invocation = { ...invocation, prompt: wakeStdin(db, request, claim) };
     const output = openChildOutputCapture(context, request.id);
-    if (!hostedVehicle && !wake) stampBriefLaunch(db, { endpointId: request.endpoint_id, prompt: invocation.prompt, launchToken });
     let child;
     try {
       child = spawnFn(invocation.command, invocation.args, {
         cwd,
-        env: childEnv(context.stateRoot, launchToken, request.session_id ? null : request.endpoint_id),
+        env: withBriefFile(childEnv(context, launchToken, { placeholderEndpointId: request.session_id ? null : request.endpoint_id, principalRef: academyPrincipalRef(db, request) }), briefFile),
         // Detached so a resumed agent session outlives a daemon restart:
         // the session is the user's work, not the daemon's subprocess.
         detached: true,
         stdio: ['pipe', output.fd ?? 'ignore', 'pipe'],
       });
+      lowerWokenRunPriority(child, { logger, requestId: request.id });
     } catch (err) {
-      takeChildOutputResult(context, output, request.id);
+      removeWakePromptFile(briefFile); takeChildOutputResult(context, output, request.id);
       if (request.reason === 'availability_takeover') {
         endAvailabilityAttempt(context, { request, token: claim.token, now, cause: 'spawn_error' });
         summary.failed += 1;
@@ -2513,7 +2618,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
     // throw: it is a terminal, non-retryable failure of this request and
     // never a daemon crash.
     child.on?.('error', (err) => {
-      untrackChild();
+      removeWakePromptFile(briefFile); untrackChild();
       takeChildOutputResult(context, output, request.id);
       try {
         if (request.reason === 'availability_takeover') {
@@ -2553,6 +2658,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
     let childStderr = '';
     child.stderr?.on?.('data', (chunk) => { childStderr = `${childStderr}${String(chunk)}`.slice(-16_384); });
     child.on?.('exit', (code, signal) => {
+      removeWakePromptFile(briefFile);
       if (hostedVehicle && code === 0 && signal == null) {
         // `codex queue` exited 0: the app-server accepted the brief and will
         // run it as the session's next turn. This is not the session
@@ -2808,19 +2914,16 @@ export function startResumer(context, { env = process.env, spawnFn = spawn, busy
     }
   };
 
-  let running = false;
-  const tick = () => {
-    if (running) return;
-    running = true;
+  const runTick = (liveRuntimes) => {
     try {
-      runResumerTick(context, { spawnFn, leaseMs: settings.leaseMs, spawnLeaseMs: settings.spawnLeaseMs });
+      runResumerTick(context, { spawnFn, leaseMs: settings.leaseMs, spawnLeaseMs: settings.spawnLeaseMs, liveRuntimes });
     } catch (err) {
       context.logger?.error({ event: 'resume_tick_failed', message: err.message, stack: err.stack });
-    } finally {
-      running = false;
     }
     runAsyncStep();
   };
+  const homeAware = homeAwareTick(context, runTick);
+  const tick = homeAware.tick;
   const timer = setInterval(tick, settings.tickMs);
   timer.unref?.();
   const stopWake = onHostProbeLanded(context, tick); // a landed holder probe is read now, whatever the tick spacing
@@ -2832,5 +2935,5 @@ export function startResumer(context, { env = process.env, spawnFn = spawn, busy
     spawn_lease_ms: settings.spawnLeaseMs,
     runtimes: startupRegistry.list().filter((record) => record.resumeStrategy === 'daemon').map((record) => record.id).join(','),
   });
-  return { settings, stop: () => { clearInterval(timer); stopWake(); } };
+  return { settings, stop: () => { homeAware.stop(); clearInterval(timer); stopWake(); } };
 }

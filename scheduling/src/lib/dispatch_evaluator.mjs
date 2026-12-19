@@ -13,6 +13,7 @@ import {
   infrastructureDeferredSlot,
   migrateLegacyInfrastructureMarker,
 } from "./dispatch_infrastructure_marker.mjs";
+import { caughtUp } from "./resume_window.mjs";
 
 function nowIso() {
   return process.env.HELM_NOW
@@ -23,7 +24,6 @@ function nowIso() {
 function clearOrdinaryDeferral(job) {
   job.state.deferred_since = job.state.deferred_reason = null;
 }
-
 export function dueScheduleSlots(job, atIso, maxCatchupRuns) {
   if (!job.state.enabled) return { due: false, slots: [], reason: "disabled" };
   let scheduledAt = job.state.next_run_at || computeInitialNextRun(job, atIso);
@@ -261,7 +261,8 @@ async function _evaluateOneJob(
 
   const effectiveMaxCatchup =
     job.schedule.max_catchup ?? job.schedule.max_catchup_runs ?? maxCatchupRuns;
-  const due = dueScheduleSlots(job, at, effectiveMaxCatchup);
+  const due =
+    caughtUp(job, at) ?? dueScheduleSlots(job, at, effectiveMaxCatchup);
 
   if (due.reason === "past_end_at") {
     job.state.enabled = false;

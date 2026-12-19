@@ -3,7 +3,7 @@
 
 import { withTransaction } from "./db.mjs";
 import { stageOriginNotice } from "./lifecycle_transition.mjs";
-import { isEndpointOwnerGone } from "./listener_owner_loss.mjs";
+import { ownerGoneSql } from "./listener_owner_loss.mjs";
 import { pushLiveDeliveryEvents } from "./ops/message_shared.mjs";
 
 export const BUSY_LINE_START_AT = "2026-11-12T00:00:00Z"; // fixed at rollout; the sweep's floor after a restart
@@ -62,7 +62,10 @@ export const ANSWER_CONVERSATION_SQL = `(r.conversation_id = m.conversation_id
 // The reply tests are in HAVING (posted) and the select list (unposted) so `e` is the latest owner.
 export const BUSY_LINE_CANDIDATES_SQL = `
   SELECT m.id, m.created_at, json_extract(m.metadata, '$.provider_metadata.provider_received_at') AS provider_received_at,
-         e.id AS endpoint_id, e.academy_agent_name, e.state AS endpoint_state, e.owner_process_exited_at, e.launch_mode, MAX(d.rowid) AS latest_delivery,
+         e.id AS endpoint_id, e.academy_agent_name, e.state AS endpoint_state, MAX(d.rowid) AS latest_delivery,
+         -- Owner exit proof, or a headless run that already settled idle: a manifest runtime (pi)
+         -- records no owner pid, and "busy" was false for it (ops-31). Mid-turn still reads busy.
+         (${ownerGoneSql("e")} OR (e.state = 'idle' AND e.launch_mode IS 'non_interactive')) AS stopped,
          EXISTS (SELECT 1 FROM deliveries rcv WHERE rcv.message_id = m.id AND rcv.channel_route_id IS NULL
                     AND rcv.state <> 'failed' AND rcv.read_at IS NOT NULL) AS received,
          EXISTS (SELECT 1 FROM resume_requests rr WHERE rr.message_id = m.id AND rr.endpoint_id = e.id
@@ -166,10 +169,7 @@ function nextWatermark(db, { mark, cutoff }, { failures, firstDeferred }) {
 // Worded by delivery state at staging time; read by the user only (Slack and others key on metadata.notice).
 function busyLineText(row) {
   const agent = row.academy_agent_name || "The agent";
-  if (
-    !row.received &&
-    isEndpointOwnerGone({ ...row, state: row.endpoint_state })
-  )
+  if (!row.received && row.stopped)
     return row.resuming
       ? `${agent} had stopped. It is restarting to read your message.`
       : `${agent} had stopped and has not read your message yet.`;

@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { abortError } from "./slack_api.mjs";
+import { slackLinks } from "./slack_links.mjs";
 import {
   TLDR_AGENT_SLACK_LOOKUP_MS,
   TLDR_AGENT_SLACK_SETTLE_MS,
@@ -119,10 +120,13 @@ export function validClaim(claim) {
 
 export function messageText(message) {
   const subject = message.metadata?.subject;
-  return isText(subject) && subject.length > 0
-    ? `*${subject}*\n${message.body}`
-    : message.body;
+  const body = slackLinks(message.body);
+  return isText(subject) && subject.length > 0 ? `*${subject}*\n${body}` : body;
 }
+
+// The text a delivery posts: a reply into an existing thread already sits under its subject.
+export const slackText = (message, threadTs) =>
+  threadTs ? slackLinks(message.body) : messageText(message);
 
 // The claim runs before the post deadline starts and is not cut by it: an abandoned claim would
 // hold its delivery for its whole lease. Its CLI is killed only at the lease, if it hangs.

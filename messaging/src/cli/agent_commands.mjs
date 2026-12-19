@@ -7,10 +7,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { TextDecoder } from 'node:util';
 
-import { confirmationWarning, formatAddress, parseAgentAddress, resolveAgentAddress, routedRecipient } from './agent_address.mjs';
+import { confirmationWarning, formatAddress, parseRecipient, resolveAgentAddress, routedRecipient } from './agent_address.mjs';
+import { requireLocalOnly, resolveRemoteAddress } from './remote_address.mjs';
 import { sendFollowUp } from './agent_follow_up.mjs';
 import { ackPending, allRoutesWithOrigin, isRequester, replyOnWork, requesterReplies, requireSlackAdded } from './agent_reply_flow.mjs';
 import { delegateAt, parseWakeAt } from './agent_delegate_at.mjs';
+import { budgetEffectFields, isUserWork, messageWork, parseWorkTarget, parseWorkVerb, quietLabel } from './agent_budget.mjs';
+import { ACADEMY_NAME_RE } from '../integrations/academy_directory.mjs';
 import { deriveSessionState, ENDPOINT_DEAD_NEXT, listAgentSessions, refreshableRefusal, refreshAndRetry, SESSION_LIST_LIMIT, SESSION_STATES, sessionHandleLookup, sessionHandlesFor } from './agent_sessions.mjs';
 import { launchFailureNotice, listAgentThreads, readAgentThread } from './agent_threads.mjs';
 import { settleNewAgent } from './new_agent.mjs';
@@ -25,9 +28,14 @@ import { deliveryStepFor } from '../protocol/delivery_step.mjs';
 import { routeOpenTo, slackChannelAdded } from '../protocol/session_env.mjs';
 import { parseWaitTimeout, readActionStore, waitForAgent } from './agent_wait.mjs';
 import { ackGateReceivedBefore, recordAckGateAfter, recordAckGateClosed, recordAckGateReplied } from './agent_wait_notice.mjs';
-import { parseOperatorFlags } from './agent_operator_parse.mjs';
+import { parseNudge, parseOperatorFlags, parseSupersede } from './agent_operator_parse.mjs';
+import { parseEvents, parseInterrupt, readMessageKey, withMessageKey } from './agent_events_parse.mjs';
 import { channelSelection, commitAddress, lookupReplay, replayedRequest, requestShape } from './agent_action_replay.mjs';
 import { channelDeliveriesOf, channelStates, deliveryOutcome, skippedNote, TERMINAL_CHANNEL_STATES } from './channel_outcome.mjs';
+import { alreadySent, alreadySentFlag, assertNotSent, sendOnceContent, unlessSent } from './send_once.mjs';
+import { renderWorkStatus } from './agent_work_status_view.mjs';
+import { parentWorkEffect, parentWorkStatus, parseParentWork, preflightParentWork } from './agent_parent_work.mjs';
+import { refuseClosedRequestSubject } from './agent_recent_subject.mjs';
 
 export class AgentCommandError extends Error {
   constructor(code, message, { details, next_action: nextAction } = {}) {
@@ -40,7 +48,7 @@ export class AgentCommandError extends Error {
 
 const RAW_FLAGS = new Set(['from', 'sender-endpoint', 'process-generation', 'key', 'conversation', 'target-principal', 'target-endpoint', 'obligation', 'generation', 'idempotency-key']);
 const MESSAGING_COMMANDS = new Set(['send', 'request', 'reply', 'delegate']);
-export const COMMANDS = new Set(['send', 'request', 'reply', 'ack', 'update', 'delegate', 'transfer', 'accept', 'decline', 'complete', 'cancel', 'inbox', 'receive', 'status', 'sessions', 'threads', 'thread', 'wait']);
+export const COMMANDS = new Set(['send', 'request', 'reply', 'ack', 'ask', 'update', 'park', 'delegate', 'transfer', 'accept', 'decline', 'complete', 'cancel', 'inbox', 'receive', 'show', 'status', 'sessions', 'threads', 'thread', 'wait', 'supersede', 'nudge', 'events', 'interrupt']);
 
 /** The help that explains a usage error: the verb's own when it is a known agent verb. */
 function agentHelpCommand(verb) {
@@ -117,17 +125,18 @@ function resolveBodyInput(args) {
 
 const AGENT_ADDRESSES = 'session:<id>, agent:<runtime>:<cwd>, academy:<name>, or new:<runtime>:<cwd>';
 
-function recipient(value, { self = false } = {}) {
-  if (value === 'self' && self) return { kind: 'self' };
-  if (value === 'user') return { kind: 'user' };
-  const address = parseAgentAddress(value);
-  if (address) return address;
-  usage(`--to must be ${self ? 'self' : 'user'}, ${AGENT_ADDRESSES}`);
+const KEYWORDS = new Map([['user', () => ({ kind: 'user' })], ['self', (self) => (self ? { kind: 'self' } : null)]]);
+const keywordRecipient = (value, self) => KEYWORDS.get(value)?.(self) ?? null;
+
+function recipient(value, { self = false, stateRoot, remote = false } = {}) {
+  const address = keywordRecipient(value, self) ?? parseRecipient(value, { stateRoot });
+  if (!remote) requireLocalOnly(address, 'this command');
+  return address ?? usage(`--to must be ${self ? 'self' : 'user'}, ${AGENT_ADDRESSES}`);
 }
 
 export function commitKey(command, commandArgs, stage) {
   const canonical = JSON.stringify({ command, actionId: commandArgs.actionId, stage, invocation: invocationFingerprint(commandArgs) });
-  return `agent:${command}:${createHash('sha256').update(canonical).digest('hex').slice(0, 32)}`;
+  return `agent:${command}:${command === 'request' ? '' : `${sendOnceContent(command, stage, invocationFingerprint({ ...commandArgs, wakeAt: undefined }))}:`}${createHash('sha256').update(canonical).digest('hex').slice(0, 32)}`;
 }
 
 function invocationFingerprint(commandArgs) {
@@ -158,19 +167,20 @@ export function parseAgentCommand(argv, options = {}) {
   }
 }
 
-function parseAgentArguments(argv, { actionId: suppliedActionId } = {}) {
+function parseAgentArguments(argv, { actionId: suppliedActionId, stateRoot, env } = {}) {
   const args = [...argv];
   const command = args.shift();
   if (!COMMANDS.has(command)) usage(`unknown agent command: ${command ?? '(missing)'}`);
   if (args.length === 1 && ['--help', '-h'].includes(args[0])) return { command, help: true };
   for (const flag of RAW_FLAGS) {
+    if (flag === 'key' && command === 'nudge') continue; // nudge's own --key: the operator's retry key, not a raw commit key
     if (args.some((token) => token === `--${flag}` || token.startsWith(`--${flag}=`))) usage(`--${flag} is not accepted by tightbeam agent commands`);
   }
   const parsed = { command, actionId: typeof suppliedActionId === 'string' && suppliedActionId.length > 0 ? suppliedActionId : null };
   if (command === 'send' && args.some((token) => token === '--thread' || token.startsWith('--thread='))) {
     parseFollowUp(args, parsed);
   } else if (command === 'send') {
-    parsed.to = recipient(required(args, 'to'));
+    parsed.to = recipient(required(args, 'to'), { stateRoot, remote: true });
     parsed.subject = requiredNonblank(args, 'subject');
     parsed.reason = requiredNonblank(args, 'reason');
     parsed.body = resolveBodyInput(args);
@@ -183,7 +193,7 @@ function parseAgentArguments(argv, { actionId: suppliedActionId } = {}) {
     if (parsed.awaitReply !== undefined) usage('--await-reply is now the default; omit it or use --no-reply');
     validateChannelSelection(parsed.channels);
   } else if (command === 'request') {
-    parsed.to = recipient(parsed.explicitTo = required(args, 'to'), { self: true }); // explicitTo: as typed, what an action-id replay compares
+    parsed.to = recipient(parsed.explicitTo = required(args, 'to'), { self: true, stateRoot, remote: true }); // explicitTo: as typed, what an action-id replay compares
     if (parsed.to.kind === 'user') usage(`--to must be self, ${AGENT_ADDRESSES}`);
     parsed.subject = requiredNonblank(args, 'subject');
     parsed.reason = requiredNonblank(args, 'reason');
@@ -193,9 +203,11 @@ function parseAgentArguments(argv, { actionId: suppliedActionId } = {}) {
     if (explicitActionId !== undefined) parsed.actionId = parsed.explicitActionId = explicitActionId.trim() || usage('--action-id must not be blank');
     parsed.notify = takeFlag(args, 'notify');
     parsed.channels = takeMany(args, 'channel');
+    parsed.parentWork = parseParentWork(takeFlag(args, 'parent-work'), usage);
     if (parsed.notify !== undefined && parsed.notify !== 'user') usage('--notify only accepts user');
     if (parsed.notify && parsed.to.kind !== 'self') usage('--notify user is only available for --to self');
     if (parsed.channels.length > 0 && !parsed.notify) usage('--channel is only available with --notify user');
+    if (parsed.to.host && parsed.completionMode === 'delivery_confirmed') usage('--completion-mode delivery_confirmed is not available for a remote @host target; use message_committed');
     if (parsed.notify && parsed.completionMode !== 'delivery_confirmed') usage('--notify user requires --completion-mode delivery_confirmed');
     validateChannelSelection(parsed.channels);
   } else if (command === 'reply') {
@@ -204,12 +216,7 @@ function parseAgentArguments(argv, { actionId: suppliedActionId } = {}) {
     parsed.channels = takeMany(args, 'channel');
     parsed.noReply = takeFlag(args, 'no-reply', { boolean: true });
     if (parsed.noReply !== undefined && parsed.noReply !== true) usage('--no-reply does not take a value');
-  } else if (command === 'ack') {
-    parsed.workId = required(args, 'work');
-    parsed.body = resolveBodyInput(args);
-  } else if (command === 'update' || command === 'complete') {
-    parsed.workId = required(args, 'work');
-    parsed.body = resolveBodyInput(args);
+  } else if (parseWorkVerb(args, parsed, { required, resolveBodyInput, takeFlag, usage })) {
     if (command === 'complete') {
       parsed.notify = takeFlag(args, 'notify');
       parsed.channels = takeMany(args, 'channel');
@@ -218,11 +225,11 @@ function parseAgentArguments(argv, { actionId: suppliedActionId } = {}) {
       if (parsed.channels.length > 0) usage('--channel is selected when opening --notify user work, not when completing it');
     }
   } else if (command === 'delegate') {
-    parsed.workId = required(args, 'work');
-    parseDelegateTarget(args, parsed);
+    parseWorkTarget(args, parsed, { takeFlag, usage });
+    parseDelegateTarget(args, parsed, stateRoot);
     parsed.body = resolveBodyInput(args);
   } else if (command === 'transfer') {
-    Object.assign(parsed, { workId: required(args, 'work'), to: recipient(required(args, 'to')), body: takeFlag(args, 'body') });
+    Object.assign(parsed, { workId: required(args, 'work'), to: recipient(required(args, 'to'), { stateRoot }), body: takeFlag(args, 'body') });
     if (parsed.to.kind !== 'session' || parsed.body === '') usage(parsed.to.kind === 'session' ? '--body must not be empty' : '--to must be session:<id> for transfer');
   } else if (command === 'accept' || command === 'decline') {
     parsed.workId = required(args, 'work');
@@ -230,6 +237,14 @@ function parseAgentArguments(argv, { actionId: suppliedActionId } = {}) {
   } else if (command === 'cancel') {
     parsed.workId = required(args, 'work');
     parsed.reason = required(args, 'reason');
+  } else if (command === 'supersede') {
+    parseSupersede(args, parsed, { required, usage });
+  } else if (command === 'nudge') {
+    parseNudge(args, parsed, { requiredNonblank, takeFlag, usage });
+  } else if (command === 'events') {
+    parseEvents(args, parsed, { required, takeFlag, usage });
+  } else if (command === 'interrupt') {
+    parseInterrupt(args, parsed, { required, usage });
   } else if (command === 'inbox') {
     parsed.unread = Boolean(takeFlag(args, 'unread', { boolean: true }));
   } else if (command === 'sessions') {
@@ -238,7 +253,11 @@ function parseAgentArguments(argv, { actionId: suppliedActionId } = {}) {
     parsed.runtime = takeFlag(args, 'runtime') ?? null;
     parsed.state = takeFlag(args, 'state') ?? null;
     parsed.all = Boolean(takeFlag(args, 'all', { boolean: true }));
+    const agent = takeFlag(args, 'agent');
+    if (agent !== undefined) parsed.agent = agent;
     if (parsed.here && parsed.cwd !== null) usage('--here and --cwd cannot be combined');
+    if (agent !== undefined && (parsed.here || parsed.cwd !== null)) usage('--agent lists one Academy agent\'s home; it cannot be combined with --here or --cwd');
+    if (agent !== undefined && !ACADEMY_NAME_RE.test(agent)) usage('--agent needs a lowercase Academy agent name (a-z, 0-9, -; starts with a letter; up to 32 characters)');
     if (parsed.state !== null && !SESSION_STATES.includes(parsed.state)) usage(`--state must be one of ${SESSION_STATES.join(', ')}`);
   } else if (command === 'threads') {
     parsed.all = Boolean(takeFlag(args, 'all', { boolean: true }));
@@ -251,7 +270,7 @@ function parseAgentArguments(argv, { actionId: suppliedActionId } = {}) {
     if (limit !== undefined && (!/^\d+$/.test(limit) || parsed.limit < 1 || parsed.limit > 1000)) usage('--limit must be a whole number from 1 to 1000');
     parsed.since = takeFlag(args, 'since') ?? null;
     if (parsed.since !== null && Number.isNaN(Date.parse(parsed.since))) usage('--since must be an ISO-8601 time such as 2026-10-07T12:00:00Z');
-  } else if (command === 'receive') {
+  } else if (command === 'receive' || command === 'show') {
     parsed.messageId = required(args, 'message');
   } else if (command === 'wait') {
     try {
@@ -264,6 +283,7 @@ function parseAgentArguments(argv, { actionId: suppliedActionId } = {}) {
     parsed.messageId = takeFlag(args, 'message');
     if (Boolean(parsed.workId) === Boolean(parsed.messageId)) usage('status requires exactly one of --work or --message');
   }
+  if (command === 'send' || command === 'reply') parsed.messageKey = readMessageKey(args, { takeFlag, usage }, env);
   if (['send', 'reply', 'complete', 'status'].includes(command)) {
     const wait = takeFlag(args, 'wait-delivery');
     if (wait !== undefined) {
@@ -272,23 +292,26 @@ function parseAgentArguments(argv, { actionId: suppliedActionId } = {}) {
       if (parsed.waitDeliveryMs < 1 || parsed.waitDeliveryMs > 60_000) usage('--wait-delivery must be between 1ms and 60s');
     }
   }
-  if (command === 'status' || command === 'cancel') parseOperatorFlags(args, parsed, usage);
+  if (['status', 'cancel', 'show', 'supersede', 'nudge', 'interrupt'].includes(command)) parseOperatorFlags(args, parsed, usage);
+  if (['supersede', 'nudge', 'interrupt'].includes(command) && !parsed.operator) usage(`${command} is an operator verb: add --operator`, command);
+  if (command === 'show' && !parsed.operator) usage('show is an operator read: add --operator', command);
   if (args.length > 0) usage(`unknown agent argument: ${args.join(' ')}`);
   return parsed;
 }
 
-function parseDelegateTarget(args, parsed) {
+function parseDelegateTarget(args, parsed, stateRoot) {
   const at = takeFlag(args, 'at');
   const hasTo = args.some((token) => token === '--to' || token.startsWith('--to='));
   if (at === undefined) {
     if (!hasTo) usage('delegate requires --to <address> to hand the work off, or --at <time> to park it');
-    parsed.to = recipient(required(args, 'to'));
+    parsed.to = recipient(required(args, 'to'), { stateRoot });
     if (parsed.to.kind === 'user') usage(`--to must be ${AGENT_ADDRESSES}`);
     return;
   }
   if (hasTo) usage('--at and --to cannot be combined; --at parks the work with this session, --to hands it off');
   try {
     parsed.wakeAt = parseWakeAt(at);
+    parsed.atText = at; // send once: a retried `--at 2h` is the same command
   } catch (error) {
     usage(error.message, 'delegate');
   }
@@ -379,7 +402,7 @@ function newAgentReplay(session, command) {
 async function resolveAgent(client, session, target, { verb, command }) {
   if (target.kind === 'self') return { principal_id: session.principal_id, endpoint_id: session.endpoint_id };
   if (target.kind === 'user') usage('user routes are resolved through configured channels, not a principal lookup', verb);
-  return resolveAgentAddress(client, session, target, { verb, replay: target.kind === 'new' ? newAgentReplay(session, command) : null });
+  return target.host ? resolveRemoteAddress(client, target) : resolveAgentAddress(client, session, target, { verb, replay: target.kind === 'new' ? newAgentReplay(session, command) : null, beforeWrite: () => assertNotSent(client, session, command) });
 }
 
 export async function selectedOutboundChannels(client, channels) {
@@ -411,6 +434,7 @@ async function conversationFor(client, session, targetPrincipalId, command = nul
   if (existing?.target_principal_id === targetPrincipalId && typeof existing.conversation_id === 'string' && existing.conversation_id.length > 0) {
     return { conversation_id: existing.conversation_id };
   }
+  await assertNotSent(client, session, command);
   const conversation = await client.request('conversation.create', {
     participant_principal_ids: [...new Set([session.principal_id, targetPrincipalId])],
     metadata: { subject: command.subject, reason: command.reason },
@@ -426,7 +450,7 @@ function baseNone(session) {
 }
 
 function intentResult(result) {
-  return { outcome: 'committed', message_id: result.message_id, conversation_id: result.conversation_id };
+  return { outcome: 'committed', message_id: result.message_id, conversation_id: result.conversation_id, ...alreadySentFlag(result) };
 }
 
 function shortThreadId(conversationId) {
@@ -455,8 +479,8 @@ function resolvedLabel({ runtime, session_id: sessionId, cwd, state, replacement
 }
 
 async function exactConfirmation(client, verb, resolved, { subject, conversationId, tail, handle = null }) {
-  handle ??= await sessionHandlesFor(client, [resolved.session_id, resolved.replacement_for]);
-  const parts = [verb, resolvedLabel(resolved, handle)];
+  handle ??= resolved.state === 'remote' ? (id) => id : await sessionHandlesFor(client, [resolved.session_id, resolved.replacement_for]);
+  const parts = [verb, resolved.state === 'remote' ? `to ${resolved.session_id} (remote, queued for the relay)` : resolvedLabel(resolved, handle)];
   if (typeof subject === 'string' && subject.trim().length > 0) parts.push(subject);
   const line = [...parts, shortThreadId(conversationId), ...tail].join(' · ');
   const text = resolved.state === 'starting' ? `${line}\nNext: ${tightbeamRecipeCommand()} agent threads` : line;
@@ -498,7 +522,8 @@ function debugLog(fields) {
 // Additive `--json` identity: existing fields stay; resolved, thread_id, and the route join them.
 function withResolvedRecipient(response, target, confirmationText, result) {
   const warning = confirmationWarning(target.resolved);
-  return { ...response, resolved: target.resolved, thread_id: response.conversation_id, ...routeFields(result), ...(warning ? { confirmation_warning: warning } : {}), confirmation: confirmationText };
+  const unrelated = target.unrelated_warning; // ac-hii1w: a send to a session that shares no thread
+  return { ...response, resolved: target.resolved, thread_id: response.conversation_id, ...routeFields(result), ...(warning ? { confirmation_warning: warning } : {}), ...(unrelated ? { unrelated_session_warning: unrelated } : {}), confirmation: unrelated ? `${confirmationText}\nWarning: ${unrelated}` : confirmationText };
 }
 
 // A delivery read after a durable commit never fails it: an unreadable status
@@ -756,6 +781,7 @@ async function workStatusFields(client, session, chain) {
   const holder = currentHolder(chain);
   return {
     work_status: effectiveWorkStatus(chain),
+    ...parentWorkStatus(chain),
     ...(await describedHolder(client, holder)),
     waiting_on: waitingOn(chain, session, holder),
     ...(await openingDeliveryStep(client, chain)),
@@ -765,7 +791,7 @@ async function workStatusFields(client, session, chain) {
 }
 
 // SC8: the work ids a session can act on are listed with the threads waiting on it.
-function workNotFound(message = 'no visible work matches that handle') {
+export function workNotFound(message = 'no visible work matches that handle') {
   return new AgentCommandError('work_not_found', message, { next_action: `${tightbeamRecipeCommand()} agent threads --waiting-on me` });
 }
 
@@ -781,22 +807,22 @@ export async function runWorkCommand(client, session, command, chain, operation 
   const terminalOriginMessageId = (operation === 'complete' || operation === 'cancel' || command.command === 'reply' || command.wakeAt || node.role === 'attempt' /* a delegate's update keeps the participant path */) && typeof chain.user_origin_message_id === 'string' ? chain.user_origin_message_id : null;
   // The requester chose these selectors at open time; this completer's own Slack opt-in still decides.
   const storedChannels = operation === 'complete' ? chain.notification?.channel_selectors?.filter((selector) => selector !== 'slack' || slackChannelAdded(process.env.ACADEMY_AGENT_NAME)) : null;
-  const notificationChannels = storedChannels?.length ? storedChannels : terminalOriginMessageId ? await allRoutesWithOrigin(client, session, terminalOriginMessageId) : null;
+  const notificationChannels = command.body === null ? null : storedChannels?.length ? storedChannels : terminalOriginMessageId ? await allRoutesWithOrigin(client, session, terminalOriginMessageId) : null; // a bodyless complete is silent
   if (operation === 'complete' && command.notify === 'user' && !chain.notification?.channel_selectors) {
     throw new AgentCommandError('notification_not_registered', 'this work was not opened with --notify user');
   }
   const effect =
     operation === 'update'
-      ? { type: 'update', obligation_id: node.obligation_id, generation: node.generation, sender_endpoint_id: session.endpoint_id, process_generation: session.process_generation, ...(command.wakeAt ? { wake_at: command.wakeAt } : {}) }
+      ? { type: 'update', obligation_id: node.obligation_id, generation: node.generation, sender_endpoint_id: session.endpoint_id, process_generation: session.process_generation, ...(command.wakeAt ? { wake_at: command.wakeAt } : {}), ...budgetEffectFields(command) }
       : operation === 'complete'
-        ? { type: 'close.fulfilled', obligation_id: node.role === 'delegation' ? node.obligation_id : chain.root_obligation_id, generation: node.role === 'delegation' ? node.generation : chain.generation, sender_endpoint_id: session.endpoint_id, process_generation: session.process_generation, outcome: 'success' }
+        ? { type: 'close.fulfilled', obligation_id: node.role === 'delegation' ? node.obligation_id : chain.root_obligation_id, generation: node.role === 'delegation' ? node.generation : chain.generation, sender_endpoint_id: session.endpoint_id, process_generation: session.process_generation, outcome: command.outcome ?? 'success', ...(command.body === null ? { silent: true } : {}) }
         : { type: 'close.cancelled', obligation_id: chain.root_obligation_id, generation: chain.generation, reason: command.reason, source: 'agent', sender_endpoint_id: session.endpoint_id, process_generation: session.process_generation };
   const result = await client.request('message.commit', {
     sender_principal_id: session.principal_id,
     conversation_id: chain.conversation_id,
     ...(terminalOriginMessageId ? { in_reply_to_message_id: terminalOriginMessageId } : {}),
-    body: command.body ?? command.reason,
-    idempotency_key: commitKey(command.command, command, 'message'),
+    body: command.body ?? command.reason ?? '',
+    idempotency_key: commitKey((command.keyAs ?? command).command, command.keyAs ?? command, 'message'), // a reply or decline run as complete keys as typed, so its retry matches
     ...(notificationChannels ? { channel_selectors: notificationChannels } : {}),
     obligation_effect: effect,
   });
@@ -845,7 +871,7 @@ function receiveRefusal(error) {
 }
 
 async function runAgentCommandOnce(client, session, command) {
-  if (command.command === 'wait') return waitForAgent(client, session, { actionId: command.actionId, timeoutMs: command.timeoutMs });
+  if (command.command === 'wait') return waitForAgent(client, session, { actionId: command.actionId, timeoutMs: command.timeoutMs, reconnect: client.reconnect, log: debugLog });
   if (command.command === 'sessions') return listAgentSessions(client, session, command);
   if (command.command === 'send' && command.thread) return sendFollowUp(client, session, command);
   if (command.command === 'threads') return listAgentThreads(client, session, command);
@@ -853,6 +879,7 @@ async function runAgentCommandOnce(client, session, command) {
   if (command.command === 'send') {
     if (command.to.kind === 'user') {
       const selectors = await selectedOutboundChannels(client, command.channels);
+      await refuseClosedRequestSubject({ client, session }, command);
       const conversation = await conversationFor(client, session, session.principal_id, command);
       const result = await client.request('message.commit', {
         sender_principal_id: session.principal_id,
@@ -897,6 +924,7 @@ async function runAgentCommandOnce(client, session, command) {
     const shape = requestShape(command, await channelSelection(command, () => selectedOutboundChannels(client, command.channels)));
     const replayed = await lookupReplay({ client, session }, command, shape);
     if (replayed.replay) return replayedRequest(replayed);
+    await preflightParentWork({ client, session, command, refusal: (message) => new AgentCommandError('not_work_holder', message) });
     const target = await resolveAgent(client, session, command.to, { verb: 'request', command });
     const result = await client.request('message.commit', {
       sender_principal_id: session.principal_id,
@@ -911,6 +939,7 @@ async function runAgentCommandOnce(client, session, command) {
         completion_mode: shape.completionMode,
         sender_endpoint_id: session.endpoint_id,
         process_generation: session.process_generation,
+        ...parentWorkEffect(command),
       },
     });
     const opened = result.idempotent_replay ? replayedRequest(result) : { ...intentResult(result), work_id: result.root_id, thread_id: result.conversation_id };
@@ -987,7 +1016,7 @@ async function runAgentCommandOnce(client, session, command) {
       ...result,
       ...(offer ? { accept_command: offer.accept, decline_command: offer.decline } : {}),
       ...(work ? { update_command: work.update, complete_command: work.complete, delegate_command: work.delegate, park_command: work.park } : {}),
-      ...(work && result.ack_pending === true ? { ack_command: work.ack } : {}),
+      ...(work && result.ack_pending === true ? { ack_command: work.ack, ask_command: work.ask } : {}),
       acknowledge_command: `${session.recipe_prefix ?? tightbeamRecipeCommand()} ack ${result.message_id} --endpoint ${session.endpoint_id} --generation ${session.process_generation}`,
     };
   }
@@ -1014,12 +1043,12 @@ async function runAgentCommandOnce(client, session, command) {
       conversation_id: chain.conversation_id,
       in_reply_to_message_id: chain.ack_message_id,
       body: command.body,
-      idempotency_key: commitKey('ack', command, 'message'),
+      idempotency_key: command.keyAs ? commitKey(command.keyAs.command, command.keyAs, 'message') : command.ackFor ? commitKey(command.ackFor, { ...command, command: command.ackFor, ackFor: undefined }, 'message') : commitKey('ack', command, 'message'), // an ack for update/reply/delegate keys as that verb: its retry, once acked, runs as that verb (a reply as typed, ac-jfv.332)
       channel_selectors: await allRoutesWithOrigin(client, session, chain.ack_message_id),
       obligation_effect: {
         type: 'update', obligation_id: attempt.obligation_id, generation: attempt.generation,
         sender_endpoint_id: session.endpoint_id, process_generation: session.process_generation, acknowledgement: true,
-        ...(command.wakeAt ? { wake_at: command.wakeAt } : {}),
+        ...(command.wakeAt ? { wake_at: command.wakeAt } : {}), ...budgetEffectFields(command),
       },
     });
     recordAckGateReplied(session, [chain.ack_message_id], { conversationId: chain.conversation_id, received: command.ackGateReceived });
@@ -1070,6 +1099,7 @@ async function runAgentCommandOnce(client, session, command) {
   if (command.command === 'transfer') return runTransfer(client, session, { command, workChain, selectCustodiedWork, resolveAgent, commitKey, exactConfirmation });
   if (command.command === 'accept' || command.command === 'decline') {
     const chain = await workChain(client, command.workId);
+    if (command.command === 'decline' && isUserWork(chain) && !(chain.delegations ?? []).some((node) => node.obligation_id === command.workId)) return runAgentCommandOnce(client, session, { ...command, command: 'complete', outcome: 'failure', keyAs: command }); // ac-9akau: declining a user request is its negative result
     const delegation = selectOfferedDelegation(chain, session, command.workId);
     const result = await client.request('message.commit', {
       sender_principal_id: session.principal_id,
@@ -1087,7 +1117,8 @@ async function runAgentCommandOnce(client, session, command) {
   if (command.command === 'update' || command.command === 'complete' || command.command === 'cancel') {
     const chain = await workChain(client, command.workId);
     const asAck = command.command === 'update' && ackPending(chain) && selectCustodiedWork(chain, session, command.workId).role === 'attempt';
-    return recordAckGateClosed(session, { chain, command, result: await (asAck ? runAgentCommandOnce(client, session, { ...command, command: 'ack' }) : runWorkCommand(client, session, command, chain)) });
+    if (command.body === null && !isUserWork(chain)) usage('complete needs --body: only a user request can close silently', 'complete');
+    return recordAckGateClosed(session, { chain, command, result: quietLabel(command, chain, await (asAck ? runAgentCommandOnce(client, session, { ...command, command: 'ack', ackFor: command.command }) : runWorkCommand(client, session, command, chain))) });
   }
   if (command.command === 'inbox') {
     const result = await client.request('inbox.list', { principal_id: session.principal_id, endpoint_id: session.endpoint_id, unread_only: command.unread });
@@ -1132,12 +1163,17 @@ async function runAgentCommandOnce(client, session, command) {
  * logical commit. Other conflicts remain canonical daemon errors.
  */
 export async function runAgentCommand(client, session, command, { refreshSession } = {}) {
+  client = withMessageKey(client, command.messageKey); // metadata.message_key on every message.commit of send/reply
   // What was received before the first daemon request; a refresh retry keeps it (ack gate replied markers).
   const boundCommand = { ...bindAgentCommand(session, command), ackGateReceived: ackGateReceivedBefore(session, command) };
   if (session.session_paths && MESSAGING_COMMANDS.has(command.command)) markMessagingUsed(session.session_paths, { logger: debugLog });
+  const run = async (owner) => {
+    const target = boundCommand.workMessageId ? await messageWork(client, owner, boundCommand) : boundCommand;
+    return unlessSent(runAgentCommandOnce(client, owner, target), { client, session: owner, command: target });
+  };
   let result;
   try {
-    result = await runAgentCommandOnce(client, session, boundCommand);
+    result = await run(session);
   } catch (error) {
     const unread = unreadAdmissionError(error);
     if (unread) throw unread;
@@ -1149,9 +1185,10 @@ export async function runAgentCommand(client, session, command, { refreshSession
     }
     // A resumed child whose hooks never re-registered finds its endpoint dead; registering revives it.
     if (command.command === 'wait' || !refreshSession || !refreshableRefusal(error)) throw error;
-    result = await refreshAndRetry({ error, session, command: command.command, refreshSession, retry: (refreshed) => runAgentCommandOnce(client, refreshed, boundCommand) });
+    result = await refreshAndRetry({ error, session, command: command.command, refreshSession, retry: run });
   }
   recordAckGateAfter(session, { command: boundCommand, result });
+  if (result?.already_sent) return alreadySent(result);
   // Waiting only reads the committed outbound message. A timeout or read error
   // must never re-enter the send/complete retry path.
   if (command.waitDeliveryMs) result = await waitForDelivery(client, session, result, command.waitDeliveryMs);
@@ -1178,39 +1215,8 @@ function terminalWorkConfirmation(result, { delivered, failed, partial, openRout
   };
 }
 
-function holderLabel(holder) {
-  if (!holder) return 'nobody';
-  if (holder.never_started) return `${holder.runtime ?? 'session'} (never started)`;
-  const state = holder.session_state === 'stopped' && holder.resumable ? 'stopped · resumable' : (holder.session_state ?? holder.endpoint_state);
-  return `${holder.runtime ?? 'session'} ${holder.short_id ?? shortThreadId(holder.session_id ?? holder.endpoint_id)}${state ? ` (${state})` : ''}`;
-}
-
-/** The `status --work` text view: one headline, then one plain line per known field. */
-function renderWorkStatus(result) {
-  const channels = Array.isArray(result.channel_deliveries) && result.channel_deliveries.length > 0 ? channelStates(result.channel_deliveries) : null;
-  const fields = [
-    ['work_id', result.work_id],
-    ['holder', holderLabel(result.holder)],
-    ['waiting_on', result.waiting_on],
-    ['delivery_step', result.delivery_step],
-    ['launch_failure', result.launch_failure?.message],
-    ['pending_offer', result.pending_offer ? `${result.pending_offer.delegation_id} (offered to you; receive it, then accept or decline)` : null],
-    ['accept_command', result.accept_command],
-    ['decline_command', result.decline_command],
-    ['message_id', result.message_id],
-    ['delivery_wait', result.delivery_wait],
-    ['delivery_check_error', result.delivery_check_error],
-    ['holder_lookup_error', result.holder_lookup_error],
-    ['channel_deliveries', channels],
-    ['next_action', result.next_action],
-    ['guidance', result.guidance],
-  ];
-  const headline = result.confirmation ?? `Work ${String(result.work_status ?? 'unknown').replaceAll('_', ' ')}`;
-  return [headline, ...fields.filter(([, value]) => value !== undefined && value !== null).map(([key, value]) => `${key}: ${value}`)].join('\n');
-}
-
 function deliveryConfirmation(result, command) {
-  if (command.command === 'update') return result;
+  if (command.command === 'update' || result.user_notified === false) return result; // a quiet status keeps its own label (ac-9akau)
   // A plain send keeps its own receipt; only an explicit wait reports delivery.
   if (command.command === 'send' && !command.waitDeliveryMs) return result;
   if ((!Array.isArray(result.channel_deliveries) && !command.waitDeliveryMs) || (!result.confirmation && !command.waitDeliveryMs)) return result;

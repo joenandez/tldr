@@ -1,4 +1,8 @@
 import { encodePendingReference } from "./explicit_wait_guard.mjs";
+import {
+  newestLineageEndpointId,
+  offerAnswerableBy,
+} from "./ops/message_shared.mjs";
 
 const ACTIVE_REPLY_STATES = "'pending_delivery', 'eligible'";
 
@@ -189,15 +193,27 @@ function latestEffectId(db, obligationId) {
   );
 }
 
+// Stop demands `accept` only where accept would succeed (ac-jfv.160): the shared
+// recipient rule, an open conversation (commit refuses a closed one), and never the
+// session that made the offer or its lineage successor, which would take back handed-off work.
 export function callerActionForPendingOffer(db, endpoint, principalId) {
   const row = db
     .prepare(
-      `SELECT d.id, d.updated_at, w.parent_delivery_id FROM obligations d JOIN handoff_watches w ON w.delegation_id = d.id AND w.state = 'awaiting_acceptance'
-      WHERE d.role = 'delegation' AND d.status = 'open' AND d.custodian_endpoint_id IS NULL
-        AND d.accountable_principal_id = ? AND (w.parent_delivery_id IS NULL OR EXISTS (SELECT 1 FROM deliveries offer WHERE offer.id = w.parent_delivery_id AND offer.endpoint_id = ?))
-      ORDER BY d.created_at, d.id LIMIT 1`,
+      `SELECT d.id, d.updated_at, w.parent_delivery_id, parent.custodian_endpoint_id AS delegator_endpoint_id
+         FROM obligations d JOIN handoff_watches w ON w.delegation_id = d.id AND w.state = 'awaiting_acceptance'
+         JOIN conversations c ON c.id = d.conversation_id AND c.closed_at IS NULL
+         LEFT JOIN obligations parent ON parent.id = d.parent_id
+        WHERE d.role = 'delegation' AND d.status = 'open' AND d.custodian_endpoint_id IS NULL AND d.accountable_principal_id = ?
+        ORDER BY d.created_at, d.id`,
     )
-    .get(principalId, endpoint.id);
+    .all(principalId)
+    .find(
+      (offer) =>
+        offer.delegator_endpoint_id !== endpoint.id &&
+        newestLineageEndpointId(db, offer.delegator_endpoint_id) !==
+          endpoint.id &&
+        offerAnswerableBy(db, offer.id, endpoint.id),
+    );
   return row
     ? {
         ...row,

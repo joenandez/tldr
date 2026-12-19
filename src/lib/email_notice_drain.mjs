@@ -4,10 +4,10 @@ const isIdle = (result) =>
   result?.ok !== true && result?.code === "claim_unavailable";
 
 // The notice lane's send: cut at `ms`, and an ambiguous failure (the provider may hold the send,
-// this cut included) is handed to the adapter as a plain failure, which releases the delivery. The
-// next claim sends under the same idempotency key, so nothing is lost and the provider never sends
-// twice. The answer and ordinary lanes keep the adapter's rule: an ambiguous send is left to its
-// lease.
+// this cut included) is handed to the adapter as a plain failure, which releases the delivery and
+// keeps the tick draining. The next claim sends under the same idempotency key, so nothing is lost
+// and the provider never sends twice. In the answer and ordinary lanes an ambiguous send is also
+// released with its cause, but the adapter rethrows it, which stops that tick's drain.
 export function withSendTimeout(send, ms) {
   return (row, context) => {
     let timer;
@@ -60,7 +60,14 @@ function summarize(results, timings) {
     error: thrown ? outboundError(thrown.code) : outboundError(last.error),
     ...(last.delivery_id ? { delivery_id: last.delivery_id } : {}),
     ...(last.code === "claim_failed"
-      ? { cause: "claim_failed", tightbeam_code: last.tightbeam_code ?? null }
+      ? {
+          cause: "claim_failed",
+          tightbeam_code: last.tightbeam_code ?? null,
+          // Only when every failed claim of the tick was a deadline miss (ac-jfv.266).
+          ...(failures
+            .filter((r) => r?.code === "claim_failed")
+            .every((r) => r.timed_out === true) && { timed_out: true }),
+        }
       : {}),
     ...counts,
     timings,

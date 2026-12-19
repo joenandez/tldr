@@ -77,10 +77,26 @@ export const UNSENT_ABORT_WARN_EVERY = 10;
 
 // ac-jfv.239: a failed delivery's cause is `deliveries.failure_cause`, set in the same UPDATE by
 // every writer that ends a channel copy, and carried by state export (claims are not). Values:
-// consumer_failed, skipped:<reason> (ac-jfv.55), channel_consumer_absent, channel_route_retired
-// (ac-uc6tr), claim_attempts_exhausted (ac-votvj); legacy:<outcome> from the schema-32 backfill.
+// consumer_failed[:<cause>], skipped:<reason> (ac-jfv.55), channel_consumer_absent, channel_route_retired
+// (ac-uc6tr), claim_attempts_exhausted[:<cause>] (ac-votvj, ac-9glj); legacy:<outcome> from the schema-32 backfill.
 // NULL on a failed row: an endpoint delivery, or unknown. Claims keep history only.
 export const CONSUMER_FAILED = 'consumer_failed';
+// ac-9glj: the short code a consumer gives for a claim it releases or fails (a broker code such as
+// PROVIDER_UNAVAILABLE). A release keeps it in the claim outcome (released:<cause>); a budget spent on
+// such a release carries the last one into failure_cause, so the sender sees why the copy failed.
+const CAUSE_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
+export const RELEASED_CAUSE_PREFIX = 'released:';
+// The payload's optional `cause`, or null; malformed when present but not allowed here or not a short code.
+export function readConsumerCause(payload, { allowed, rule }) {
+  const cause = payload.cause;
+  if (cause === undefined) return null;
+  if (!allowed || typeof cause !== 'string' || !CAUSE_PATTERN.test(cause)) {
+    throw new TightbeamError('malformed_request', `cause must be a short code (A-Z a-z 0-9 _ . : -, at most 64) ${rule}`, { field: 'cause' });
+  }
+  return cause;
+}
+export const releasedWithCause = (cause) => (cause === null ? null : `${RELEASED_CAUSE_PREFIX}${cause}`);
+export const consumerFailure = (cause) => (cause === null ? CONSUMER_FAILED : `${CONSUMER_FAILED}:${cause}`);
 export const CHANNEL_CONSUMER_ABSENT = 'channel_consumer_absent';
 export const CHANNEL_ROUTE_RETIRED = 'channel_route_retired';
 // The daemon's own causes for a copy it ended: none of them is a skip (another channel delivered

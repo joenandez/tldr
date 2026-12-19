@@ -22,6 +22,10 @@ function tokenExpiryMs(home) {
 // (HTTP 401 on memory capture). Pick the home whose token is live now.
 // shortcut: a SUBSPACE_HOME equal to the daemon's own is treated as inherited,
 // not as a job pin; upgrade by threading the job env separately if that bites.
+export function subspaceHomeCandidates(userHome = homedir()) {
+  return [join(userHome, ".subspace"), join(userHome, ".subspace-alpha")];
+}
+
 export function chooseSubspaceHome({
   env = {},
   userHome = homedir(),
@@ -30,8 +34,8 @@ export function chooseSubspaceHome({
 } = {}) {
   const explicit =
     typeof env.SUBSPACE_HOME === "string" ? env.SUBSPACE_HOME.trim() : "";
-  const prod = join(userHome, ".subspace");
-  const candidates = [prod, join(userHome, ".subspace-alpha")].map((home) => {
+  const [prod, alpha] = subspaceHomeCandidates(userHome);
+  const candidates = [prod, alpha].map((home) => {
     const exp = tokenExpiryMs(home);
     const live =
       exp !== null && exp > now && existsSync(join(home, WRAPPER));

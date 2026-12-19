@@ -90,7 +90,7 @@ function handleValidatedFrame(socket, envelope, connection, { opTable, context, 
       successEnvelope({ requestId: envelope.request_id, result: outcome.result, capabilities: outcome.capabilities }),
       writeMeta,
     );
-    logger.info({
+    if (!outcome.quiet) logger.info({
       event: 'request',
       op: envelope.op,
       app_id: connection.appId,
@@ -161,6 +161,8 @@ function handleConnection(socket, deps) {
   // the connection carries a bound push function. The op-table contract
   // (context, payload, connection, envelope) itself does not change.
   connection.pushEvent = (eventName, payload) => safeWrite(socket, eventEnvelope({ event: eventName, payload }));
+  connection.writableLength = () => socket.writableLength;
+  connection.close = () => socket.destroy();
 
   socket.setEncoding('utf8');
   socket.on('data', (chunk) => {
@@ -174,7 +176,7 @@ function handleConnection(socket, deps) {
     deps.logger.warn({ event: 'connection_error', app_id: connection.appId, message: err.message });
   });
   socket.on('close', () => {
-    deps.context.eventBus?.unsubscribeConnection?.(connection);
+    deps.context.eventBus?.unsubscribeConnection?.(connection, deps.logger);
   });
 }
 

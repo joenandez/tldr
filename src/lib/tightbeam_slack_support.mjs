@@ -4,7 +4,7 @@ import {
   productionRun,
   tightbeamInvocation,
 } from "./tightbeam_channel_runtime.mjs";
-import { requestAsApp } from "./tightbeam_inprocess_request.mjs";
+import { inProcessRequest } from "./tightbeam_inprocess_request.mjs";
 import { slackIdentityStore } from "./tightbeam_slack_identity.mjs";
 import { helmHome } from "./store.mjs";
 
@@ -138,10 +138,6 @@ async function provisionOpener(runners, identity) {
   ]);
   return commandFailure(grants) ? null : registerOpener(runners, identity);
 }
-
-// One op as the Slack app over the daemon socket, in process (ac-wzn7q); tests inject a fake.
-const inProcessRequest = (identity, op, payload) =>
-  requestAsApp({ identity, op, payload });
 
 // Shared plumbing for the Slack channel modules: tightbeam invocation,
 // identity access, owner principal/endpoint registration and structured logs.

@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { daemonLastTickPath, writeDaemonLastTick } from "./resume_window.mjs";
 import {
   hydrateRegisteredScopes,
   hydrateRegisteredScopesLegacy,
@@ -231,21 +232,7 @@ export function daemonSingletonRecordPath(home = helmHome()) {
   return join(home, "service", "daemon-singleton.json");
 }
 
-export function daemonLastTickPath() {
-  return join(helmHome(), "daemon", "last-tick.ts");
-}
-
-function writeDaemonLastTick() {
-  const path = daemonLastTickPath();
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, new Date().toISOString(), "utf8");
-  } catch (err) {
-    process.stderr.write(
-      `helm daemon last-tick write failed: ${err.message}\n`,
-    );
-  }
-}
+export { daemonLastTickPath };
 
 function readDaemonSingletonRecord(home) {
   return readJsonIfExists(daemonSingletonRecordPath(home), null);

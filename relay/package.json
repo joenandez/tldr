@@ -1,0 +1,19 @@
+{
+  "name": "@tldr/relay",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "tldr cross-host relay v0: one Node process, one SQLite file. Shipped in the tldr package; runs with `npm install --omit=dev`.",
+  "engines": {
+    "node": ">=24.20"
+  },
+  "bin": {
+    "tldr-relay": "./bin/tldr-relay"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

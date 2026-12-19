@@ -1,6 +1,7 @@
 import { runTldrAgentDaemonLoop } from "./tldr_agent_daemon_loop.mjs";
 import { runTldrAgentDaemonHealthServer } from "./tldr_agent_daemon_health.mjs";
 import { fail, output } from "./json_io.mjs";
+import { daemonPath } from "../../messaging/src/protocol/session_env.mjs";
 
 const PRODUCTION_STATUS_PORT = 45173;
 
@@ -74,6 +75,16 @@ async function assertDaemonStartAllowed() {
 }
 
 function failDesiredStateBlocked(command, err, scope, pretty) {
+  // tldr-9: launchd sends stdout to /dev/null; stderr reaches daemon.stderr.log.
+  process.stderr.write(
+    `${JSON.stringify({
+      ts: new Date().toISOString(),
+      level: "error",
+      event: "daemon_start_refused",
+      code: err?.code || "desired_state_blocked",
+      reason: err?.details?.desired_state?.reason ?? null,
+    })}\n`,
+  );
   fail(
     command,
     err?.code || "desired_state_blocked",
@@ -97,6 +108,9 @@ export async function runDaemonCommand({
     exit = (code) => process.exit(code),
   } = {},
 } = {}) {
+  // Whoever started this daemon (a launchd plist's short PATH, `helm-tasks daemon run` from any
+  // shell, an install on a trimmed PATH), the runs it spawns get the daemon PATH (ac-wp3la, ac-z7drh).
+  process.env.PATH = daemonPath();
   try {
     await assertStartAllowed();
   } catch (err) {

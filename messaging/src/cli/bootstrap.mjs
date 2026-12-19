@@ -27,9 +27,7 @@
 // theirs. Nothing here reads a daemon internal.
 
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
@@ -37,7 +35,11 @@ import { connect, writeAdminNonce } from '../client/client.mjs';
 import { hookCredentialsPath, readHookCredentials } from './hook_credentials.mjs';
 import { tightbeamCommandName } from './package_context.mjs';
 import { assertStateRootCreatable } from '../protocol/state_root_location.mjs';
-import { withoutSessionEnv } from '../protocol/session_env.mjs';
+import { daemonStartEnv } from '../protocol/session_env.mjs';
+import { relayGrantsFor } from '../protocol/relay_host.mjs';
+import { startDaemon } from './daemon_launchd.mjs';
+import { liveDaemonLockPid } from '../protocol/daemon_identity.mjs';
+import { connectDaemonSocket, daemonLockPidAlive, pidAlive } from '../protocol/socket_connect.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_BIN = path.resolve(HERE, '..', '..', 'bin', 'tightbeam-daemon');
@@ -45,7 +47,7 @@ const DAEMON_BIN = path.resolve(HERE, '..', '..', 'bin', 'tightbeam-daemon');
 export const DEFAULT_APP_NAME = 'tightbeam-local';
 export const DEFAULT_AUTHORITY_NAME = 'local-agents';
 
-const SOCKET_PROBE_TIMEOUT_MS = 1500;
+export const SOCKET_PROBE_TIMEOUT_MS = 1500;
 const DAEMON_START_TIMEOUT_MS = 10000;
 const DAEMON_POLL_INTERVAL_MS = 100;
 const BOOTSTRAP_LOCK_TIMEOUT_MS = 15000;
@@ -131,20 +133,21 @@ function samePermissionGrants(left, right) {
 // Daemon lifecycle
 // ---------------------------------------------------------------------
 
-export function probeSocket(socketPath) {
+// `retryBudgetMs` > 0: a refused probe of a live daemon retries first (full accept queue, ac-jfv.313),
+// drawing on the process's retry pool so a hook's connects together stay inside its timeout.
+export function probeSocket(socketPath, { retryBudgetMs = 0 } = {}) {
   return new Promise((resolve) => {
     let settled = false;
-    const done = (value) => {
+    const done = (value, socket) => {
+      socket?.destroy();
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      socket.destroy();
       resolve(value);
     };
-    const socket = net.connect({ path: socketPath });
-    const timer = setTimeout(() => done(false), SOCKET_PROBE_TIMEOUT_MS);
-    socket.once('connect', () => done(true));
-    socket.once('error', () => done(false));
+    const timer = setTimeout(() => done(false), retryBudgetMs + SOCKET_PROBE_TIMEOUT_MS);
+    const retry = retryBudgetMs > 0 ? { budgetMs: retryBudgetMs, pooled: true } : { budgetMs: 0, log: () => {} };
+    connectDaemonSocket(socketPath, retry).then((socket) => done(true, socket), () => done(false));
   });
 }
 
@@ -161,8 +164,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * state root, which is the outcome we wanted anyway, so the poll below
  * decides, not the exit code.
  */
-export async function ensureDaemon(stateRoot, socketPath, { timeoutMs = DAEMON_START_TIMEOUT_MS, daemonBin = DAEMON_BIN, nodePath = process.execPath } = {}) {
-  if (await probeSocket(socketPath)) return 'running';
+export async function ensureDaemon(stateRoot, socketPath, { timeoutMs = DAEMON_START_TIMEOUT_MS, daemonBin = DAEMON_BIN, nodePath = process.execPath, launchd, systemd } = {}) {
+  // One deadline covers the probe's retry, the start, and the poll (ac-jfv.313).
+  const deadline = Date.now() + timeoutMs;
+  if (await probeSocket(socketPath, { retryBudgetMs: timeoutMs })) return 'running';
 
   // The daemon creates and locks down the state root itself
   // (ensureStateRoot, 0700 owner-only on the root, admin/, and runtimes/),
@@ -172,18 +177,17 @@ export async function ensureDaemon(stateRoot, socketPath, { timeoutMs = DAEMON_S
   // migration) would be lost with its discarded stderr and surface only as
   // a timeout, so the same check runs here first and fails by name.
   assertStateRootCreatable(stateRoot, { site: 'cli.ensure_daemon' });
-  const child = spawn(nodePath, [daemonBin, '--state-root', stateRoot], {
-    detached: true,
-    stdio: 'ignore',
-    // The daemon outlives this caller and serves every session; it must not run as this one.
-    env: withoutSessionEnv(process.env),
-  });
-  child.unref();
+  // The daemon outlives this caller and serves every session; it must not run as this one.
+  // Half the time left at most for launchctl, so a fallback spawn still gets polled. A probe that
+  // retried a live, refusing daemon to the deadline leaves no time: never spawn a second one then.
+  if (Date.now() < deadline) startDaemon(stateRoot, { nodePath, daemonBin, env: daemonStartEnv(process.env, stateRoot), budgetMs: (deadline - Date.now()) / 2, launchd, systemd });
 
-  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await sleep(DAEMON_POLL_INTERVAL_MS);
     if (await probeSocket(socketPath)) return 'started';
+  }
+  if (daemonLockPidAlive(stateRoot)) {
+    throw new BootstrapError(`the daemon for "${stateRoot}" is alive but refused connections on ${socketPath} for ${timeoutMs}ms: it is overloaded; retry, and do not restart it`);
   }
   throw new BootstrapError(
     `started a daemon for "${stateRoot}" but nothing answered on ${socketPath} within ${timeoutMs}ms; ` +
@@ -238,14 +242,14 @@ export async function prepareSelectedDaemonHandover({ stateRoot, appId, appSecre
     return { status: 'handover_incompatible', daemon_version: report.daemon_version };
   }
   if (!target) return { status: 'handover_current' };
-  const pid = daemonLockPid(stateRoot);
-  if (!pid || !isPidAlive(pid)) return { status: 'handover_pid_mismatch' };
+  const pid = liveDaemonLockPid(stateRoot); // proven the daemon, not a reused pid: it is signalled next
+  if (!pid) return { status: 'handover_pid_mismatch' };
   return { status: 'handover_ready', pid, daemon_version: report.daemon_version };
 }
 
 /** Stop only the authenticated PID proven by prepareSelectedDaemonHandover. */
 export async function stopPreparedDaemon({ stateRoot, socketPath, pid, timeoutMs = HANDOVER_STOP_TIMEOUT_MS } = {}) {
-  if (!Number.isInteger(pid) || pid <= 0 || daemonLockPid(stateRoot) !== pid || !isPidAlive(pid)) {
+  if (!Number.isInteger(pid) || pid <= 0 || liveDaemonLockPid(stateRoot) !== pid) {
     return { status: 'handover_pid_mismatch' };
   }
   try {
@@ -329,16 +333,6 @@ function writeCredentials(stateRoot, credentials) {
 // Per-state-root singleflight
 // ---------------------------------------------------------------------
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err.code === 'EPERM';
-  }
-}
-
 export function readBootstrapLockOwner(lockDir) {
   try {
     return JSON.parse(fs.readFileSync(path.join(lockDir, 'owner.json'), 'utf8'));
@@ -349,7 +343,7 @@ export function readBootstrapLockOwner(lockDir) {
 
 export function bootstrapLockIsStale(lockDir) {
   const owner = readBootstrapLockOwner(lockDir);
-  if (owner) return !isPidAlive(owner.pid);
+  if (owner) return !pidAlive(owner.pid);
   try {
     return Date.now() - fs.statSync(lockDir).mtimeMs > OWNERLESS_LOCK_STALE_MS;
   } catch {
@@ -530,7 +524,7 @@ export async function bootstrap({
       const credentials = readHookCredentials(stateRoot);
       const daemon = await ensureDaemon(stateRoot, socketPath);
       const existingGrants = await existingApplicationGrants(stateRoot, credentials);
-      const requiredGrants = agentPermissionGrants(credentials.authority_name, runtimeTypes, wakeRuntimeTypes);
+      const requiredGrants = [...agentPermissionGrants(credentials.authority_name, runtimeTypes, wakeRuntimeTypes), ...relayGrantsFor(stateRoot)];
       const reconciledGrants = mergeAgentPermissionGrants(existingGrants, requiredGrants);
       const drift = !samePermissionGrants(existingGrants, reconciledGrants);
       reconciliationDebug({ event: 'grant_drift_checked', app_id: credentials.app_id, drift });
@@ -566,7 +560,8 @@ export async function bootstrap({
 
       const authorityState = await registerAuthority(client, authorityName);
       const application = await registerApplication(client, appName);
-      const grants = agentPermissionGrants(authorityName, runtimeTypes, wakeRuntimeTypes);
+      // Merge by permission name: relay grants extend the agent ones, and permissions.set refuses duplicates.
+      const grants = mergeAgentPermissionGrants([], [...agentPermissionGrants(authorityName, runtimeTypes, wakeRuntimeTypes), ...relayGrantsFor(stateRoot)]);
       await client.request('application.permissions.set', { app_id: application.app_id, permissions: grants });
 
       const credentialsFile = writeCredentials(stateRoot, {

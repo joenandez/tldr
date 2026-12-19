@@ -1,19 +1,17 @@
 // Daemon side of the Copilot permission-authority carrier (acp-78o.153.1).
-// A Copilot endpoint that Academy launched keeps the permission mode it was
-// launched under. The resumer wakes it only through Academy's managed-resume
+// A Copilot endpoint that a named-agent launcher started keeps the permission mode it was
+// launched under. The resumer wakes it only through the launcher's managed-resume
 // consumer under that stored mode, and refuses, leaving the delivery pending,
 // whenever the mode is missing, unusable or cannot run `agent receive`. No
 // path here defaults a mode, starts a new session, or admits a replacement.
 
 import { copilotRecipePrefix } from "../cli/copilot_hook_runtime.mjs";
 import { TightbeamError } from "../protocol/envelope.mjs";
+import { copilotWakeVehicle } from "../runtimes/launch_seam.mjs";
 import { isSafeRuntimeId } from "../runtimes/registry.mjs";
 import {
   ACADEMY_AGENT_NAME_PATTERN,
-  buildCopilotSpawnInvocation,
-  buildCopilotWakeInvocation,
   COPILOT_WAKE_SESSION_ID,
-  hasWakeVehicle,
   isAcademyPermissionMode,
   isPackageBoundCopilotRecord,
   WAKE_MESSAGE_ID,
@@ -29,7 +27,7 @@ export const WAKE_IDENTITY_UNAVAILABLE = "copilot_wake_identity_unavailable";
 export const COPILOT_SESSION_UNAVAILABLE = "copilot_session_unavailable";
 const WAKE_ATTENTION_SOURCE = "resume.copilot_wake_refused";
 
-// Academy prints this before any prompt when Copilot cannot load the session.
+// The launcher prints this before any prompt when Copilot cannot load the session.
 const COPILOT_LOAD_FAILURE =
   /Resource not found: Session [0-9a-f-]{36} not found/i;
 
@@ -44,7 +42,7 @@ export function isCopilotWakeRuntime(registry, storedRuntime) {
 
 /**
  * endpoint.register's `academy_permission_mode`: null, or one of the three
- * modes for the package-bound Copilot record with an Academy agent name.
+ * modes for the package-bound Copilot record with an agent name.
  */
 export function normalizeAcademyPermissionMode(
   payload,
@@ -114,7 +112,7 @@ export function normalizeAcademyAgentName(value) {
 
 /**
  * Candidate-query scope for wake runtimes: a Copilot endpoint is selected
- * only with an Academy agent name AND the confirmed exit of its recorded
+ * only with an agent name AND the confirmed exit of its recorded
  * owner. Without that proof a live (or unobserved) ACP process may still
  * hold the session, and a second writer must never be started. A sessionless
  * named placeholder has no session to hold, so it needs no proof. Ids come
@@ -134,10 +132,10 @@ const MODE_REFUSALS = Object.freeze({
   cannot_receive: WAKE_PERMISSION_CANNOT_RECEIVE,
 });
 
-function modeKind(mode) {
+function modeKind(mode, vehicle) {
   if (mode === null || mode === undefined) return "absent";
   if (!isAcademyPermissionMode(mode)) return "invalid";
-  return hasWakeVehicle(mode) ? "usable" : "cannot_receive";
+  return vehicle.canWake(mode) ? "usable" : "cannot_receive";
 }
 
 function sessionIsExact(request) {
@@ -160,9 +158,9 @@ function identityIsExact(request, messageIds) {
 }
 
 // Identity first, then the stored mode; null means the wake may proceed.
-function refusalFor(request, messageIds) {
+function refusalFor(request, messageIds, vehicle) {
   if (!identityIsExact(request, messageIds)) return WAKE_IDENTITY_UNAVAILABLE;
-  return MODE_REFUSALS[modeKind(request.academy_permission_mode)];
+  return MODE_REFUSALS[modeKind(request.academy_permission_mode, vehicle)];
 }
 
 function isSessionlessNamed(request) {
@@ -173,14 +171,32 @@ function isSessionlessNamed(request) {
   );
 }
 
-// A placeholder has no stored mode: Academy stamps approve-all when it adopts.
+// The argv brief never shows a body. When a body is shown, the same brief with it is the
+// `briefFile`; a cap that rendered no body leaves it null (nothing to hide, nothing to receipt).
+function briefsFor(
+  briefFor,
+  { messageIds, externalMessageIds, pendingContext, bodies, prefix },
+) {
+  const input = {
+    messageId: messageIds[0],
+    messageIds,
+    externalMessageIds,
+    pendingContext,
+    prefix,
+  };
+  const prompt = briefFor(input);
+  const full = bodies.size > 0 ? briefFor({ ...input, bodies }) : prompt;
+  return { prompt, briefFile: full === prompt ? null : full };
+}
+
+// A placeholder has no stored mode: the launcher stamps approve-all when it adopts.
 // It has no session yet either, so its commands cannot state a session binding:
 // the brief keeps the renderer's default prefix (the installed front door), as
 // any session's commands do before its first hook runs.
 function planNamedSpawn(
   request,
   messageIds,
-  { externalMessageIds, briefFor, pendingContext },
+  { externalMessageIds, briefFor, pendingContext, bodies, vehicle },
 ) {
   if (!messageIdsAreExact(messageIds))
     return {
@@ -189,16 +205,16 @@ function planNamedSpawn(
         attentionSource: WAKE_ATTENTION_SOURCE,
       },
     };
-  const prompt = briefFor({
-    messageId: messageIds[0],
+  const briefs = briefsFor(briefFor, {
     messageIds,
     externalMessageIds,
     pendingContext,
+    bodies,
   });
   return {
-    invocation: buildCopilotSpawnInvocation({
+    invocation: vehicle.buildSpawn({
       agentName: request.academy_agent_name,
-      prompt,
+      ...briefs,
     }),
   };
 }
@@ -206,7 +222,7 @@ function planNamedSpawn(
 /**
  * The wake decision for one candidate request. null: not a wake runtime, the
  * builtin path applies. `{ refusal }`: a typed pre-claim refusal. Otherwise
- * the Academy invocation built from the stored mode; its stdin is added after
+ * the launcher invocation built from the stored mode; its stdin is added after
  * the claim exists (see `wakeStdin`).
  */
 export function planCopilotWake({
@@ -216,14 +232,18 @@ export function planCopilotWake({
   externalMessageIds,
   briefFor,
   pendingContext = new Map(),
+  bodies = new Map(),
 }) {
-  if (!isPackageBoundCopilotRecord(record)) return null;
+  const vehicle = copilotWakeVehicle();
+  if (vehicle === null || !isPackageBoundCopilotRecord(record)) return null;
   const plan = isSessionlessNamed(request) ? planNamedSpawn : planResumeWake;
   return plan(request, messageIds, {
     record,
+    vehicle,
     externalMessageIds,
     briefFor,
     pendingContext,
+    bodies,
   });
 }
 
@@ -233,24 +253,24 @@ export function planCopilotWake({
 function planResumeWake(
   request,
   messageIds,
-  { record, externalMessageIds, briefFor, pendingContext },
+  { record, externalMessageIds, briefFor, pendingContext, bodies, vehicle },
 ) {
-  const reason = refusalFor(request, messageIds);
+  const reason = refusalFor(request, messageIds, vehicle);
   if (reason !== null)
     return { refusal: { reason, attentionSource: WAKE_ATTENTION_SOURCE } };
-  const prompt = briefFor({
-    messageId: messageIds[0],
+  const briefs = briefsFor(briefFor, {
     messageIds,
     externalMessageIds,
     pendingContext,
+    bodies,
     prefix: copilotRecipePrefix(record.id, request.session_id),
   });
   return {
-    invocation: buildCopilotWakeInvocation({
+    invocation: vehicle.buildResume({
       agentName: request.academy_agent_name,
       sessionId: request.session_id,
       mode: request.academy_permission_mode,
-      prompt,
+      ...briefs,
     }),
   };
 }

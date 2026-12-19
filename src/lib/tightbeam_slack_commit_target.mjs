@@ -1,4 +1,4 @@
-// The target of an inbound Slack commit, over the daemon socket: the owner registration
+// The target of an inbound Slack commit (and, via ownerOf and slackRouteOf, of an outbound claim), over the daemon socket: the owner registration
 // (idempotent by its external ref) and the route list that registerOwner and listSlackRoutes run
 // through the CLI. The inbound lane builds a fresh channel per drain, so the claim path's cached
 // target cannot help here; in process, a commit pays no CLI dispatch at all (ac-wzn7q).
@@ -10,7 +10,7 @@ import {
   nonEmpty,
 } from "./tightbeam_slack_support.mjs";
 
-async function ownerOf(send) {
+export async function ownerOf(send) {
   const principal = await send("principal.register", {
     authority_name: SLACK_AUTHORITY,
     external_principal_ref: SLACK_PRINCIPAL_REF,
@@ -31,7 +31,7 @@ async function ownerOf(send) {
     : null;
 }
 
-function slackRouteOf(listed) {
+export function slackRouteOf(listed) {
   const routes = listed.ok ? listed.result?.routes : null;
   return Array.isArray(routes)
     ? (routes.find((r) => r?.selector === "slack") ?? null)

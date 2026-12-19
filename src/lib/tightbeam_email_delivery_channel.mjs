@@ -14,12 +14,17 @@ import {
   recordProviderReplyBinding,
 } from "./tightbeam_email_provider_map.mjs";
 import { trustedOwnerReplyParent } from "./tightbeam_email_reply_parent.mjs";
+import { inProcessRequest } from "./tightbeam_inprocess_request.mjs";
 
 const REPLY_BINDING_CAPABILITY = "channels.reply-binding.v1";
 const LISTENER_CAPABILITY = "listener.v1";
 // The delivery.release outcome tightbeam excludes from attempt counting (as in the Slack settle).
 const UNSENT_OUTCOME = "aborted_unsent";
 const TIGHTBEAM_CODE = /^[a-z][a-z_]{0,63}$/u;
+
+// A call that hit its own deadline says nothing about the identity or route (ac-jfv.266).
+const isTimeout = (result) =>
+  result?.error?.code === "TIGHTBEAM_REQUEST_TIMEOUT";
 
 // Item 49: an idle auto-select claim returns `claim_held` and takes no lease
 // (item 41), so only that refusal means the queue is empty. Any other
@@ -44,6 +49,8 @@ export function claimFailure(claimed, latencyMs = null) {
     ok: false,
     code: "claim_failed",
     tightbeam_code: tightbeamCode,
+    // A deadline miss says nothing about the setup; the notice child keeps it (ac-jfv.266).
+    ...(isTimeout(claimed) && { timed_out: true }),
   });
 }
 
@@ -76,7 +83,13 @@ export function createTightbeamEmailDeliveryChannel({
   principalRef,
   endpointSession,
   reportedCapabilities = () => null,
+  // The claim, complete, release and route resolve run in process over the daemon socket
+  // (ac-jfv.266); `requestTimeoutMs` bounds each call as the CLI runner's timeout did.
+  request = inProcessRequest,
+  requestTimeoutMs,
 } = {}) {
+  const send = (identity, op, payload) =>
+    request(identity, op, payload, { timeoutMs: requestTimeoutMs });
   let capabilities;
 
   async function deliveryCapabilities() {
@@ -106,45 +119,26 @@ export function createTightbeamEmailDeliveryChannel({
     return capabilities;
   }
 
+  // The calls `tightbeam principal register` and `endpoint register` make, with the same payloads.
   async function registeredEmailIdentity() {
     const identity = await readIdentity();
     if (!identity) return null;
-    const principal = await execute({
-      admin: false,
-      credentials: identity,
-      args: [
-        "principal",
-        "register",
-        "--authority",
-        authority,
-        "--external-ref",
-        principalRef,
-        "--display-name",
-        "Owner",
-      ],
+    const principal = await send(identity, "principal.register", {
+      authority_name: authority,
+      external_principal_ref: principalRef,
+      display_name: "Owner",
     });
     if (
       commandFailure(principal) ||
       typeof principal.result?.principal_id !== "string"
     )
       return null;
-    const endpoint = await execute({
-      admin: false,
-      credentials: identity,
-      args: [
-        "endpoint",
-        "register",
-        "--authority",
-        authority,
-        "--principal",
-        principal.result.principal_id,
-        "--runtime",
-        "reference",
-        "--session",
-        endpointSession,
-        "--reference",
-        authority,
-      ],
+    const endpoint = await send(identity, "endpoint.register", {
+      authority_name: authority,
+      principal_id: principal.result.principal_id,
+      runtime: "reference",
+      provider_session_id: endpointSession,
+      authority_reference: authority,
     });
     if (
       commandFailure(endpoint) ||
@@ -155,17 +149,13 @@ export function createTightbeamEmailDeliveryChannel({
   }
 
   // The identity and route one claim needs. Kept after a success, so every later claim of the
-  // process runs `delivery claim` alone (the notice lane's warm child makes one per wake).
+  // process sends `delivery.claim` alone (the notice lane's warm child makes one per wake).
   let resolved = null;
   async function resolveEmailRoute() {
     if (!resolved) {
       const emailIdentity = await registeredEmailIdentity();
       const routes = emailIdentity
-        ? await execute({
-            admin: false,
-            credentials: emailIdentity.identity,
-            args: ["channel", "route", "list"],
-          })
+        ? await send(emailIdentity.identity, "channel.route.list", {})
         : null;
       const route = routes?.result?.routes?.find(
         (candidate) => candidate?.selector === "email",
@@ -196,19 +186,12 @@ export function createTightbeamEmailDeliveryChannel({
     if (target.ok === false) return target;
     const { emailIdentity, route } = target;
     const startedAt = Date.now();
-    const claimed = await execute({
-      admin: false,
-      credentials: emailIdentity.identity,
-      args: [
-        "delivery",
-        "claim",
-        "--endpoint",
-        emailIdentity.endpoint.endpoint_id,
-        "--channel-route",
-        route.route_id,
-        "--accept-reply-binding",
-        ...(tier === undefined ? [] : ["--tier", String(tier)]),
-      ],
+    // The payload is what `tightbeam delivery claim` builds.
+    const claimed = await send(emailIdentity.identity, "delivery.claim", {
+      endpoint_id: emailIdentity.endpoint.endpoint_id,
+      channel_route_id: route.route_id,
+      accept_reply_binding: true,
+      ...(tier !== undefined && { tier }),
     });
     if (!commandFailure(claimed))
       return echoesTier(tier, claimed.result)
@@ -220,8 +203,10 @@ export function createTightbeamEmailDeliveryChannel({
             release: releaseEmailDelivery,
           });
     const failure = claimFailure(claimed, Date.now() - startedAt);
-    // Anything but an idle claim may mean a stale identity or route: resolve again next time.
-    if (failure.code !== "claim_unavailable") resolved = null;
+    // Anything but an idle claim may mean a stale identity or route: resolve again next time. A
+    // deadline miss is no such signal and keeps the target (ac-jfv.266).
+    if (failure.code !== "claim_unavailable" && !isTimeout(claimed))
+      resolved = null;
     return failure;
   }
 
@@ -230,22 +215,16 @@ export function createTightbeamEmailDeliveryChannel({
     token,
     outcome,
     reason,
+    cause,
   }) {
     const identity = await readIdentity();
     if (!identity) return Object.freeze({ ok: false, code: "not_configured" });
-    const completed = await execute({
-      admin: false,
-      credentials: identity,
-      args: [
-        "delivery",
-        "complete",
-        deliveryId,
-        "--token",
-        token,
-        "--outcome",
-        outcome,
-        ...(reason ? ["--reason", reason] : []),
-      ],
+    const completed = await send(identity, "delivery.complete", {
+      delivery_id: deliveryId,
+      token,
+      outcome,
+      ...(reason && { reason }),
+      ...(cause && { cause }),
     });
     return commandFailure(completed)
       ? Object.freeze({ ok: false, code: "complete_failed" })
@@ -256,20 +235,15 @@ export function createTightbeamEmailDeliveryChannel({
     delivery_id: deliveryId,
     token,
     outcome,
+    cause,
   }) {
     const identity = await readIdentity();
     if (!identity) return Object.freeze({ ok: false, code: "not_configured" });
-    const released = await execute({
-      admin: false,
-      credentials: identity,
-      args: [
-        "delivery",
-        "release",
-        deliveryId,
-        "--token",
-        token,
-        ...(outcome ? ["--outcome", outcome] : []),
-      ],
+    const released = await send(identity, "delivery.release", {
+      delivery_id: deliveryId,
+      token,
+      ...(outcome && { outcome }),
+      ...(cause && { cause }),
     });
     return commandFailure(released)
       ? Object.freeze({ ok: false, code: "release_failed" })

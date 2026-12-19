@@ -8,9 +8,10 @@ import {
   resolveSidecarDiff,
 } from "./capture.mjs";
 import {
-  academyCopilotOptionErrors,
+  assertDelegatedRuntimeOptions,
   insertRuntimeOptionArgv,
 } from "../runtime_options.mjs";
+import { delegationOf, validateDelegates } from "../provider_delegation.mjs";
 
 // never-wait 5.2: a hosted adapter launches the run host by path; scheduling never imports it.
 const RUN_HOST = fileURLToPath(
@@ -183,6 +184,7 @@ function validateManifest(doc) {
       );
     }
   }
+  if (doc.delegates !== undefined) validateDelegates(doc.delegates);
   if (doc.variants !== undefined) {
     if (
       !doc.variants ||
@@ -223,7 +225,7 @@ function buildExpansionCtx({ job, run, prompt, model, sessionId }) {
 }
 
 function selectVariant(doc, job) {
-  const runtime = resolveProviderConfig(job).academy_runtime;
+  const runtime = resolveProviderConfig(job)[delegationOf(doc)?.config_key];
   return runtime && doc.variants?.[runtime] ? doc.variants[runtime] : null;
 }
 
@@ -237,12 +239,7 @@ function resolveSessionIdSpec(doc, variant) {
 
 function compilePrepare(doc) {
   return function prepare({ job, run, prompt, model } = {}) {
-    const optionErrors = academyCopilotOptionErrors(job);
-    if (optionErrors.length > 0) {
-      throw new Error(
-        `manifest: invalid Academy Copilot runtime options: ${optionErrors.join(", ")}`,
-      );
-    }
+    assertDelegatedRuntimeOptions(job, doc);
     const variant = selectVariant(doc, job);
     const command = resolveCommandSpec(doc, variant);
     const sid = resolveSessionIdSpec(doc, variant);

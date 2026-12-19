@@ -2,45 +2,65 @@
 
 ## Supported versions
 
-Helm is pre-1.0 and follows semver loosely. Security fixes are issued against the most recent minor release on `main`. Older 0.x lines are not patched.
+tldr; is pre-1.0. We fix security problems in the latest release only. Older
+releases are not patched.
 
-| Version | Supported |
-| ------- | --------- |
-| 0.x (latest) | Yes |
-| 0.x (older)  | No  |
+| Version        | Supported |
+| -------------- | --------- |
+| Latest release | Yes       |
+| Older releases | No        |
+
+Run `tldr-agents version` to see which release you have.
 
 ## Reporting a vulnerability
 
-**Do not open a public GitHub issue for security reports.**
+**Do not open a public issue for a security problem.**
 
-Email: **joevfernandez@gmail.com** with the subject line `helm security:` followed by a short description.
+Use GitHub private vulnerability reporting on this repository: open the
+**Security** tab, choose **Report a vulnerability**, and fill in the form. If
+you cannot use that route, open a public issue titled `tldr; security: please
+contact me` with no details, and a maintainer will arrange a private channel.
+
+If you report by any other channel, start the subject line with
+`tldr; security:` followed by a short description.
 
 Please include:
 
-- A description of the issue and its impact.
-- Reproduction steps or a proof of concept.
-- The affected version (`helm-tasks --version` or commit SHA).
-- Any suggested mitigation.
+- What the problem is and what an attacker gains.
+- Steps to reproduce it, or a proof of concept.
+- The affected version (`tldr-agents version`) and your operating system.
+- Any fix you suggest.
 
-You should receive an acknowledgement within 5 business days. We will work with you on a fix and a coordinated disclosure timeline.
+You should get an acknowledgement within 5 business days. We will work with you
+on a fix and a disclosure date, and we will credit you if you want that.
 
-## Threat model summary
+## Threat model
 
-Helm is a **local, single-user** task scheduler. It is not designed to be exposed to a network or shared between mutually distrusting users. By design, Helm:
+tldr; is a local, single-user tool. It runs as you, on your machine, and has no
+server of its own. By design it:
 
-- Executes arbitrary commands as the invoking user.
-- Reads and writes durable state under a local data directory.
-- Spawns and supervises a per-user daemon process via `launchd`.
+- Runs commands and agent sessions that you schedule or that a message starts
+  in a folder you chose, with your permissions.
+- Keeps messages, jobs, run history, and logs in files and a database under
+  your home directory.
+- Runs a messaging daemon and a scheduler daemon for your user, through launchd
+  or systemd.
+- Holds email and Slack credentials locally, if you connect those channels.
 
-Out of scope for this project:
+Out of scope:
 
-- Multi-tenant isolation between users on the same host.
-- Sandboxing of the commands a job runs.
-- Authenticated remote control of the daemon.
+- A process that already runs as your user. It can read your files and talk to
+  the local socket.
+- Isolation between users on one machine.
+- Sandboxing of the commands and agents you schedule.
 
-In scope for security reports:
+In scope:
 
-- Path traversal or argument injection through CLI inputs, the job schema, or the local control surface.
-- State corruption that could persist across daemon restarts.
-- Privilege escalation beyond the invoking user's existing privileges.
-- Secret leakage in logs, notifications, or error output.
+- A message, job, or CLI input that makes tldr; run a command, read or write a
+  path, or pass an argument you did not choose (injection and path traversal).
+- A way for one session or user to read another's threads or impersonate it
+  through the CLI or the socket protocol.
+- Leaking a secret to a log, a notification, an error message, or a command
+  line.
+- State corruption that survives a restart.
+- Privilege escalation beyond your own user.

@@ -1,64 +1,75 @@
 # Contributing
 
-## Unified repository integration status
+Thanks for helping with tldr;. This page says how the code is laid out, how to
+run it from a checkout, and what a good change looks like.
 
-This repository is the source of truth for the tldr; product shell at `/`, Helm
-at `/scheduling`, and Tightbeam at `/messaging`.
+## Ways to help
 
-The retained, non-squashed subtree imports are:
+- Report a bug or ask a question in a GitHub issue. Say what you ran, what you
+  expected, and what happened. Include the output of
+  `tldr-agents messaging doctor` and `tldr-agents status --json`.
+- Fix a bug or improve the docs in a pull request. For anything bigger than a
+  small fix, open an issue first so we can agree on the approach.
+- Report a security problem privately. Do not open an issue: see
+  [SECURITY.md](SECURITY.md).
 
-| Component                | Source repository                                     | Source commit                              | Source tree                                | Import commit                              |
-| ------------------------ | ----------------------------------------------------- | ------------------------------------------ | ------------------------------------------ | ------------------------------------------ |
-| Helm (`/scheduling`)     | `https://github.com/joenandez/helm.git`               | `7c245ad9dc5c7c2fc5a739c6f893e2409ae84b6a` | `2cc93f4944c9c62909df8f9d90f2fb9d1c01ac28` | `446618a1ff978d6a8700c4e3bcfd443ebd957c1f` |
-| Tightbeam (`/messaging`) | `https://github.com/joenandez/tightbeam-internal.git` | `98148bf4e0e0225296ddaf3a3997b724c6864680` | `03dfc97bd5ffb93c1738a8e83e10b048dc697db5` | `9609ce55524a6909bb2ebe01a248bc2341925d6a` |
+tldr; is pre-alpha. Expect rough edges and changes without notice.
 
-The imports retain each source commit's reachable history. Git's subtree
-metadata maps an imported path back to its source commit, but path history is
-not a single linear history across the three component roots; that is the
-accepted subtree-history limitation.
+## Layout
 
-The root package `@joenandez/tldr` is the only package: one `package.json`, one
-`package-lock.json`, and one set of test commands for all three components.
-Helm and Tightbeam keep their own source trees, CLIs, and state roots. The
-external Helm and Tightbeam source repositories remain untouched and
-unarchived.
+| Path          | What it holds                                                   |
+| ------------- | --------------------------------------------------------------- |
+| `bin/`        | `tldr-agents`, the single front door                            |
+| `libexec/`    | Component launchers that the front door calls                   |
+| `src/`        | Install, status, repair, email and Slack setup                  |
+| `messaging/`  | Tightbeam: the messaging daemon, store, CLI and runtimes        |
+| `scheduling/` | Helm: the scheduler daemon, jobs, runs and provider adapters    |
+| `skills/`     | The skills Claude Code and Codex load (setup, messaging, tasks) |
+| `release/`    | Release manifest, license texts and runtime payloads            |
 
-Install once at the root and run every component's tests from there:
+[docs/ARCHITECTURE-OVERVIEW.md](docs/ARCHITECTURE-OVERVIEW.md) explains how the
+parts fit together.
+
+## Run it from a checkout
+
+You need Node.js 24.20 or newer. Point `HOME` at a scratch directory for each
+command, so your real tldr; state stays untouched:
 
 ```bash
+git clone <this repository>
+cd <checkout>
 npm ci
-npm test                  # tldr, then Helm, then Tightbeam
-npm run test:tldr         # tldr only
-npm run test:helm         # Helm only (serialized; runs from scheduling/)
-npm run test:tightbeam    # Tightbeam only (runs from messaging/)
-node scripts/test-unified-repo.mjs
+HOME="$(mktemp -d)" ./bin/tldr-agents --help
+HOME="$(mktemp -d)" ./bin/tldr-agents status --json
+HOME="$(mktemp -d)" ./bin/tldr-agents messaging doctor
 ```
 
-`scripts/run-component-tests.mjs` defines the Helm and Tightbeam suites; Helm's
-test lists live in `scheduling/tests/suites.json`. The unified runner
-(`scripts/test-unified-repo.mjs`) is the repository acceptance command: it runs
-the packed lane, then each component lane with its skip baseline and receipts.
-For Helm-specific contributor guidance, see
-[scheduling/CONTRIBUTING.md](scheduling/CONTRIBUTING.md).
+`status` and `doctor` report what is not set up in an empty home. That is
+expected. `tldr-agents <area> --help` and `tldr-agents <area> <verb> --help`
+describe every command.
 
-## Wake gate (required merge check)
+## Making a change
 
-`npm run gate:p0` proves that a message still wakes an agent. It launches Codex
-and Claude through the shipped daemon, resumer, run host and CLI, judges every
-launch argv with the real `codex`/`claude` binaries, and runs the Academy-wrapped
-rows through real Academy. Only the model is stubbed.
+- The code is ES modules (`.mjs`) on Node.js. Follow the style of the file you
+  edit. Do not reformat code you did not change.
+- Do not add a dependency for a few lines of code. Ask first.
+- CLI output is a contract. Agents read it. Do not rename a command, a flag, a
+  JSON field, or an error code without discussing it.
+- Never log or print a secret. Credentials come from a file or the
+  environment, never from command arguments.
+- Log at boundaries (a request, a job, a delivery), not in hot loops. Use
+  structured fields.
+- Keep a change small and focused. Explain why in the pull request.
 
-- Run it before you open or update a PR and paste its summary table in the PR.
-- `npm run quality:push` (the pre-push hook) runs it on every push, with no path
-  filter: an Academy or CLI change can break a wake with no diff here.
-- Hosted CI is paused and GitHub branch protection is unavailable on this plan,
-  so the pre-push hook is the enforcement. `git push --no-verify` is not allowed
-  for a PR that merges.
-- Needs real `codex`, `claude` and `academy`. Override with `TLDR_GATE_CODEX_BIN`,
-  `TLDR_GATE_CLAUDE_BIN` (non-script binaries) and `TLDR_GATE_ACADEMY_BIN`. A
-  missing binary fails the gate; `TLDR_GATE_ALLOW_MISSING_RUNTIME=1` prints
-  `SKIPPED` rows instead and is not a pass.
-- A failed row prints the child's `stderr_tail` from the world's `daemon.log`.
-- On a starved host `TLDR_GATE_WAKE_BOUND_MS` widens the 25 s `read_at` bound (the
-  summary prints the bound used). P0-5 (hosted Codex queue) needs `lsof` to answer
-  within the daemon's 10 s probe timeout; the preflight prints how long `lsof` took.
+## Testing your change
+
+This repository does not include the test suite. Check your change by running
+the commands it affects from a checkout with a scratch home, as above. In the
+pull request, list the commands you ran and what you saw. Maintainers run the
+full suite before they merge.
+
+## License
+
+By submitting a change you agree to license it under the Apache License 2.0,
+the license of this project. The scheduler descends from an MIT-licensed
+project; see [NOTICE](NOTICE).

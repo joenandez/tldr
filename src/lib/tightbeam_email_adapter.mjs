@@ -1,3 +1,12 @@
+import {
+  causeOf,
+  completeDelivered,
+  failWithCause,
+  handedBack,
+  logReplyParentExit,
+  releaseWithCause,
+  settleSendFailure,
+} from "./tightbeam_email_claim_exit.mjs";
 import { decideReplyParent } from "./tightbeam_email_reply_parent.mjs";
 
 function outboundKey(deliveryId) {
@@ -46,27 +55,6 @@ function validClaim(claim) {
   );
 }
 
-async function completeDelivered(channel, claim) {
-  const completed = await channel.completeEmailDelivery({
-    delivery_id: claim.delivery_id,
-    token: claim.token,
-    outcome: "delivered",
-  });
-  if (completed?.ok !== true) {
-    return {
-      ok: false,
-      delivery_id: claim.delivery_id,
-      error: completed?.code || "complete_failed",
-      retryable: true,
-    };
-  }
-  return {
-    ok: true,
-    delivery_id: claim.delivery_id,
-    message_id: claim.message_id,
-  };
-}
-
 export function createTightbeamEmailAdapter({ channel, send } = {}) {
   if (
     typeof channel?.claimEmailDelivery !== "function" ||
@@ -74,6 +62,7 @@ export function createTightbeamEmailAdapter({ channel, send } = {}) {
     typeof channel?.recordReplyBinding !== "function" ||
     typeof channel?.recordProviderAcceptance !== "function" ||
     typeof channel?.completeEmailDelivery !== "function" ||
+    typeof channel?.releaseEmailDelivery !== "function" ||
     typeof send !== "function"
   ) {
     throw new TypeError("Tightbeam email adapter dependencies are incomplete");
@@ -97,11 +86,10 @@ export function createTightbeamEmailAdapter({ channel, send } = {}) {
         typeof claim?.delivery_id === "string" &&
         typeof claim?.token === "string"
       ) {
-        await channel.completeEmailDelivery({
-          delivery_id: claim.delivery_id,
-          token: claim.token,
-          outcome: "failed",
-        });
+        await failWithCause(
+          { channel, claim, startedAt: Date.now() },
+          "invalid_claimed_delivery",
+        );
         return {
           ok: false,
           delivery_id: claim.delivery_id,
@@ -114,64 +102,64 @@ export function createTightbeamEmailAdapter({ channel, send } = {}) {
         { code: "invalid_claimed_delivery" },
       );
     }
+    const exit = { channel, claim, startedAt: Date.now() };
+    try {
+      return await deliverClaim(exit, {
+        sendContext,
+        afterProviderAccepted,
+        afterReplyBindingRecorded,
+        afterProviderRecorded,
+      });
+    } catch (error) {
+      // Any throw while the claim is held (binding, reply parent, acceptance, record) hands it
+      // back with its cause, then still surfaces to the lane as before.
+      if (!handedBack.has(error))
+        await releaseWithCause(exit, causeOf(error, "consumer_threw"));
+      throw error;
+    }
+  }
+
+  // The copy's send, or the result that settled it instead (a reply-parent skip or deferral, or a
+  // failed send handed back or failed with its cause).
+  async function sendOrSettle(exit, sendContext) {
+    const { claim } = exit;
+    const { result: settled, providerThread } = await decideReplyParent(
+      channel,
+      claim,
+    );
+    if (settled) {
+      logReplyParentExit(exit, settled);
+      return { result: settled };
+    }
+    try {
+      const provider = await send(canonicalEmailRow(claim, providerThread), {
+        ...sendContext,
+        ...(providerThread ? { tightbeamProviderParent: providerThread } : {}),
+      });
+      return { provider };
+    } catch (error) {
+      return { result: await settleSendFailure(exit, error) };
+    }
+  }
+
+  async function deliverClaim(
+    exit,
+    {
+      sendContext,
+      afterProviderAccepted,
+      afterReplyBindingRecorded,
+      afterProviderRecorded,
+    },
+  ) {
+    const { claim } = exit;
     await channel.recordReplyBinding({ delivery: claim });
     await afterReplyBindingRecorded?.({ claim });
     const accepted = await channel.findProviderAcceptanceByDelivery?.(
       claim.delivery_id,
     );
-    if (accepted) return completeDelivered(channel, claim);
-    const { result: skipped, providerThread } = await decideReplyParent(
-      channel,
-      claim,
-    );
-    if (skipped) return skipped;
-    const row = canonicalEmailRow(claim, providerThread);
-    let provider;
-    try {
-      provider = await send(row, {
-        ...sendContext,
-        ...(providerThread ? { tightbeamProviderParent: providerThread } : {}),
-      });
-    } catch (error) {
-      if (error?.ambiguous === true) throw error;
-      const errorCode = error?.code || "provider_rejected";
-      if (error?.retryable === false) {
-        await channel.completeEmailDelivery({
-          delivery_id: claim.delivery_id,
-          token: claim.token,
-          outcome: "failed",
-        });
-        return { ok: false, delivery_id: claim.delivery_id, error: errorCode };
-      }
-      // Tightbeam re-offers a released delivery after its own backoff.
-      const released = await channel.releaseEmailDelivery({
-        delivery_id: claim.delivery_id,
-        token: claim.token,
-      });
-      if (released?.ok !== true) {
-        process.stderr.write(
-          `${JSON.stringify({
-            ts: new Date().toISOString(),
-            level: "warn",
-            event: "tightbeam_email_release_failed",
-            params: { delivery_id: claim.delivery_id, send_error: errorCode },
-            status: "release_failed",
-          })}\n`,
-        );
-        return {
-          ok: false,
-          delivery_id: claim.delivery_id,
-          error: released?.code || "release_failed",
-        };
-      }
-      return {
-        ok: false,
-        delivery_id: claim.delivery_id,
-        error: errorCode,
-        retryable: true,
-        released: true,
-      };
-    }
+    if (accepted) return completeDelivered(exit);
+    const { result, provider } = await sendOrSettle(exit, sendContext);
+    if (result) return result;
     if (
       typeof provider?.external_id !== "string" ||
       typeof provider?.external_thread_id !== "string"
@@ -183,7 +171,7 @@ export function createTightbeamEmailAdapter({ channel, send } = {}) {
     await afterProviderAccepted?.({ claim, provider });
     await channel.recordProviderAcceptance({ delivery: claim, provider });
     await afterProviderRecorded?.({ claim, provider });
-    return completeDelivered(channel, claim);
+    return completeDelivered(exit);
   }
 
   return Object.freeze({ deliverOnce });

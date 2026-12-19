@@ -1,6 +1,7 @@
 {
   "name": "tldr",
-  "version": "0.3.0-rc.6",
+  "version": "0.3.0-rc.7",
+  "license": "Apache-2.0",
   "description": "tldr; Tightbeam messaging for GitHub Copilot: startup context, prompt notices, and tool-result notices through the package front door.",
   "hooks": "./hooks/hooks.json"
 }

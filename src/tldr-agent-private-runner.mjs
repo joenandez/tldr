@@ -106,12 +106,30 @@ export async function loadPollDependencies() {
   };
 }
 
+// The inbound poll of a strict channel lease ends at TLDR_CHANNEL_LEASE_DEADLINE_MS
+// (set by the daemon from leases.json): none starts after it, a running one is
+// held to it. null when no lease deadline applies (acad-43).
+export function leaseDeadlineFor(mode, env = process.env) {
+  const ms = Number(env.TLDR_CHANNEL_LEASE_DEADLINE_MS);
+  const inbound = mode !== "outbound" && mode !== "answer";
+  return inbound && Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
 export async function pollChannel({
   scope,
   dependencies = null,
   mode = undefined,
   deadlineMs = undefined,
+  env = process.env,
 }) {
+  const leaseEndMs = leaseDeadlineFor(mode, env);
+  if (leaseEndMs !== null && Date.now() >= leaseEndMs) {
+    process.stderr.write(
+      `${JSON.stringify({ event: "channel_lease_gate", status: "warn", params: { channel: "email" }, result: { action: "poll_not_started", reason: "lease_deadline_passed" } })}\n`,
+    );
+    // A skip, never an ok inbound result: the daemon must not count it as a poll.
+    return withScope(scope, { skipped: "lease_expired" });
+  }
   if (mode !== undefined && !MODES.has(mode)) {
     throw Object.assign(new Error(`Unknown channel poll mode: ${mode}`), {
       code: "invalid_mode",
@@ -122,12 +140,16 @@ export async function pollChannel({
   }
   const doOutbound = mode !== "inbound";
   const doInbound = mode !== "outbound" && mode !== "answer";
-  const tickDeadlineMs =
+  const baseDeadlineMs =
     deadlineMs === undefined
       ? mode === "outbound" || mode === "answer"
         ? outboundTickDeadlineMs()
         : pollTickDeadlineMs()
       : deadlineMs;
+  const tickDeadlineMs =
+    leaseEndMs === null
+      ? baseDeadlineMs
+      : Math.min(baseDeadlineMs ?? leaseEndMs, leaseEndMs);
   await (
     dependencies?.assertPrivateRuntimeEnabled || assertPrivateRuntimeEnabled
   )();

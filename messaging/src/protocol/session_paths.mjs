@@ -19,7 +19,7 @@
 //                          escaped/<id>, refusals/<id>/<ms>-<pid>-<rand>; each file is only created or unlinked
 //     ack-gate.log         one JSON line per gate open or fail-open (append only)
 //     in.sock              the live run's prompt socket (cli/run_host.mjs)
-//     in.pid               {pid, ino}: the host serving in.sock, for the spawn guard
+//     in.pid               {pid, ino, id}: the host serving in.sock, for the spawn guard
 //     run_host.log         the run host's own log
 //
 // Ported from the retired helm prefetch-session-inbox hook, lines 29-33, whose

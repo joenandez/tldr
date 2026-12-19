@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:event-envelope",
+  "title": "Event envelope",
+  "description": "An unsolicited daemon-to-client frame. request_id is always null and event is always present; a response never carries event. Events are best-effort observations; durable reads are authoritative.",
+  "type": "object",
+  "required": ["protocol_version", "request_id", "event", "payload"],
+  "properties": {
+    "protocol_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+$" },
+    "request_id": { "type": "null" },
+    "event": { "type": "string", "minLength": 1 },
+    "payload": { "type": "object" }
+  }
+}

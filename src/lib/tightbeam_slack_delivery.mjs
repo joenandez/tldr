@@ -7,7 +7,11 @@ import {
   receivedAtMetadata,
 } from "./provider_received_at.mjs";
 import { TLDR_AGENT_SLACK_SETTLE_MS } from "./tldr_agent_daemon_phase_timeouts.mjs";
-import { commitTarget } from "./tightbeam_slack_commit_target.mjs";
+import {
+  commitTarget,
+  ownerOf,
+  slackRouteOf,
+} from "./tightbeam_slack_commit_target.mjs";
 import {
   OK,
   fail,
@@ -24,26 +28,50 @@ async function deliveryCapabilityAvailable(ctx, deadlineAt) {
 const sameIdentity = (a, b) =>
   a?.app_id === b?.app_id && a?.app_secret === b?.app_secret;
 
-async function resolveTarget(ctx, listRoutes, { identity, deadlineAt }) {
-  const owner = identity ? await ctx.registerOwner(identity, deadlineAt) : null;
-  if (!owner) return fail("not_configured");
-  const listed = await listRoutes(deadlineAt);
-  const route = listed.ok ? listed.routes[0] : null;
-  if (!route) return fail("route_unavailable");
+// A call that hit its own deadline says nothing about the owner, route or authority.
+const isTimeout = (result) =>
+  result?.error?.code === "TIGHTBEAM_REQUEST_TIMEOUT";
+
+// Failures of a resolve that ran out of time: kept apart from the stale signals (a refusal, no
+// owner, no route) so a deadline miss does not drop the cache (ac-jfv.254).
+const timedOutResolves = new WeakSet();
+
+const unresolved = (code, timedOut) => {
+  const failed = fail(code);
+  if (timedOut) timedOutResolves.add(failed);
+  return failed;
+};
+
+// The sender of one resolve: each call bounded by the deadline; `state` notes a call that missed it.
+function resolveSender(ctx, { identity, deadlineAt }, state) {
+  return async (op, payload) => {
+    const result = await ctx.request(identity, op, payload, leftOf(deadlineAt));
+    state.timedOut ||= isTimeout(result);
+    return result;
+  };
+}
+
+// The owner registration and the route list, over the daemon socket (ac-jfv.254): the calls the
+// CLI's registerOwner and listWith make, with the same payloads.
+async function resolveTarget(ctx, { identity, deadlineAt }) {
+  const state = { timedOut: false };
+  const send = resolveSender(ctx, { identity, deadlineAt }, state);
+  const owner = identity ? await ownerOf(send) : null;
+  const route = owner
+    ? slackRouteOf(await send("channel.route.list", {}))
+    : null;
+  const problem = !owner ? "not_configured" : !route && "route_unavailable";
+  if (problem) return unresolved(problem, state.timedOut);
   return { identity, owner, endpointId: owner.endpoint.endpoint_id, route };
 }
 
 // `cached` (a target from an earlier claim) is reused while the stored identity is unchanged:
 // no owner registration, no route list (ac-jfv.97).
-async function claimTarget(
-  ctx,
-  listRoutes,
-  { cached = null, deadlineAt = null } = {},
-) {
+async function claimTarget(ctx, { cached = null, deadlineAt = null } = {}) {
   const identity = await ctx.safeIdentity();
   return cached && sameIdentity(cached.identity, identity)
     ? cached
-    : resolveTarget(ctx, listRoutes, { identity, deadlineAt });
+    : resolveTarget(ctx, { identity, deadlineAt });
 }
 
 // An idle auto-select claim answers claim_held; anything else is a real failure.
@@ -62,7 +90,8 @@ const TARGET_TTL_MS = 5 * 60_000;
 
 // What earlier claims resolved is dropped on a failed resolve or a claim failure other than
 // claim_held (idle), as either may mean the owner, route or authority is stale. The failure then
-// says so with cache_reset, and the next claim resolves afresh.
+// says so with cache_reset, and the next claim resolves afresh. A deadline miss is no such signal
+// and keeps the cache: dropping it made every tick after a miss cold again (ac-jfv.254).
 function dropCache(cache, failed, hadTarget) {
   Object.assign(cache, { capable: false, target: null });
   return hadTarget ? { ...failed, cache_reset: 1 } : failed;
@@ -74,42 +103,39 @@ function claimOptions({ leaseMs, deadlineAt }) {
   return leaseMs ? { timeoutMs: leaseMs } : undefined;
 }
 
-async function claimSlackDelivery(
-  ctx,
-  listRoutes,
-  { leaseMs, tier, cache, deadlineAt },
-) {
+async function claimSlackDelivery(ctx, { leaseMs, tier, cache, deadlineAt }) {
   const cached =
     Date.now() - cache.resolvedAt < TARGET_TTL_MS ? cache.target : null;
-  const target = await claimTarget(ctx, listRoutes, { cached, deadlineAt });
-  if (target.ok === false) return dropCache(cache, target, cache.target);
+  const target = await claimTarget(ctx, { cached, deadlineAt });
+  if (target.ok === false)
+    return timedOutResolves.has(target)
+      ? target
+      : dropCache(cache, target, cache.target);
   if (target !== cached)
     Object.assign(cache, { target, resolvedAt: Date.now() });
   const finish = ctx.begin("tightbeam_slack_claim");
-  const claimed = await ctx.asApp(
+  // In process; the payload is what `tightbeam delivery claim` builds (ac-jfv.254).
+  const claimed = await ctx.request(
     target.identity,
-    [
-      "delivery",
-      "claim",
-      "--endpoint",
-      target.endpointId,
-      "--channel-route",
-      target.route.route_id,
-      "--accept-reply-binding",
+    "delivery.claim",
+    {
+      endpoint_id: target.endpointId,
+      channel_route_id: target.route.route_id,
+      accept_reply_binding: true,
       // Tightbeam's default lease is 60 s; the caller's post deadline can be longer.
-      ...(leaseMs ? ["--lease-ms", String(leaseMs)] : []),
+      ...(leaseMs && { lease_ms: leaseMs }),
       // One tier per lane: 0 notices, 1 answers to the user, 2 the rest. None: all tiers.
-      ...(tier === undefined ? [] : ["--tier", String(tier)]),
-    ],
-    // Only a hung path is killed: the preflight, refresh and this CLI share one deadline, leaseMs
+      ...(tier !== undefined && { tier }),
+    },
+    // Only a hung path is killed: the preflight, refresh and this call share one deadline, leaseMs
     // after the claim began (ac-jfv.81 r4). A shorter kill would orphan claims it committed (held
     // for the lease, then counted; ac-jfv.59 r6). A commit late in that window can still be
-    // orphaned: an accepted trade-off for a CLI that hung that long.
+    // orphaned: an accepted trade-off for a call that hung that long.
     claimOptions({ leaseMs, deadlineAt }),
   );
   if (commandFailure(claimed)) {
     const failed = claimFailure(claimed, finish);
-    return failed.code === "claim_failed"
+    return failed.code === "claim_failed" && !isTimeout(claimed)
       ? dropCache(cache, failed, cached)
       : failed;
   }
@@ -119,13 +145,20 @@ async function claimSlackDelivery(
 
 async function deliveryCommand(
   ctx,
-  { name, args, failureCode, params, timeoutMs = TLDR_AGENT_SLACK_SETTLE_MS },
+  {
+    name,
+    payload,
+    failureCode,
+    params,
+    timeoutMs = TLDR_AGENT_SLACK_SETTLE_MS,
+  },
 ) {
   const identity = await ctx.safeIdentity();
   if (!identity) return fail("not_configured");
   const finish = ctx.begin(`tightbeam_slack_${name}`);
-  // Bounded inside the claim's lease (deadline + 2 settle), so a hung CLI cannot outlive it.
-  const result = await ctx.asApp(identity, ["delivery", name, ...args], {
+  // In process (ac-jfv.254). Bounded inside the claim's lease (deadline + 2 settle), so a hung
+  // call cannot outlive it.
+  const result = await ctx.request(identity, `delivery.${name}`, payload, {
     timeoutMs,
   });
   if (commandFailure(result)) {
@@ -252,8 +285,8 @@ async function openSlackConversation(ctx, input) {
 }
 
 // Claim, complete, release, reply publish and bridge commit for the Slack
-// route. `ctx` is createSlackContext(); `listRoutes` is listSlackRoutes.
-export function createSlackDelivery({ ctx, listRoutes }) {
+// route. `ctx` is createSlackContext().
+export function createSlackDelivery({ ctx }) {
   // Per channel: the daemon keeps one for its outbound ticks, so a steady-state claim is the
   // `delivery claim` call alone (ac-jfv.97).
   const cache = { capable: false, target: null, resolvedAt: 0 };
@@ -265,8 +298,8 @@ export function createSlackDelivery({ ctx, listRoutes }) {
         leaseMs && (tier === 0 || tier === 1) ? Date.now() + leaseMs : null;
       cache.capable ||= await deliveryCapabilityAvailable(ctx, deadlineAt);
       if (!cache.capable) return fail("delivery_capability_unavailable");
-      // shortcut: a refresh that used the whole deadline still starts the claim CLI, killed after 1 ms
-      return claimSlackDelivery(ctx, listRoutes, {
+      // shortcut: a refresh that used the whole deadline still sends the claim, timed out after 1 ms
+      return claimSlackDelivery(ctx, {
         leaseMs,
         tier,
         cache,
@@ -277,7 +310,7 @@ export function createSlackDelivery({ ctx, listRoutes }) {
       deliveryCommand(ctx, {
         timeoutMs,
         name: "complete",
-        args: [id, "--token", token, "--outcome", outcome],
+        payload: { delivery_id: id, token, outcome },
         failureCode: "complete_failed",
         params: { delivery_id: id, outcome },
       }),
@@ -286,12 +319,7 @@ export function createSlackDelivery({ ctx, listRoutes }) {
       deliveryCommand(ctx, {
         timeoutMs,
         name: "release",
-        args: [
-          id,
-          "--token",
-          token,
-          ...(outcome ? ["--outcome", outcome] : []),
-        ],
+        payload: { delivery_id: id, token, ...(outcome && { outcome }) },
         failureCode: "release_failed",
         params: { delivery_id: id },
       }),

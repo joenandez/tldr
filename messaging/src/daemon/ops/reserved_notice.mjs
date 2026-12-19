@@ -10,19 +10,30 @@ export const RESERVED_NOTICES = Object.freeze([
   "holder_failed",
 ]);
 
+// Notices a client commit may not write that carry no delivery priority, so they stay out of the tier-0 set
+// above (delivery_priority.mjs reads RESERVED_NOTICES as tier 0): refused at commit time only.
+const VALIDATION_ONLY_NOTICES = Object.freeze(["operator_nudge"]);
+
 // Daemon-owned idempotency key prefixes: holder death reads its retry and terminal markers, and
 // the resume-failure notice that already told a requester, by key (holder_failed_notice.mjs), so
 // a client key with these prefixes could pre-empt or silence them.
+export const OPERATOR_NUDGE_KEY_PREFIX = "operator-nudge:"; // lifecycle.operator_nudge's notes (acad-48 T4)
 export const RESERVED_KEY_PREFIXES = Object.freeze([
   "holder-retry:",
   "holder-limit:",
+  "limit-recover:",
   "holder-failed:",
   "resume-failure:",
+  OPERATOR_NUDGE_KEY_PREFIX,
 ]);
 
 // The daemon notes meant for the holder alone: its cut-off and limit notes. A conversation read
 // shows them to the endpoints they were delivered to and to nobody else (the requester's view).
-const HOLDER_ONLY_KEY_PREFIXES = ["holder-retry:", "holder-limit:"];
+const HOLDER_ONLY_KEY_PREFIXES = [
+  "holder-retry:",
+  "holder-limit:",
+  "limit-recover:",
+];
 
 /**
  * SQL for a read of conversation messages aliased `alias`: true unless the message is a
@@ -34,6 +45,9 @@ export function holderNoteVisibleSql(alias, endpointIds) {
     (prefix) =>
       `substr(${alias}.idempotency_key, 1, ${prefix.length}) = '${prefix}'`,
   ).join(" OR ");
+  // No holder endpoints (lifecycle.view's operator count): the EXISTS can never hold, and over an empty
+  // IN () the planner still scans every delivery index entry for it (ac-srg29.5).
+  if (endpointIds.length === 0) return `(NOT (${holderOnly}))`;
   return `(NOT (${holderOnly}) OR EXISTS (SELECT 1 FROM deliveries hd WHERE hd.message_id = ${alias}.id AND hd.endpoint_id IN (${marks})))`;
 }
 
@@ -50,7 +64,10 @@ export function validateCommitMetadata(metadata, idempotencyKey) {
   }
   validateMetadata(metadata);
   const notice = metadata?.notice;
-  if (RESERVED_NOTICES.includes(notice)) {
+  if (
+    RESERVED_NOTICES.includes(notice) ||
+    VALIDATION_ONLY_NOTICES.includes(notice)
+  ) {
     throw new TightbeamError(
       "malformed_request",
       `metadata.notice "${notice}" is reserved for daemon notices`,

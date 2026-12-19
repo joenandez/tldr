@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:message-commit-request",
+  "title": "message.commit payload",
+  "description": "The payload of a message.commit request. Exactly one of conversation_id and destination_principal_id is given; both together are refused whatever else the request holds. destination_principal_id starts a new conversation: it needs conversation_metadata and an open effect.",
+  "type": "object",
+  "required": [
+    "sender_principal_id",
+    "body",
+    "idempotency_key",
+    "obligation_effect"
+  ],
+  "properties": {
+    "conversation_id": {
+      "type": "string",
+      "pattern": "^cnv_[0-9a-f]{32}$"
+    },
+    "destination_principal_id": {
+      "type": "string",
+      "pattern": "^prn_[0-9a-f]{32}$"
+    },
+    "conversation_metadata": {
+      "description": "Required when destination_principal_id is used. Both strings must be non-blank.",
+      "type": "object",
+      "required": ["subject", "reason"],
+      "properties": {
+        "subject": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "sender_principal_id": {
+      "type": "string",
+      "pattern": "^prn_[0-9a-f]{32}$"
+    },
+    "in_reply_to_message_id": {
+      "description": "Optional. The immediate parent message, which must already exist in the conversation.",
+      "type": ["string", "null"],
+      "pattern": "^msg_[0-9a-f]{32}$"
+    },
+    "body": {
+      "description": "At most 262144 UTF-8 bytes.",
+      "type": "string"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "obligation_effect": {
+      "$ref": "urn:tldr:protocol:schema:obligation-effect"
+    }
+  },
+  "oneOf": [
+    {
+      "required": ["conversation_id"],
+      "not": {
+        "required": ["destination_principal_id"]
+      }
+    },
+    {
+      "required": ["destination_principal_id", "conversation_metadata"],
+      "not": {
+        "required": ["conversation_id"]
+      },
+      "properties": {
+        "obligation_effect": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": {
+              "const": "open"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

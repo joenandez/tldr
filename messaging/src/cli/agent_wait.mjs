@@ -14,9 +14,17 @@ import {
 import { isUserNotice } from "../protocol/ack_gate.mjs";
 import { armWaitResult, readWaitNotice } from "./agent_wait_notice.mjs";
 import { tightbeamRecipeCommand } from "./package_context.mjs";
+import {
+  closeQuietly,
+  guardedStep,
+  pollSucceeded,
+  reconnectLink,
+  waitForRequest,
+} from "./agent_wait_reconnect.mjs";
 
 const POLL_INTERVAL_MS = 5_000;
 const MAX_WAIT_MS = REPLY_BINDING_POLICY.maxReplyWaitMs;
+export { RECONNECT_GRACE_MS } from "./agent_wait_reconnect.mjs";
 
 export function parseWaitTimeout(value) {
   if (value === undefined) return undefined;
@@ -47,24 +55,6 @@ function waitForSignal(signal, milliseconds) {
     }
     signal?.addEventListener("abort", done, { once: true });
   });
-}
-
-function waitForRequest(request, signal, remaining) {
-  if (!signal) return request;
-  if (aborted(signal)) return Promise.resolve({ cancelled: true });
-  let timer;
-  let onAbort;
-  const stopped = new Promise((resolve) => {
-    onAbort = () => resolve({ cancelled: true });
-    signal.addEventListener("abort", onAbort, { once: true });
-    timer = setTimeout(() => resolve({ timed_out: true }), remaining);
-  });
-  return Promise.race([request.then((value) => ({ value })), stopped]).finally(
-    () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-    },
-  );
 }
 
 function terminalResult(outcome, replay = false) {
@@ -114,13 +104,13 @@ function replayResult(session, actionId) {
   return messageResult(session, messageId, true);
 }
 
-async function finishWait(client, session, { actionId, outcome }) {
-  await client.close?.();
+async function finishWait(link, session, { actionId, outcome }) {
+  await link.client.close?.();
   recordWaitOutcome(session, actionId, outcome);
   return terminalResult(outcome);
 }
 
-async function pollStep(client, session, options) {
+async function pollStep(link, session, options) {
   const {
     actionId,
     signal,
@@ -130,7 +120,7 @@ async function pollStep(client, session, options) {
     now,
     capturePendingGuard,
   } = options;
-  const pending = client.request("message.notification.next", {
+  const pending = link.client.request("message.notification.next", {
     endpoint_id: session.endpoint_id,
     process_generation: session.process_generation,
     provider_session_id: session.session_id,
@@ -141,12 +131,12 @@ async function pollStep(client, session, options) {
   const reply = await waitForRequest(pending, signal, remaining);
   let result = null;
   if (signal.aborted)
-    result = await finishWait(client, session, {
+    result = await finishWait(link, session, {
       actionId,
       outcome: "cancelled",
     });
   else if (reply?.timed_out || now() - started >= timeoutMs)
-    result = await finishWait(client, session, {
+    result = await finishWait(link, session, {
       actionId,
       outcome: "timeout",
     });
@@ -179,20 +169,36 @@ async function pollStep(client, session, options) {
   return result;
 }
 
-async function pollUntilDone(client, session, options) {
-  const { actionId, signal, started, timeoutMs, now, sleep } = options;
+function finishOrPoll(link, session, options) {
+  const { actionId, signal, remaining } = options;
+  if (signal.aborted)
+    return finishWait(link, session, { actionId, outcome: "cancelled" });
+  if (remaining <= 0)
+    return finishWait(link, session, { actionId, outcome: "timeout" });
+  return pollStep(link, session, options);
+}
+
+async function pollUntilDone(link, session, options) {
+  const { actionId, signal, started, timeoutMs, now, sleep, reconnect } =
+    options;
   let result;
   let capturePendingGuard = Boolean(actionId);
   while (!result) {
     const remaining = timeoutMs - (now() - started);
     const optionsForStep = { ...options, remaining, capturePendingGuard };
-    result = signal.aborted
-      ? await finishWait(client, session, { actionId, outcome: "cancelled" })
-      : remaining <= 0
-        ? await finishWait(client, session, { actionId, outcome: "timeout" })
-        : await pollStep(client, session, optionsForStep);
+    // eslint-disable-next-line no-await-in-loop -- a poll: each pass waits for the one before it
+    const step = await guardedStep(
+      () => finishOrPoll(link, session, optionsForStep),
+      reconnect,
+    );
+    result = step.result;
     capturePendingGuard = false;
-    if (!result)
+    // The same actionId carries on over the new connection; the next pass ends a cancelled or timed-out wait.
+    // eslint-disable-next-line no-await-in-loop -- reconnect or sleep before the next poll
+    if (step.lost) await reconnectLink(link, options, step.lost);
+    else pollSucceeded(link);
+    if (!step.lost && !result)
+      // eslint-disable-next-line no-await-in-loop -- the poll interval
       await sleep(
         signal,
         Math.min(POLL_INTERVAL_MS, timeoutMs - (now() - started)),
@@ -210,6 +216,8 @@ export async function waitForAgent(
     signal,
     now = () => performance.now(),
     sleep = waitForSignal,
+    reconnect,
+    log = () => {},
   } = {},
 ) {
   requireSessionIdentity(session);
@@ -226,22 +234,25 @@ export async function waitForAgent(
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
   const started = now();
+  const link = { client };
   try {
     const replay = replayResult(session, actionId);
     if (replay) return replay;
     if (controller.signal.aborted) {
-      return await finishWait(client, session, {
+      return await finishWait(link, session, {
         actionId,
         outcome: "cancelled",
       });
     }
-    return await pollUntilDone(client, session, {
+    return await pollUntilDone(link, session, {
       actionId,
       signal: controller.signal,
       started,
       timeoutMs,
       now,
       sleep,
+      reconnect,
+      log,
     });
   } catch (error) {
     if (needsNotificationWaitUpdate(error)) {
@@ -254,6 +265,8 @@ export async function waitForAgent(
     }
     throw error;
   } finally {
+    // The caller closes the client it passed in; a replacement is this wait's to close.
+    if (link.client !== client) await closeQuietly(link.client);
     signal?.removeEventListener("abort", abort);
     process.off("SIGINT", onInterrupt);
     process.off("SIGTERM", onTerminate);

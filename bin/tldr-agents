@@ -10,6 +10,8 @@
 #   tldr-agents assignments <args...> -> helm-assignments <args...>
 #   tldr-agents drafts <args...>      -> email-drafts <args...>
 #   tldr-agents slack <args...>       -> tldr-slack-channels <args...>
+#   tldr-agents messaging agent show --operator --json ...
+#                                     -> tldr-operator-show (tightbeam, plus thread_links)
 #
 # The component launchers live in <package root>/libexec, not bin/: Claude
 # Code adds each enabled plugin's bin/ to its Bash PATH, so bin/ holds only
@@ -84,6 +86,8 @@ verb	lifecycle	uninstall	registry	Open the app to confirm removing tldr; from th
 usage	lifecycle	uninstall	uninstall [--json]
 verb	lifecycle	version	registry	Print the active public or local development version.
 usage	lifecycle	version	version [--json]
+verb	lifecycle	recover	registry	After a usage limit or an account switch: release held runs, re-fire limit wakes, and resume sessions a limit cut off mid-turn.
+usage	lifecycle	recover	recover [--provider claude|codex] [--dry-run] [--json]
 area	messaging	tightbeam	registry	Messages between agent sessions and with the user (Tightbeam; the messaging skill).
 verb	messaging	agent send	component	Send a message when no response or action is expected.
 usage	messaging	agent send	agent send --to session:<id>|agent:<runtime>:<cwd>|new:<runtime>:<cwd> --subject <text> --reason <text> (--body <text> | --body-file <path>) [--no-reply]
@@ -92,15 +96,21 @@ usage	messaging	agent send	agent send --thread <handle> (--body <text> | --body-
 verb	messaging	agent wait	component	Wait for an expected reply without reading its content.
 usage	messaging	agent wait	agent wait [--timeout <duration>] [--json]
 verb	messaging	agent request	component	Open tracked work with another agent or yourself.
-usage	messaging	agent request	agent request --to self|session:<id>|agent:<runtime>:<cwd>|new:<runtime>:<cwd> --subject <text> --reason <text> (--body <text> | --body-file <path>) --completion-mode <message_committed|delivery_confirmed> [--notify user] [--channel <selector>] [--action-id <text>]
+usage	messaging	agent request	agent request --to self|session:<id>|agent:<runtime>:<cwd>|new:<runtime>:<cwd> --subject <text> --reason <text> (--body <text> | --body-file <path>) --completion-mode <message_committed|delivery_confirmed> [--notify user] [--channel <selector>] [--action-id <text>] [--parent-work <work_id>]
 verb	messaging	agent reply	component	Reply to a received message, including a user message.
 usage	messaging	agent reply	agent reply --message <message_id> (--body <text> | --body-file <path>) [--channel <selector>] [--no-reply] [--wait-delivery <duration>]
 verb	messaging	agent receive	component	Receive the exact body of one notified message.
 usage	messaging	agent receive	agent receive --message <message_id>
-verb	messaging	agent ack	component	Acknowledge work that continues.
-usage	messaging	agent ack	agent ack --work <work_id> (--body <text> | --body-file <path>)
-verb	messaging	agent update	component	Report progress on tracked work.
-usage	messaging	agent update	agent update --work <work_id> (--body <text> | --body-file <path>)
+verb	messaging	agent show	component	Operator read of one message by id: origin, time, body; read-only.
+usage	messaging	agent show	agent show --message <message_id> --operator [--timeout <ms>]
+verb	messaging	agent ack	component	Acknowledge a request: the first message, with when the result comes.
+usage	messaging	agent ack	agent ack (--work <work_id> | --message <message_id>) (--body <text> | --body-file <path>) [--eta <XS..XXL|2m|+1h|ISO-8601 time>]
+verb	messaging	agent ask	component	Ask the user a question or name a blocker; the request waits on them.
+usage	messaging	agent ask	agent ask --work <work_id> --kind clarify|blocker (--body <text> | --body-file <path>)
+verb	messaging	agent update	component	Report progress; on a user request only --kind milestone|slip notifies.
+usage	messaging	agent update	agent update --work <work_id> (--body <text> | --body-file <path>) [--kind milestone|slip] [--eta <XS..XXL|2m|+1h|ISO-8601 time>]
+verb	messaging	agent park	component	Park held work until a time; silent after the ack.
+usage	messaging	agent park	agent park --work <work_id> --until <2m|+1h|ISO-8601 time> [--body <text> | --body-file <path>]
 verb	messaging	agent delegate	component	Offer tracked work to another agent.
 usage	messaging	agent delegate	agent delegate --work <work_id> --to session:<id>|agent:<runtime>:<cwd>|new:<runtime>:<cwd> (--body <text> | --body-file <path>)
 usage	messaging	agent delegate	agent delegate --work <work_id> --at <2m|+1h|ISO-8601 time> (--body <text> | --body-file <path>)
@@ -108,10 +118,10 @@ verb	messaging	agent transfer	component	Move work you hold, and its reply debt, 
 usage	messaging	agent transfer	agent transfer --work <work_id> --to session:<id> [--body <text>]
 verb	messaging	agent accept	component	Accept delegated work.
 usage	messaging	agent accept	agent accept --work <delegation_id> (--body <text> | --body-file <path>)
-verb	messaging	agent decline	component	Decline delegated work.
-usage	messaging	agent decline	agent decline --work <delegation_id> (--body <text> | --body-file <path>)
-verb	messaging	agent complete	component	Finish tracked work with its result.
-usage	messaging	agent complete	agent complete --work <work_id> (--body <text> | --body-file <path>) [--notify user] [--wait-delivery <duration>]
+verb	messaging	agent decline	component	Decline delegated work, or a user request with why.
+usage	messaging	agent decline	agent decline --work <delegation_id|work_id> (--body <text> | --body-file <path>)
+verb	messaging	agent complete	component	Finish tracked work with its result; no body closes a user request silently.
+usage	messaging	agent complete	agent complete --work <work_id> [--body <text> | --body-file <path>] [--notify user] [--wait-delivery <duration>]
 verb	messaging	agent cancel	component	Cancel work you requested or hold; downstream holders are told.
 usage	messaging	agent cancel	agent cancel --work <work_id> --reason <text> [--timeout <ms>]
 usage	messaging	agent cancel	agent cancel --work <work_id> --reason <text> --operator [--timeout <ms>]
@@ -121,7 +131,7 @@ verb	messaging	agent status	component	Show work state, holder, who it waits on, 
 usage	messaging	agent status	agent status (--work <work_id>|--message <message_id>) [--wait-delivery <duration>] [--timeout <ms>]
 usage	messaging	agent status	agent status --work <work_id> --operator [--timeout <ms>]
 verb	messaging	agent sessions	component	List live or resumable agent sessions, this folder first.
-usage	messaging	agent sessions	agent sessions [--here | --cwd <path>] [--runtime <runtime>] [--state <busy|idle|stopped|ended|unknown>] [--all]
+usage	messaging	agent sessions	agent sessions [--agent <name> | --here | --cwd <path>] [--runtime <runtime>] [--state <busy|idle|stopped|ended|unknown>] [--all]
 verb	messaging	agent threads	component	List the threads you started or take part in, and who each is waiting on.
 usage	messaging	agent threads	agent threads [--all] [--waiting-on me|them]
 verb	messaging	agent thread	component	Show one thread's messages and work events, read-only.
@@ -134,6 +144,8 @@ verb	messaging	recovery mirror-replies	component	Admin: mirror past inbound repl
 usage	messaging	recovery mirror-replies	recovery mirror-replies [--dry-run]
 verb	messaging	recovery rewake	component	Admin: re-fire wakes a provider usage limit ended and release wakes held for one; safe to re-run.
 usage	messaging	recovery rewake	recovery rewake [--dry-run] [--since <iso>] [--until <iso>]
+verb	messaging	recovery limit-ended	component	Admin: re-fire limit wakes and note sessions a limit cut off mid-turn, for one runtime or all, then (--wait) observe whether they resumed; safe to re-run. `tldr-agents recover` runs it with Helm's release-held.
+usage	messaging	recovery limit-ended	recovery limit-ended [--runtime claude-code|codex] [--dry-run] [--wait]
 verb	messaging	doctor	registry	Check setup and connection; every failure names its own fix.
 usage	messaging	doctor	doctor
 verb	messaging	logs	registry	Print the end of the Tightbeam daemon log.
@@ -167,6 +179,7 @@ verb	tasks	delete	component	Permanently delete a job and any pending runs.
 verb	tasks	pause	component	Pause a job, or all jobs with a tag.
 verb	tasks	resume	component	Resume a paused job, or all jobs with a tag.
 verb	tasks	release-held	component	Release held runs now in every workspace, optionally for one provider.
+verb	tasks	next-due	component	Report when Helm next needs this host (earliest upcoming job across every workspace).
 verb	tasks	service status	component	Show global service state; use --deep for workspace runtime health.
 verb	tasks	service update	component	Refresh scheduler and sentinel definitions and restart them.
 verb	tasks	desired-state	component	Inspect or set the durable scheduler desired state.
@@ -220,6 +233,8 @@ area	slack	tldr-slack-channels	registry	Slack channels for your agents (one priv
 verb	slack	channels add	registry	Create a private channel per name, invite you, and post a welcome; safe to rerun.
 usage	slack	channels add	channels add <name>... [--launch-cwd <dir> --launch-runtime <claude-code|codex>] [--json]
 usage	slack	channels add	channels add --agents-json <file|-> [--json]
+verb	slack	threads	registry	Name the conversation each Slack thread link carries (read-only; null when unknown).
+usage	slack	threads	threads --url <permalink>... [--json]
 REGISTRY
 }
 
@@ -319,16 +334,19 @@ verb_help() { # <area> <verb> [text|json]
     $1 == "usage" && $2 == ENVIRON["AREA"] && $3 == ENVIRON["VERB"] { usage[++n] = prefix($2) " " $4 }
     END {
       a = ENVIRON["AREA"]; v = ENVIRON["VERB"]
+      runs = comp " " v
+      # recover is a flow of the front door itself, over two components.
+      if (a == "lifecycle" && v == "recover") { comp = "tldr-agents"; runs = "helm-tasks release-held, then tightbeam recovery limit-ended" }
       if (ENVIRON["MODE"] == "json") {
         printf "{\"ok\":true,\"command\":\"help\",\"data\":{\"command\":\"%s %s\",\"area\":\"%s\",\"verb\":\"%s\",\"component\":\"%s\",\"summary\":\"%s\",\"usage\":[", esc(prefix(a)), esc(v), esc(a), esc(v), esc(comp), esc(summary)
         for (i = 1; i <= n; i++) printf "%s\"%s\"", (i > 1 ? "," : ""), esc(usage[i])
-        printf "],\"runs\":\"%s %s\"},\"errors\":[]}\n", esc(comp), esc(v)
+        printf "],\"runs\":\"%s\"},\"errors\":[]}\n", esc(runs)
         exit
       }
       printf "%s %s - %s\n\nUsage:\n", prefix(a), v, summary
       if (n == 0) printf "  %s %s [args...]\n", prefix(a), v
       for (i = 1; i <= n; i++) printf "  %s\n", usage[i]
-      printf "\nRuns: %s %s\n", comp, v
+      printf "\nRuns: %s\n", runs
     }'
 }
 
@@ -401,10 +419,99 @@ dispatch_help() { # <mode> <area> [words...]
 
 area_for() { # <word>; prints the area an invocation word selects
   case "$1" in
-    setup|status|configure|repair|uninstall|version) printf 'lifecycle\n' ;;
+    setup|status|configure|repair|uninstall|version|recover) printf 'lifecycle\n' ;;
     messaging|tasks|assignments|drafts|slack) printf '%s\n' "$1" ;;
     *) return 1 ;;
   esac
+}
+
+# `recover` (tldr-7): one command after a usage limit or an account switch. Helm releases held runs,
+# then Tightbeam re-fires limit wakes and resumes sessions a limit cut off mid-turn. One summary; the
+# exit status is nonzero when either step fails. Helm's release-held has no dry run, so --dry-run
+# skips it and says so; Tightbeam's step does dry-run.
+run_recover() { # [args after "recover"...]
+  empty_provider() {
+    printf '%s: recover: --provider needs claude or codex, not an empty value.\n' "$FRONT_DOOR" >&2
+    exit 2
+  }
+  provider=""
+  dry_run=0
+  json=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --provider)
+        [ "$#" -ge 2 ] || usage_error "recover: --provider needs claude or codex."
+        [ -n "$2" ] || empty_provider
+        provider=$2
+        shift 2
+        ;;
+      --provider=) empty_provider ;;
+      --provider=*) provider=${1#--provider=}; shift ;;
+      --dry-run) dry_run=1; shift ;;
+      --json) json=1; shift ;;
+      *) usage_error "recover: unknown argument '$1'. Run $FRONT_DOOR recover --help." ;;
+    esac
+  done
+  case "$provider" in
+    "") runtime="" ;;
+    claude) runtime=claude-code ;;
+    codex) runtime=codex ;;
+    *) usage_error "recover: --provider must be claude or codex." ;;
+  esac
+
+  helm_rc=0
+  helm_out=""
+  if [ "$dry_run" = 0 ]; then
+    set -- release-held
+    [ -z "$provider" ] || set -- "$@" --provider "$provider"
+    [ "$json" = 0 ] || set -- "$@" --json
+    helm_out=$(/bin/sh "${libexec_dir}/helm-tasks" "$@") || helm_rc=$?
+  fi
+  set -- recovery limit-ended
+  [ -z "$runtime" ] || set -- "$@" --runtime "$runtime"
+  # A real run waits for the notes to be taken: its progress lines go to stderr, live; only the report is captured.
+  if [ "$dry_run" = 1 ]; then set -- "$@" --dry-run; else set -- "$@" --wait; fi
+  [ "$json" = 0 ] || set -- "$@" --json
+  tb_rc=0
+  tb_out=$(/bin/sh "${libexec_dir}/tightbeam" "$@") || tb_rc=$?
+
+  # One failing step: its own exit code (so the caller can tell which); both, or an unusable --json report: 1.
+  status=0
+  if [ "$helm_rc" != 0 ] && [ "$tb_rc" != 0 ]; then status=1
+  elif [ "$helm_rc" != 0 ]; then status=$helm_rc
+  elif [ "$tb_rc" != 0 ]; then status=$tb_rc
+  fi
+  if [ "$json" = 1 ]; then
+    # shortcut: "starts with { and ends with }" is the object check; a step that prints trailing text after an object is not caught.
+    helm_json=null
+    tb_json=null
+    case "$helm_out" in "{"*"}") helm_json=$helm_out ;; esac
+    case "$tb_out" in "{"*"}") tb_json=$tb_out ;; esac
+    [ "$dry_run" = 0 ] || helm_json='{"skipped":"release-held has no dry run"}'
+    [ "$helm_json" != null ] && [ "$tb_json" != null ] || [ "$status" != 0 ] || status=1
+    ok=true
+    [ "$status" = 0 ] || ok=false
+    pv=null
+    [ -z "$provider" ] || pv="\"$provider\""
+    printf '{"ok":%s,"command":"recover","data":{"dry_run":%s,"provider":%s,"helm":%s,"tightbeam":%s}}\n' \
+      "$ok" "$([ "$dry_run" = 1 ] && echo true || echo false)" "$pv" "$helm_json" "$tb_json"
+  else
+    printf '%s recover%s%s\n\n' "$FRONT_DOOR" "${provider:+ --provider $provider}" "$([ "$dry_run" = 1 ] && echo ' (dry run)')"
+    printf 'Helm held runs\n'
+    if [ "$dry_run" = 1 ]; then
+      printf '  skipped: release-held has no dry run\n'
+    else
+      printf '%s\n' "$helm_out" | /usr/bin/sed 's/^/  /'
+    fi
+    printf '\nTightbeam wakes and sessions\n'
+    printf '%s\n' "$tb_out" | /usr/bin/sed 's/^/  /'
+    if [ "$status" = 0 ]; then
+      printf '\nrecover: ok\n'
+    else
+      printf '\nrecover: FAILED (helm exit %s, tightbeam exit %s)\n' "$helm_rc" "$tb_rc"
+    fi
+  fi
+  exit "$status"
 }
 
 # Session hooks come first: pre-tool-use and post-tool-use fire on every tool
@@ -413,7 +520,8 @@ if [ "$#" -ge 3 ] && [ "$1" = messaging ] && [ "$2" = hook ]; then
   event=$3
   case "$event" in
     session-start|user-prompt-submit|stop|wake-listen|pre-tool-use|post-tool-use|subagent-start|subagent-stop)
-      if mode=$(help_after 3 "$@"); then dispatch_help "$mode" messaging hook; fi
+      # The arity test first: help_after's $(...) is a fork on every tool call.
+      if [ "$#" -gt 3 ] && mode=$(help_after 3 "$@"); then dispatch_help "$mode" messaging hook; fi
       shift 3
       if [ "$event" = post-tool-use ] && [ "$#" -eq 2 ] && [ "$1" = --runtime ] && [ -n "$2" ]; then
         run_component tightbeam hook "$event" --runtime "$2"
@@ -427,7 +535,14 @@ if [ "$#" -ge 3 ] && [ "$1" = messaging ] && [ "$2" = hook ]; then
           # this runs on every tool call.
           TIGHTBEAM_CLI=${TIGHTBEAM_CLI:-${libexec_dir}/tightbeam}
           export TIGHTBEAM_CLI
-          exec /bin/sh "${bin_dir}/../messaging/hooks/${event}"
+          # Sourced, not exec'd: a second /bin/sh costs 0.1-0.5 s on a loaded
+          # host (ac-jfv.254.2). The gate ends in `exit` and is written for a
+          # plain shell, so -e and -u come off first. A missing gate keeps the
+          # exec's exit status (`.` would exit 1 in bash, 2 in dash).
+          set +eu
+          [ -r "${bin_dir}/../messaging/hooks/${event}" ] || exec /bin/sh "${bin_dir}/../messaging/hooks/${event}"
+          . "${bin_dir}/../messaging/hooks/${event}"
+          exit  # a gate that ends without `exit` keeps exec's status: its last command's
           ;;
       esac
       run_component tightbeam hook "$event" "$@"
@@ -457,6 +572,10 @@ component=$(area_field "$area" 3)
 
 if [ "$area" = lifecycle ]; then
   if mode=$(help_after 1 "$@"); then dispatch_help "$mode" lifecycle "$1"; fi
+  if [ "$1" = recover ]; then
+    shift
+    run_recover "$@"
+  fi
   run_component "$component" "$@"
 fi
 
@@ -482,5 +601,23 @@ if [ -n "$found" ]; then
   if mode=$(help_after "${found%%|*}" "$@"); then dispatch_help "$mode" "$area" $verb; fi
 elif mode=$(help_after 1 "$@"); then
   dispatch_help "$mode" "$area" "$1"
+fi
+
+# Slack and email live in this layer, not Tightbeam: the operator's JSON read of one
+# message gets its thread links from tldr (ac-3d5.166); the entry runs Tightbeam itself.
+is_operator_show() { # [args...]: `agent show` as the first two tokens, --operator and --json as whole tokens
+  [ "${1:-}" = agent ] && [ "${2:-}" = show ] || return 1
+  have_operator=0
+  have_json=0
+  for arg in "$@"; do
+    case "$arg" in
+      --operator) have_operator=1 ;;
+      --json) have_json=1 ;;
+    esac
+  done
+  [ "$have_operator" = 1 ] && [ "$have_json" = 1 ]
+}
+if [ "$area" = messaging ] && is_operator_show "$@"; then
+  run_component tldr-operator-show "$@"
 fi
 run_component "$component" "$@"

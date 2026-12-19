@@ -4,7 +4,7 @@ import {
   infrastructureDeferredSlot,
 } from "./dispatch_infrastructure_marker.mjs";
 import { persistRuntimePatch } from "./dispatch_runtime_persistence.mjs";
-import { stableStringify } from "./job_reregistration.mjs";
+import { scheduleSignature } from "./job_reregistration.mjs";
 import { computeNextAfterRun } from "./schedule_eval.mjs";
 
 export {
@@ -92,7 +92,7 @@ export function runtimePatchFor(
     meta_updated_at: job.meta?.updated_at || nowIso(),
     consumed_phase_aborted_slot: consumedSlot,
     observed_source_slot: observedSourceSlot,
-    run_schedule: stableStringify(job.schedule), // what this run fired: a once-run settles fired (fgp.66)
+    run_schedule: scheduleSignature(job.schedule), // what this run fired: a once-run settles fired (fgp.66)
     run_slot: runSlot || null, // the slot it fired; null = none (an idle batch entry)
   };
 }

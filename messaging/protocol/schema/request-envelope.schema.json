@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:request-envelope",
+  "title": "Request envelope",
+  "description": "One client-to-daemon frame (one NDJSON line). Unknown top-level keys are ignored by the daemon.",
+  "type": "object",
+  "required": ["protocol_version", "request_id", "app_id", "op"],
+  "properties": {
+    "protocol_version": {
+      "description": "\"major.minor\". Only the major component gates compatibility.",
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+$"
+    },
+    "request_id": {
+      "description": "Caller-chosen correlation id, echoed on the response. Unique within a connection.",
+      "type": "string",
+      "minLength": 1
+    },
+    "app_id": {
+      "description": "The application identity the connection authenticated as; null for an administrative connection. Must repeat the same value on every frame after the handshake.",
+      "type": ["string", "null"],
+      "pattern": "^app_[0-9a-f]{32}$"
+    },
+    "op": {
+      "description": "Operation name, for example \"protocol.handshake\".",
+      "type": "string",
+      "minLength": 1
+    },
+    "payload": {
+      "description": "Operation-specific fields. Treated as {} when absent.",
+      "type": "object"
+    }
+  }
+}

@@ -1,6 +1,6 @@
 // The Copilot permission-authority carrier, shared by the hook identity
 // (cli) and the daemon without either importing the other (this is the
-// runtimes leaf). Academy launches Copilot headlessly with an explicit
+// runtimes leaf). A named-agent launcher starts Copilot headlessly with an explicit
 // permission mode and exports it as ACADEMY_COPILOT_PERMISSION_MODE; the
 // hook only forwards what it can validate, the daemon stores it with the
 // owner it was observed under, and only the stored value ever selects the
@@ -110,9 +110,9 @@ function readPermissionMode(env, log) {
 
 /**
  * What the hook forwards on endpoint.register. The permission mode is read
- * only for the package-bound Copilot record AND a valid Academy agent name:
- * Academy exports it on its own headless launch and removes it elsewhere, so
- * the pair names an Academy-launched session. An invalid value is omitted
+ * only for the package-bound Copilot record AND a valid agent name:
+ * the launcher exports it on its own headless launch and removes it elsewhere, so
+ * the pair names a launcher-started session. An invalid value is omitted
  * with one debug record; registration is never refused for it.
  */
 export function academyLaunchStamp(env, { record = null, log } = {}) {
@@ -125,73 +125,5 @@ export function academyLaunchStamp(env, { record = null, log } = {}) {
     copilot_hook_bound: bound,
     academy_permission_mode:
       bound && name !== null ? readPermissionMode(env, log) : null,
-  };
-}
-
-// The argv suffix per STORED mode. Only approve-all can run the exact
-// `agent receive` the brief names (acpx denies the execute request under
-// the other modes), so only it has an entry; an absent key is a refusal,
-// never a fallback.
-const WAKE_PERMISSION_ARGS = Object.freeze({
-  "approve-all": Object.freeze(["--permission-mode", "approve-all"]),
-});
-
-export function hasWakeVehicle(mode) {
-  return Object.hasOwn(WAKE_PERMISSION_ARGS, mode);
-}
-
-/**
- * The Academy-managed resume argv. Every element is a literal except the
- * three validated slots (agent name, session UUID, bodyless brief); the
- * caller checks them first, and this refuses a mode with no entry.
- * `--runtime-once`, not `--agent`: Academy persists an `--agent` choice and
- * re-registers the agent's jobs, so a wake of an old Copilot session would
- * undo a later switch to another runtime.
- */
-export function buildCopilotWakeInvocation({
-  agentName,
-  sessionId,
-  mode,
-  prompt,
-}) {
-  if (!hasWakeVehicle(mode)) return null;
-  return {
-    form: "resume",
-    command: "academy",
-    args: [
-      "run",
-      agentName,
-      "--runtime-once",
-      "copilot",
-      "--",
-      "--managed-resume-stdin",
-      "--resume",
-      sessionId,
-      ...WAKE_PERMISSION_ARGS[mode],
-      "-p",
-      prompt,
-    ],
-    prompt: null,
-    debugFile: null,
-  };
-}
-
-/** The sessionless named spawn: the resume argv without a session to resume. */
-export function buildCopilotSpawnInvocation({ agentName, prompt }) {
-  return {
-    form: "spawn",
-    command: "academy",
-    args: [
-      "run",
-      agentName,
-      "--runtime-once",
-      "copilot",
-      "--",
-      ...WAKE_PERMISSION_ARGS["approve-all"],
-      "-p",
-      prompt,
-    ],
-    prompt: null,
-    debugFile: null,
   };
 }

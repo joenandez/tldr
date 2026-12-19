@@ -13,13 +13,15 @@
 // Callers may explicitly opt in to incomplete results with --all-scopes --partial.
 
 import { existsSync, readFileSync } from "node:fs";
-import { jobsPath, resolveScope } from "./store.mjs";
+import { jobsPath, loadActiveRunsReadOnly, resolveScope } from "./store.mjs";
 import { listRegisteredScopes } from "./scopes.mjs";
 import { isTerminalWorkStatus, summarizeJobRuns } from "./run_completion.mjs";
 import { effectiveCompletionDelivery } from "./assignment_completion_delivery.mjs";
 import {
   boundedText,
   boundedWorkFields,
+  jobMetadata,
+  jobTags,
   isAssignment,
   jobStatus,
   scopeExclusion,
@@ -99,6 +101,8 @@ export function readScopeCatalog(scope) {
 // the creation time, the next run time or an epoch would present a job that has
 // never run as one that has, and nothing downstream could tell the difference.
 export const assignmentLastRunAt = (job) => job.state?.last_run_at || null;
+// From the active-run record, not job state: the reaper clears a dead run's.
+const assignmentActiveRunId = (runs, job) => runs[job.id]?.run_id || null;
 export const assignmentCreatedAt = (job) => job.meta?.created_at || null;
 export const assignmentProvider = (job) =>
   job.execution_hints?.provider || null;
@@ -150,10 +154,8 @@ export function localAssignmentRow(job) {
 
 // Global row: same facts plus the owning scope, with the dispatch status named
 // for what it is so a cross-scope reader cannot mistake it for a work outcome.
-//
-// `last_run_at`, `created_at`, `provider` and `provider_config` (as `assignments
-// show` publishes it) come from the same record: a cross-scope reader otherwise
-// calls the per-assignment read once per assignment, or guesses from order.
+// `last_run_at`, `created_at`, `provider`, `provider_config`, `tags` and `metadata` come
+// from the same record, so a reader needs no per-assignment call for them.
 function globalAssignmentRow(job, scope) {
   return {
     id: job.id,
@@ -167,6 +169,8 @@ function globalAssignmentRow(job, scope) {
     created_at: assignmentCreatedAt(job),
     provider: assignmentProvider(job),
     provider_config: assignmentProviderConfig(job),
+    tags: jobTags(job),
+    metadata: jobMetadata(job),
     last_dispatch_status: job.state?.last_status || null,
     scope_id: scope.scope_id,
     cwd: scope.cwd,
@@ -232,6 +236,7 @@ function taskRowFor(job, index, scope) {
 function rowsForScope(scope, assignments, { withTerminalRuns, includeTasks }) {
   const rows = [];
   const invalid = [];
+  const activeRuns = loadActiveRunsReadOnly(scope).runs; // one read per scope
   for (const [index, job] of assignments.entries()) {
     const built = includeTasks
       ? taskRowFor(job, index, scope)
@@ -240,6 +245,7 @@ function rowsForScope(scope, assignments, { withTerminalRuns, includeTasks }) {
       invalid.push(built.invalid);
       continue;
     }
+    built.row.active_run_id = assignmentActiveRunId(activeRuns, job);
     if (withTerminalRuns) {
       const found = terminalRuns(scope, job);
       if (!found.ok) return found;

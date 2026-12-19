@@ -37,7 +37,7 @@ function validatedIds(payload) {
 // (authority_name, provider_session_id) pairs the host is displaying. A
 // provider session id is opaque and namespaced by its authority
 // (security-model.md identifier row 4), so it is never matched alone.
-function validatedSessions(payload) {
+export function validatedSessions(payload) {
   const sessions = payload?.sessions;
   if (sessions === undefined) return [];
   const bounded = (value) =>
@@ -74,7 +74,7 @@ function validatedSessions(payload) {
 // endpoint's app. UNION dedups, so a cycle terminates. Endpoints matched by a
 // named session are extra seeds of the same walk, so a headless resume
 // replacement (provider_session_id NULL) is reached through lineage.
-function authorizedEndpointIds(db, hostName, sessions) {
+export function authorizedEndpointIds(db, hostName, sessions) {
   const rows = db
     .prepare(
       `WITH RECURSIVE lineage(id, app_id) AS (

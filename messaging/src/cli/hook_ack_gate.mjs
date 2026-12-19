@@ -14,6 +14,7 @@
 import { isUserNotice, logAckGateOpened } from "../protocol/ack_gate.mjs";
 import { hasAckGateRead, readAckGateRead } from "../protocol/ack_gate_read.mjs";
 import {
+  ackByMessageCommand,
   MAX_SHOWN,
   readRefusalText,
   shownRefusalText,
@@ -125,7 +126,7 @@ export function localStopAckHold(ctx, { log }) {
   const prefix = ctx.recipePrefix ?? tightbeamRecipeCommand();
   // R4: an id whose body was shown is answered directly; else receive it first.
   const next = live[0].bodyShown
-    ? `Reply command: ${prefix} agent reply --message ${ids[0]} --body "<reply>"`
+    ? `Reply command: ${prefix} agent reply --message ${ids[0]} --body "<reply>"\n${ackByMessageCommand({ message_id: ids[0] }, prefix)}`
     : `Receive command: ${prefix} agent receive --message ${ids[0]}`;
   const reason = `[tldr] Do not end the turn yet: a user is waiting for your reply to ${ids.join(", ")}.\n${next}`;
   log({

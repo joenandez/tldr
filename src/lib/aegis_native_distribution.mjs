@@ -21,7 +21,7 @@ const BROKER_PROTOCOL_VERSION = 2;
 const SETUP_STATE_SCHEMA_VERSION = 2;
 const NODE_MINIMUM = "22.13.0";
 const MINIMUM_MACOS = "13.0";
-const FIXED_SETUP_APP =
+export const FIXED_SETUP_APP =
   "/Library/Application Support/Codename/Aegis/TldrAgentAegis.app";
 const REPOSITORY_BUILD_URL = new URL(
   "../../native/aegis-broker/build",

@@ -15,7 +15,7 @@
 
 import { TightbeamError } from '../../protocol/envelope.mjs';
 import { withTransaction } from '../db.mjs';
-import { releaseClaim, UNSENT_ABORT_OUTCOME, UNSENT_ABORT_WARN_EVERY, unsentRun, verifyClaimToken } from './claims_shared.mjs';
+import { readConsumerCause, releaseClaim, releasedWithCause, UNSENT_ABORT_OUTCOME, UNSENT_ABORT_WARN_EVERY, unsentRun, verifyClaimToken } from './claims_shared.mjs';
 
 // A delivery that keeps being cut off before it sends is never failed (the host is slow, not
 // the delivery), so the run is made visible: one warning per UNSENT_ABORT_WARN_EVERY aborts.
@@ -53,6 +53,8 @@ export const deliveryReleaseOp = {
     if (releaseOutcome !== null && releaseOutcome !== UNSENT_ABORT_OUTCOME) {
       throw new TightbeamError('malformed_request', `outcome must be "${UNSENT_ABORT_OUTCOME}" when present`, { field: 'outcome' });
     }
+    // Optional on a plain release (ac-9glj): why the claimant gave the claim up.
+    const cause = readConsumerCause(payload, { allowed: releaseOutcome === null, rule: 'on a plain release' });
 
     const now = new Date();
     const outcome = withTransaction(context.db, () => {
@@ -69,7 +71,7 @@ export const deliveryReleaseOp = {
 
       const unsent = releaseOutcome === UNSENT_ABORT_OUTCOME;
       const run = unsent ? unsentRunEndingAt(context.db, row) : 0;
-      releaseClaim(context.db, { row, outcome: unsent ? `${UNSENT_ABORT_OUTCOME}:${run}` : releaseOutcome, now });
+      releaseClaim(context.db, { row, outcome: unsent ? `${UNSENT_ABORT_OUTCOME}:${run}` : releasedWithCause(cause), now });
       context.db.prepare("UPDATE deliveries SET state = 'pending', updated_at = ? WHERE id = ?").run(now.toISOString(), deliveryId);
 
       if (unsent) warnOnRepeatedUnsentAborts(context, deliveryId, run);

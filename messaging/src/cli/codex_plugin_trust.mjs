@@ -168,149 +168,53 @@ function codexPluginIdentity(codexHome, hookFile) {
   };
 }
 
-function codexHookStates(config) {
-  const states = new Map();
-  let current = null;
-  for (const line of config.split(/\r?\n/)) {
-    const header = line.match(
-      /^\s*\[hooks\.state\."((?:\\.|[^"\\])*)"\]\s*(?:#.*)?$/,
-    );
-    if (header) {
-      try {
-        current = JSON.parse(`"${header[1]}"`);
-      } catch {
-        current = null;
-      }
-      if (current !== null && !states.has(current)) states.set(current, {});
-      continue;
-    }
-    if (/^\s*\[/.test(line)) {
-      current = null;
-      continue;
-    }
-    if (current === null) continue;
-    const trustedHash = line.match(
-      /^\s*trusted_hash\s*=\s*"([^"]+)"\s*(?:#.*)?$/,
-    );
-    if (trustedHash) {
-      states.get(current).trustedHash = trustedHash[1];
-      continue;
-    }
-    const trustedContentHash = line.match(
-      /^\s*trusted_content_hash\s*=\s*"([^"]+)"\s*(?:#.*)?$/,
-    );
-    if (trustedContentHash) {
-      states.get(current).trustedContentHash = trustedContentHash[1];
-      continue;
-    }
-    const enabled = line.match(/^\s*enabled\s*=\s*(true|false)\s*(?:#.*)?$/);
-    if (enabled) states.get(current).enabled = enabled[1] === "true";
-  }
-  return states;
-}
-
 export function expectedCodexPluginTrust(codexHome, hookFile) {
   const identity = codexPluginIdentity(codexHome, hookFile);
   if (!identity) return null;
-  let hooks;
+  return expectedCodexHooks(
+    hookFile,
+    `${identity.pluginId}:${identity.sourceRelativePath}`,
+  );
+}
+
+// The `hooks` object of a hook file, or null when it is unreadable or has none.
+function declaredHooks(hookFile) {
   try {
-    hooks = JSON.parse(fs.readFileSync(hookFile, "utf8")).hooks;
+    const { hooks } = JSON.parse(fs.readFileSync(hookFile, "utf8"));
+    const usable = hooks && typeof hooks === "object" && !Array.isArray(hooks);
+    return usable ? hooks : null;
   } catch {
     return null;
   }
-  if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) return null;
-  const expected = [];
-  for (const [eventName, groups] of Object.entries(hooks)) {
+}
+
+/** The tldr hooks `hookFile` declares, keyed as Codex keys them, or null when it declares none. */
+export function expectedCodexHooks(hookFile, keyPrefix = hookFile) {
+  const hooks = declaredHooks(hookFile);
+  return hooks && tldrHookEntries(hooks, keyPrefix);
+}
+
+// Every tldr-marked handler of `hooks`, at its Codex position.
+function tldrHandlers(hooks) {
+  return Object.entries(hooks).flatMap(([eventName, groups]) => {
     const eventKey = CODEX_HOOK_EVENT_KEYS[eventName];
-    if (!eventKey || !Array.isArray(groups)) continue;
-    for (const [groupIndex, group] of groups.entries()) {
-      if (!group || !Array.isArray(group.hooks)) continue;
-      for (const [handlerIndex, handler] of group.hooks.entries()) {
-        if (handler?._tightbeam !== TIGHTBEAM_MARKER) continue;
-        const trustedHash = codexHookHash(eventKey, group, handler);
-        if (!trustedHash) return null;
-        expected.push({
-          key: `${identity.pluginId}:${identity.sourceRelativePath}:${eventKey}:${groupIndex}:${handlerIndex}`,
-          trustedHash,
-        });
-      }
-    }
-  }
-  return expected.length > 0 ? expected : null;
-}
-
-export function codexPluginTrustPresent(codexHome, hookFile) {
-  let config;
-  try {
-    config = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8");
-  } catch {
-    return false;
-  }
-  if (/^\s*bypass_hook_trust\s*=\s*true\s*$/m.test(config)) return true;
-  const expected = expectedCodexPluginTrust(codexHome, hookFile);
-  if (!expected) return false;
-  const states = codexHookStates(config);
-  const declared = expected.every(({ key, trustedHash }) => {
-    const state = states.get(key);
-    return state?.enabled !== false && state?.trustedHash === trustedHash;
-  });
-  if (!declared) return false;
-  // Codex 0.169+ also pins the bundle; a pin from another build means Codex refuses the hooks.
-  const identity = codexPluginIdentity(codexHome, hookFile);
-  let bundle;
-  try {
-    bundle = codexPluginBundleFingerprint(identity.root);
-  } catch {
-    return false;
-  }
-  if (!bundle) return false;
-  // Codex reads the legacy baseline even when a pin matches; an unreadable one skips the hook.
-  const baseline = codexLegacyTrustBaseline(codexHome, identity.pluginId);
-  if (baseline === undefined) return false;
-  return expected.every(({ key }) => {
-    const pinned = states.get(key).trustedContentHash ?? baseline;
-    // No pin and no legacy baseline: Codex pins this bundle on its first run.
-    return pinned === null || pinned === bundle;
-  });
-}
-
-// Codex keeps a pre-pin ("legacy") approval's bundle baseline in
-// <CODEX_HOME>/.hook-trust/<sha256 of the length-prefixed config path and plugin id>
-// (codex-rs hooks/src/engine/plugin_trust.rs legacy_trust_path). Codex may key
-// it on the canonical CODEX_HOME, so read both spellings and fail closed if
-// they disagree. Returns null when absent, undefined when unreadable or split.
-function codexLegacyTrustBaseline(codexHome, pluginId) {
-  const values = new Set(
-    codexHomeSpellings(codexHome).map((keyHome) =>
-      readLegacyBaseline(codexHome, keyHome, pluginId),
-    ),
-  );
-  values.delete(null);
-  if (values.size === 0) return null;
-  return values.size === 1 ? [...values][0] : undefined;
-}
-
-function codexHomeSpellings(codexHome) {
-  try {
-    return [codexHome, fs.realpathSync(codexHome)];
-  } catch {
-    return [codexHome];
-  }
-}
-
-function readLegacyBaseline(codexHome, keyHome, pluginId) {
-  const id = createHash("sha256");
-  for (const part of [
-    Buffer.from(path.join(keyHome, "config.toml")),
-    Buffer.from(pluginId),
-  ])
-    id.update(u64le(part.length)).update(part);
-  try {
-    return fs.readFileSync(
-      path.join(codexHome, ".hook-trust", id.digest("hex")),
-      "utf8",
+    if (!eventKey || !Array.isArray(groups)) return [];
+    return groups.flatMap((group, groupIndex) =>
+      (Array.isArray(group?.hooks) ? group.hooks : []).flatMap(
+        (handler, handlerIndex) =>
+          handler?._tightbeam === TIGHTBEAM_MARKER
+            ? [{ eventKey, group, handler, groupIndex, handlerIndex }]
+            : [],
+      ),
     );
-  } catch (err) {
-    return err.code === "ENOENT" ? null : undefined;
-  }
+  });
+}
+
+function tldrHookEntries(hooks, keyPrefix) {
+  const expected = tldrHandlers(hooks).map((at) => ({
+    key: `${keyPrefix}:${at.eventKey}:${at.groupIndex}:${at.handlerIndex}`,
+    trustedHash: codexHookHash(at.eventKey, at.group, at.handler),
+  }));
+  const complete = expected.every((entry) => entry.trustedHash);
+  return complete && expected.length > 0 ? expected : null;
 }

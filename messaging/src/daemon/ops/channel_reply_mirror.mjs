@@ -1,18 +1,19 @@
 import { TightbeamError } from "../../protocol/envelope.mjs";
+import { REPLY_MIRROR_ROUTE_SQL } from "../../integrations/subspace_reply_mirror.mjs";
 import { withTransaction } from "../db.mjs";
 import { endpointHasWakingUnreadSql } from "../lifecycle_transition.mjs";
 import {
   createDeliveriesForChannelRoutes,
   maybeCreateResumeRequest,
 } from "./message_shared.mjs";
+import { LEGACY_RUNTIME_ALIASES } from "../../runtimes/builtins.mjs";
 import { LIMIT_BACKOFF_OUTCOME, USAGE_LIMIT_REASON } from "./resume_fail.mjs";
 
-// Mirror of inbound channel replies to the Subspace routes that hold the thread. Shared by
+// Mirror of inbound channel replies to the mirror-enabled routes that hold the thread. Shared by
 // channel.reply.publish (live) and the recovery.mirror_replies backfill, so both pick routes by one
 // rule and write delivery rows through the same path.
-// Mirror rule: an active route whose selector is 'subspace' or 'subspace-*' (substr, not LIKE:
-// LIKE is case-insensitive), with a live endpoint and the 'send' capability, that is not the
-// origin route and ALREADY holds a delivery in this conversation. No principal scoping: holding
+// Mirror rule: an active route matching integrations/subspace_reply_mirror.mjs, with a live endpoint
+// and the 'send' capability, that is not the origin route and ALREADY holds a delivery in this conversation. No principal scoping: holding
 // the thread is the scope. `agentOnlyEvidence` ignores deliveries of inbound messages (mirrors),
 // so the backfill's own writes never make a route a holder.
 export function holderRoutesForReply(
@@ -25,7 +26,7 @@ export function holderRoutesForReply(
          FROM channel_routes r
          JOIN applications a ON a.id = r.app_id
          JOIN endpoints e ON e.id = r.endpoint_id
-        WHERE r.state = 'active' AND (r.selector = 'subspace' OR substr(r.selector, 1, 9) = 'subspace-') AND r.id <> ?
+        WHERE r.state = 'active' AND ${REPLY_MIRROR_ROUTE_SQL} AND r.id <> ?
           AND a.status = 'active' AND e.state IN ('idle', 'busy')
           AND EXISTS (
             SELECT 1 FROM deliveries d JOIN messages m ON m.id = d.message_id
@@ -166,8 +167,30 @@ function isoOrNull(value, field) {
   );
 }
 
+// Every stored spelling of one runtime (a legacy alias equals its canonical id), for an `IN (...)` filter.
+export const runtimeSpellings = (runtime) => [
+  runtime,
+  ...Object.entries(LEGACY_RUNTIME_ALIASES)
+    .filter(([, canonical]) => canonical === runtime)
+    .map(([legacy]) => legacy),
+];
+
+// SQL that keeps only requests of endpoints of one runtime; no runtime keeps every request.
+const runtimeFilter = (runtime, column) =>
+  runtime
+    ? {
+        sql: `AND ${column} IN (SELECT id FROM endpoints WHERE runtime IN (${runtimeSpellings(
+          runtime,
+        )
+          .map(() => "?")
+          .join(", ")}))`,
+        args: runtimeSpellings(runtime),
+      }
+    : { sql: "", args: [] };
+
 // The skip reason and the why are decided in SQL, beside the resumer's own "still wakes" predicate.
-function rewakeCandidates(db, { since, until }) {
+function rewakeCandidates(db, { since, until, runtime }) {
+  const only = runtimeFilter(runtime, "r.endpoint_id");
   return db
     .prepare(
       `SELECT r.id, r.endpoint_id, r.principal_id, r.session_id, r.conversation_id, r.message_id, r.reason, r.authority_reference,
@@ -182,9 +205,15 @@ function rewakeCandidates(db, { since, until }) {
         WHERE r.state = 'failed'
           AND (r.replacement_failure_reason = ?
                OR (r.replacement_failure_reason IS NULL AND r.updated_at >= ? AND r.updated_at <= ?))
+          ${only.sql}
         ORDER BY r.created_at ASC, r.id ASC`,
     )
-    .all(USAGE_LIMIT_REASON, since ?? (until ? "" : "9999"), until ?? "9999"); // shortcut: ISO strings sort as text; no window at all means no unclassified rows match
+    .all(
+      USAGE_LIMIT_REASON,
+      since ?? (until ? "" : "9999"),
+      until ?? "9999",
+      ...only.args,
+    ); // shortcut: ISO strings sort as text; no window at all means no unclassified rows match
 }
 
 // A fresh request through the shared writer; null when it declines (e.g. a superseded endpoint).
@@ -222,15 +251,17 @@ function decideFailed(db, row, { seen, dryRun, logger }) {
 }
 
 // Only a claim whose outcome is 'limit_backoff' is a held wake: a NULL outcome is a live launch.
-function releaseHeld(db, { dryRun, nowIso }) {
+function releaseHeld(db, { dryRun, nowIso, runtime }) {
+  const only = runtimeFilter(runtime, "r.endpoint_id");
   const held = db
     .prepare(
       `SELECT c.id AS claim_id, r.id AS request_id, r.message_id, r.endpoint_id, 'held_for_limit' AS why
          FROM claims c JOIN resume_requests r ON r.id = c.resource_id
         WHERE c.resource_type = 'resume_request' AND c.state = 'claimed' AND c.outcome = ? AND c.lease_expires_at > ?
+          ${only.sql}
         ORDER BY r.created_at ASC, r.id ASC`,
     )
-    .all(LIMIT_BACKOFF_OUTCOME, nowIso);
+    .all(LIMIT_BACKOFF_OUTCOME, nowIso, ...only.args);
   const release = db.prepare(
     "UPDATE claims SET lease_expires_at = ? WHERE id = ? AND state = 'claimed' AND outcome = ?",
   );
@@ -240,7 +271,8 @@ function releaseHeld(db, { dryRun, nowIso }) {
   });
 }
 
-function rewake(db, { dryRun, since, until, logger }) {
+// `runtime` (optional) keeps only wakes of endpoints of that runtime; none keeps all, as `recovery rewake` does.
+export function rewake(db, { dryRun, since, until, runtime, logger }) {
   const rewoken = [];
   const skipped = [];
   const seen = new Set();
@@ -256,7 +288,7 @@ function rewake(db, { dryRun, since, until, logger }) {
       result,
       status: "ok",
     });
-  for (const row of rewakeCandidates(db, { since, until })) {
+  for (const row of rewakeCandidates(db, { since, until, runtime })) {
     const { skip, entry } = decideFailed(db, row, { seen, dryRun, logger });
     if (skip) skipped.push({ request_id: row.id, reason: skip });
     else rewoken.push(entry);
@@ -269,6 +301,7 @@ function rewake(db, { dryRun, since, until, logger }) {
   for (const entry of releaseHeld(db, {
     dryRun,
     nowIso: new Date().toISOString(),
+    runtime,
   })) {
     rewoken.push(entry);
     decision(entry, { decision: "rewake", why: entry.why });

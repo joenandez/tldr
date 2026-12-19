@@ -1,6 +1,7 @@
 import { AgentCommandError } from "../../messaging/src/cli/agent_commands.mjs";
 import { readHookCredentials } from "../../messaging/src/cli/hook_credentials.mjs";
 import { prepareNewAgent } from "../../messaging/src/cli/new_agent.mjs";
+import { resolveSlackLaunch } from "./slack_channels_add.mjs";
 import { resolveStateRoot } from "../../messaging/src/protocol/state_root_location.mjs";
 import { openHookClient } from "./email_intent_send_commit.mjs";
 import {
@@ -152,7 +153,7 @@ const didNotStart = (agent) =>
   `${agent.agentName} did not start in time. Post again to retry.`;
 
 const NO_LAUNCH_TEXT = (name) =>
-  `${name} can't start a session yet: no launch info. Run: tldr-agents slack channels add ${name} --launch-cwd <dir> --launch-runtime <claude-code|codex>`;
+  `${name} can't start a session yet: no launch info. Run: tldr-agents slack channels add ${name} --launch-cwd <dir>. For standalone agents, add --launch-runtime <claude-code|codex>.`;
 
 const paramsOf = (entry, agent) => ({
   channel: entry.channel,
@@ -167,14 +168,14 @@ const sessionOf = (row) => ({
 
 // When this post was first tried, stored before the placeholder exists (a
 // THREAD_PREPARING row), so a prepare that keeps failing still hits the deadline.
-function firstAttemptAt(ctx, { key, agent, known }) {
+function firstAttemptAt(ctx, { key, runtime = THREAD_PREPARING, known }) {
   if (known?.session_key === THREAD_PREPARING) return known.launched_at;
   const launchedAt = nowIso(ctx);
   recordThreadLaunch(ctx.home, {
     ...key,
     endpointId: null,
     principalId: null,
-    runtime: agent.launch.runtime,
+    runtime,
     launchedAt,
   });
   return launchedAt;
@@ -185,7 +186,11 @@ function firstAttemptAt(ctx, { key, agent, known }) {
 // {outcome}. A retryable refusal waits only until the launch deadline.
 async function prepareSession(ctx, { entry, agent, tell, key, known }) {
   const { home, logger } = ctx;
-  const firstAt = firstAttemptAt(ctx, { key, agent, known });
+  const firstAt = firstAttemptAt(ctx, {
+    key,
+    runtime: agent.launch.runtime,
+    known,
+  });
   const prepared = await (ctx.prepareSession ?? prepareSlackSession)({
     agentName: agent.agentName,
     launch: agent.launch,
@@ -250,14 +255,54 @@ async function startSession(ctx, { entry, agent, tell }) {
   const known = lookupThreadLaunch(ctx.home, key);
   const recorded = await recordedSession(ctx, { agent, tell, key, known });
   if (recorded) return recorded;
-  if (agent.launch)
-    return prepareSession(ctx, { entry, agent, tell, key, known });
+  if (agent.launch) return startFreshSession(ctx, { entry, agent, tell, key });
   ctx.logger?.({
     event: "slack_inbound_no_launch_spec",
     status: "ok",
     params: paramsOf(entry, agent),
   });
   return { outcome: await tell(NO_LAUNCH_TEXT(agent.agentName)) };
+}
+
+async function startFreshSession(ctx, { entry, agent, tell, key }) {
+  const launch = await resolveSlackLaunch(ctx, agent);
+  // A prior drain may have finished while the directory answered.
+  const latest = lookupThreadLaunch(ctx.home, key);
+  if (latest?.endpoint_id) return { session: sessionOf(latest), known: latest };
+  if (!launch || launch.retry || ctx.signal?.aborted) {
+    const outcome = await directoryFailure(ctx, {
+      entry,
+      agent,
+      tell,
+      key,
+      known: latest,
+      retry: launch?.retry,
+    });
+    return { outcome };
+  }
+  return prepareSession(ctx, {
+    entry,
+    agent: { ...agent, launch },
+    tell,
+    key,
+    known: latest,
+  });
+}
+
+function directoryFailure(ctx, { entry, agent, tell, key, known, retry }) {
+  if (ctx.signal?.aborted) return "retry";
+  if (!retry)
+    return tell(
+      `Couldn't start ${agent.agentName}. Check its Academy runtime and try again.`,
+    );
+  const launchedAt = firstAttemptAt(ctx, { key, known });
+  return retryOrFail(ctx, {
+    entry,
+    agent,
+    tell,
+    launchedAt,
+    code: "directory_unavailable",
+  });
 }
 
 // A retry within the launch deadline stays a retry; past it the post fails

@@ -142,6 +142,7 @@ export function detachSessionStartRegistration(
     payload,
     detach,
     copilotRecord = null,
+    runtimeRecord = null,
   },
   { resolveIdentity, captureOwnerProcess, log },
 ) {
@@ -164,7 +165,7 @@ export function detachSessionStartRegistration(
   // The runtime process is the hook's parent only here; the child's parent is the seam.
   identity.owner_process = captureOwnerProcess({
     runtime,
-    copilot: identity.copilot_hook_bound,
+    record: runtimeRecord,
     sessionId,
     cwd: identity.cwd,
     log: (fields) => log({ ...fields, session_id: sessionId }),

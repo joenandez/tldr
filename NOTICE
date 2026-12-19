@@ -1,0 +1,25 @@
+tldr;
+Copyright 2026 Joe Fernandez
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party notices for material bundled in or adapted into this distribution:
+
+1. Node.js runtime
+   The release payloads bundle a Node.js runtime. Node.js is distributed under
+   the MIT license and bundles components under other permissive licenses. The
+   complete license text is in release/licenses/node-LICENSE.
+
+2. Earlier MIT-licensed projects
+   Portions of the messaging component adapt design patterns and a small amount
+   of code from earlier MIT-licensed projects, including Helm (Codename, Inc.).
+   That code keeps its MIT license inside this Apache-2.0 project. The Helm MIT
+   license text is retained in release/licenses/helm-LICENSE. See
+   messaging/NOTICE.md for the attribution summary.
+
+3. npm dependencies inside the runtime archive
+   The runtime archive (release/payloads/*/tldr-agent.tar.gz) bundles npm
+   packages under node_modules/. THIRD-PARTY-NOTICES.md lists every bundled
+   package with its version, license and license text. Where a package ships
+   no license file in the archive, the entry carries the SPDX standard text
+   with the copyright holder from the package's author field.

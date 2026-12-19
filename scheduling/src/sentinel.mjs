@@ -213,8 +213,8 @@ function kickstartScheduler() {
 
 // Re-register a scheduler that has been booted out of the launchd domain.
 // serviceStart installs the plist if missing, `launchctl bootstrap`s the job,
-// then kickstarts it — the full sequence `helm-tasks up` runs, which a bare
-// kickstart cannot do for an absent job.
+// then waits for a running pid (a loaded job is kickstarted instead) — the full
+// sequence `helm-tasks up` runs, which a bare kickstart cannot do for an absent job.
 function bootstrapScheduler() {
   try {
     const status = serviceStart(schedulerScriptPath());

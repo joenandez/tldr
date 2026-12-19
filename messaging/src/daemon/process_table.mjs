@@ -25,6 +25,7 @@
 // through one targeted `ps -p` (`argvFor`).
 import { execFile } from "node:child_process";
 
+import { PS_COMMAND, processName } from "../cli/hook_process_tree.mjs";
 import { normalizeStartIdentity } from "./owner_process_contract.mjs";
 
 // A snapshot older than this never answers (equal to the retirement lease).
@@ -34,8 +35,10 @@ const REFRESH_AFTER_MS = 5_000;
 const SLOW_WARN_MS = 2_000;
 const FIRST_SEEN_PRUNE_MS = 10 * 60_000;
 const PS_TIMEOUT_MS = 15_000;
+// ps by absolute path (ac-wp3la): libuv spawns on the event loop and tries a bare name once per
+// PATH entry, so each probe held the loop 43-408 ms on a 152-entry PATH vs ~1 ms here.
 const SNAPSHOT_PROBE = {
-  file: "ps",
+  file: PS_COMMAND,
   args: [
     "-A",
     "-o",
@@ -86,7 +89,10 @@ export function parseProcessTable(raw) {
   for (const line of String(raw).split("\n")) {
     const match = SNAPSHOT_PREFIX.exec(line);
     if (!match) continue;
-    const comm = line.slice(match[0].length).trim();
+    const comm = processName(
+      Number(match[1]),
+      line.slice(match[0].length).trim(),
+    );
     processes.set(Number(match[1]), {
       pid: Number(match[1]),
       ppid: Number(match[2]),
@@ -225,7 +231,7 @@ function observe(table, pid, owner) {
 function runArgv(table, pids) {
   const startedAtMs = table.now();
   const probe = {
-    file: "ps",
+    file: PS_COMMAND,
     args: ["-ww", "-o", "pid=", "-o", "command=", "-p", pids.join(",")],
     timeout: PS_TIMEOUT_MS,
     maxBuffer: 4 * 1024 * 1024,
@@ -246,6 +252,27 @@ function runArgv(table, pids) {
       rows.filter(Boolean).map((match) => [Number(match[1]), match[2].trim()]),
     );
   });
+}
+
+/** Targeted `ps -p` rows for these pids; empty when ps gave no answer (failed, killed). */
+async function runTargeted(table, pids) {
+  const startedAtMs = table.now();
+  const { error, stdout } = await run(table.execFileFn, {
+    ...SNAPSHOT_PROBE,
+    args: [
+      ...SNAPSHOT_PROBE.args.filter((arg) => arg !== "-A"),
+      "-p",
+      pids.join(","),
+    ],
+  });
+  // ps exits 1 when a listed pid is absent, with or without rows for the rest.
+  const failed = error && error.code !== 1;
+  logProbe(table, {
+    probe: "confirm",
+    startedAtMs,
+    error: failed ? error : null,
+  });
+  return failed ? new Map() : parseProcessTable(stdout);
 }
 
 /** One process table per daemon context; `execFileFn` and `now` are the test seams. */
@@ -295,6 +322,8 @@ export function createProcessTable({
         ? Promise.resolve(new Map())
         : exclusive(table, () => runArgv(table, list));
     },
+    /** ac-jfv.204: targeted `ps -p` rows for these pids (owner_absence.mjs), queued behind any other ps. */
+    targetedRows: (pids) => exclusive(table, () => runTargeted(table, pids)),
     latest: () => table.latest,
   };
 }

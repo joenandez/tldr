@@ -149,6 +149,6 @@ export function createTightbeamSlackChannel(options = {}) {
     registerSlackChannel: (route) => registerSlackChannel(ctx, route),
     listSlackRoutes: listRoutes,
     retireSlackRoute: () => retireSlackRoute(ctx),
-    ...createSlackDelivery({ ctx, listRoutes }),
+    ...createSlackDelivery({ ctx }),
   });
 }

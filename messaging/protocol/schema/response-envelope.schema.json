@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:response-envelope",
+  "title": "Response envelope",
+  "description": "One daemon-to-client reply frame: a success or a failure, told apart by ok. Unsolicited event frames are a separate type.",
+  "oneOf": [{ "$ref": "#/$defs/success" }, { "$ref": "#/$defs/failure" }],
+  "$defs": {
+    "success": {
+      "type": "object",
+      "required": ["protocol_version", "request_id", "ok", "result"],
+      "properties": {
+        "protocol_version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+$"
+        },
+        "request_id": { "type": ["string", "null"] },
+        "ok": { "const": true },
+        "result": { "type": "object" },
+        "capabilities": {
+          "description": "Present only on the protocol.handshake response.",
+          "$ref": "urn:tldr:protocol:schema:capabilities"
+        }
+      }
+    },
+    "failure": {
+      "type": "object",
+      "required": ["protocol_version", "request_id", "ok", "error"],
+      "properties": {
+        "protocol_version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+$"
+        },
+        "request_id": {
+          "description": "Null only when the frame never parsed far enough to learn it.",
+          "type": ["string", "null"]
+        },
+        "ok": { "const": false },
+        "error": { "$ref": "urn:tldr:protocol:schema:error" }
+      }
+    }
+  }
+}

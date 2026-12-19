@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:delivery-receipt",
+  "title": "Delivery receipt",
+  "description": "The result of delivery.complete: the consumer's settled outcome for one claimed delivery. state equals outcome. A failed completion may carry a policy reason (the copy was skipped because another channel delivered the message); such a copy resolves its route like a delivered one.",
+  "type": "object",
+  "required": ["delivery_id", "state", "outcome"],
+  "properties": {
+    "delivery_id": {
+      "type": "string",
+      "pattern": "^dlv_[0-9a-f]{32}$"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "state": {
+          "const": "delivered"
+        },
+        "outcome": {
+          "const": "delivered"
+        }
+      }
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "failed"
+        },
+        "outcome": {
+          "const": "failed"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  ]
+}

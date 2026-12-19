@@ -3,6 +3,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { HOOKS_MARKETPLACE, HOOKS_PLUGIN_NAME } from "./codex_hooks_bundle.mjs";
 
 // SemVer precedence as Codex's compare_plugin_versions applies it; a name that
 // is not SemVer compares as a plain string. Kept here because messaging/ does
@@ -57,6 +58,53 @@ export function activeCodexPluginHookFiles(files) {
       path.basename(versionDir(file)) ===
       activeCodexVersion(path.dirname(versionDir(file))),
   );
+}
+
+/**
+ * The active hook file doctor must judge, as { file }. `state` is Codex's own config for the local
+ * plugin ("enabled", "disabled", "absent"). The local tldr plugin, when enabled, is
+ * the only candidate: another marketplace's copy never stands in for it, and { missing } names its
+ * cache dir when Codex has it enabled but no active hook file exists (ac-8v19).
+ */
+export function tldrCodexHookFile(configRoot, activeFiles, state) {
+  const base = path.join(configRoot, "plugins", "cache", "tldr-local", "tldr");
+  const isLocal = (file) => file.startsWith(base + path.sep);
+  const local = activeFiles.find(isLocal);
+  if (state === "enabled") return local ? { file: local } : { missing: base };
+  const others = activeFiles.filter((file) => !isLocal(file));
+  // Not configured: a local cache left behind never hides another installed copy.
+  return { file: others[0] ?? (state === "absent" ? local : undefined) };
+}
+
+/**
+ * The tldr hook files doctor must judge, as { files } or { missing }. `states` is Codex's own config
+ * for tldr's two local plugins ({ local, hooks }: "enabled" | "disabled" | "absent"). When the frozen
+ * tldr-hooks plugin is enabled it owns tldr's hooks: its active file must exist; the main plugin's file
+ * is judged too when an older or rolled-back build still ships one. Otherwise the main plugin's rule
+ * above applies (ac-8v19).
+ */
+export function tldrCodexHookFiles(configRoot, activeFiles, states) {
+  const hooksBase = path.join(
+    configRoot,
+    "plugins",
+    "cache",
+    HOOKS_MARKETPLACE,
+    HOOKS_PLUGIN_NAME,
+  );
+  const isHooks = (file) => file.startsWith(hooksBase + path.sep);
+  const rest = activeFiles.filter((file) => !isHooks(file));
+  if (states.hooks !== "enabled") {
+    const plugin = tldrCodexHookFile(configRoot, rest, states.local);
+    return plugin.missing ? plugin : { files: [plugin.file].filter(Boolean) };
+  }
+  const frozen = activeFiles.find(isHooks);
+  if (!frozen) return { missing: hooksBase };
+  const local = tldrCodexHookFile(configRoot, rest, states.local);
+  return {
+    files: [frozen, states.local === "enabled" ? local.file : undefined].filter(
+      Boolean,
+    ),
+  };
 }
 
 // Codex plugin cache dirs a killed tldr install left immutable (chflags uchg,

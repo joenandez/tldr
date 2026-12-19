@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:handshake-result",
+  "title": "protocol.handshake result",
+  "description": "The result object of a successful protocol.handshake response. The capability list travels beside it, as a top-level capabilities member of the response envelope.",
+  "type": "object",
+  "required": ["scope", "app_id", "protocol_version", "state_schema_version"],
+  "properties": {
+    "scope": { "enum": ["agent", "admin"] },
+    "app_id": { "type": ["string", "null"], "pattern": "^app_[0-9a-f]{32}$" },
+    "permissions": {
+      "description": "Present for scope \"agent\" only.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "permission",
+          "allowed_authorities",
+          "allowed_runtime_types"
+        ],
+        "properties": {
+          "permission": { "type": "string", "minLength": 1 },
+          "allowed_authorities": {
+            "type": ["array", "null"],
+            "items": { "type": "string" }
+          },
+          "allowed_runtime_types": {
+            "type": ["array", "null"],
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "protocol_version": {
+      "description": "The daemon's own protocol version.",
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+$"
+    },
+    "state_schema_version": { "type": "integer", "minimum": 1 },
+    "pending_reply_guard": {
+      "description": "Optional. Present only when the caller sent the optional wait context.",
+      "type": ["object", "null"]
+    }
+  }
+}

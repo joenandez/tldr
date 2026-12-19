@@ -26,6 +26,8 @@ export function createTightbeamChannel({
   command,
   commandPrefix,
   home = resolve(helmHome()),
+  request,
+  requestTimeoutMs,
 } = {}) {
   const store = defaultIdentityStore(home);
   const readIdentity = loadIdentity ?? (() => store.load());
@@ -315,6 +317,9 @@ export function createTightbeamChannel({
     principalRef: PRINCIPAL_REF,
     endpointSession: ENDPOINT_SESSION,
     reportedCapabilities: () => reportedCapabilities,
+    // The delivery ops run in process; undefined `request` takes the channel's own default.
+    request,
+    requestTimeoutMs,
   });
   const publishInboundEmail = createTightbeamInboundPublisher({
     execute,

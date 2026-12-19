@@ -6,6 +6,7 @@
 
 import { TightbeamError } from '../../protocol/envelope.mjs';
 import { withTransaction } from '../db.mjs';
+import { loadPermissions } from './handshake.mjs';
 
 // The names in docs/security-model.md "Permission catalog" (host_sessions is the one row with no plan phrase).
 const KNOWN_PERMISSIONS = new Set([
@@ -93,6 +94,13 @@ export const applicationPermissionsSetOp = {
           createdAt,
         );
       }
+    });
+    // After COMMIT: endpoint pushes follow the stored grant, as endpoint.list does per request.
+    const endpointGrant = loadPermissions(context.db, appId).get('register_endpoints') ?? null;
+    context.eventBus?.refreshEndpointSubscribersForApp(appId, {
+      grant: endpointGrant,
+      logger: context.logger,
+      reason: 'permissions_set',
     });
 
     return { result: { app_id: appId, permissions: grants } };

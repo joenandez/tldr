@@ -4,7 +4,12 @@
 // requester. While the user ack is still pending the update is the ack.
 
 import { ackPending } from "./agent_reply_flow.mjs";
-import { runWorkCommand, workChain } from "./agent_commands.mjs";
+import {
+  AgentCommandError,
+  runWorkCommand,
+  workChain,
+} from "./agent_commands.mjs";
+import { quietLabel } from "./agent_budget.mjs";
 import { parseWaitTimeout } from "./agent_wait.mjs";
 import { recordAckGateReplied } from "./agent_wait_notice.mjs";
 
@@ -35,18 +40,27 @@ export function parseWakeAt(value, now = Date.now()) {
 export async function delegateAt({ client, session, runOnce }, command) {
   const chain = await workChain(client, command.workId);
   const acking = ackPending(chain);
+  if (acking && command.verb === "park" && command.bodyDefaulted)
+    throw new AgentCommandError(
+      "usage_error",
+      'this park is your first message to the user, so it is the ack: add --body "<what you will do and when>"',
+    );
   const parked = acking
-    ? await runOnce(client, session, { ...command, command: "ack" }) // the ack marks chain.ack_message_id replied
+    ? await runOnce(client, session, {
+        ...command,
+        command: "ack",
+        ackFor: command.command,
+      }) // the ack marks chain.ack_message_id replied
     : await runWorkCommand(client, session, command, chain, "update");
   if (!acking)
     recordAckGateReplied(session, [chain.user_origin_message_id], {
       conversationId: chain.conversation_id,
       received: command.ackGateReceived,
     });
-  // A user requester's channel delivery replaces this label (deliveryConfirmation).
-  return {
+  // A user requester's channel delivery replaces this label (deliveryConfirmation); after the ack a park is silent (ac-9akau).
+  return quietLabel(command, chain, {
     ...parked,
     wake_at: command.wakeAt,
     confirmation: `Request parked until ${command.wakeAt}; message queued to the requester`,
-  };
+  });
 }

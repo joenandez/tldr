@@ -5,6 +5,7 @@ import {
   runInboxPollChild,
   runOutboundDrainChild,
 } from "./daemon_child_commands.mjs";
+import { emailPollGate } from "./daemon_channel_lease.mjs";
 import { getHelmHome } from "./helm_home.mjs";
 import { resolveTldrAgentScope } from "./store.mjs";
 
@@ -77,6 +78,7 @@ export async function runInboxPollChildPhase({
   runInboxPoll = runInboxPollChild,
   pollOnly,
   readTldrAgentPollConfig,
+  lease = {}, // { stateRoot, now, log }: test seam for the relay state dir and clock
 }) {
   const target = resolveInboxTarget({
     scopes,
@@ -89,6 +91,9 @@ export async function runInboxPollChildPhase({
   });
   if (target.skip) return target.skip;
   const { targetScope, inboxId } = target;
+  // Strict only once the connector has seen a lease; otherwise always allowed.
+  const gate = emailPollGate(inboxId, lease);
+  if (!gate.allowed) return { action: "skipped", reason: "lease_elsewhere" };
   const decision = inboxPollScheduler.nextDecision(inboxId);
   if (!decision.shouldPoll && decision.reason === "poll_skipped_in_flight") {
     emitInboxPollSchedulerSkip({
@@ -119,6 +124,7 @@ export async function runInboxPollChildPhase({
     inboxPollScheduler,
     appendActivityEvent,
     runInboxPoll,
+    leaseDeadlineMs: gate.deadlineMs,
   });
 }
 
@@ -133,6 +139,7 @@ async function runScheduledPoll({
   inboxPollScheduler,
   appendActivityEvent,
   runInboxPoll,
+  leaseDeadlineMs,
 }) {
   const startedAt = Date.now();
   const started = inboxPollScheduler.recordPollStarted(inboxId, {
@@ -147,6 +154,7 @@ async function runScheduledPoll({
       signal,
       dispatchCaptured: true,
       timeoutMs: childTimeoutMs,
+      leaseDeadlineMs,
     });
     if (!child.ok) {
       // A tick can fail after inbound mail was already polled (an outbound
@@ -165,6 +173,8 @@ async function runScheduledPoll({
       });
     }
     const data = child.data || {};
+    if (data.skipped === "lease_expired")
+      return { action: "skipped", reason: "lease_expired" };
     // pollChannel nests the inbound counts beside the outbound result.
     const inbound = data.inbound || {};
     const candidateFound =

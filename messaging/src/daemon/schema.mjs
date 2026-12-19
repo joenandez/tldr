@@ -89,6 +89,7 @@
 import { applyMigrations, listAppliedMigrations } from './migrations.mjs';
 import { reconcileTachyonArmingFromAudit } from './tachyon_arming.mjs';
 import { applyScheduledWakesMigration } from './scheduled_wakes.mjs';
+import { FEATURE_MIGRATIONS } from './feature_migrations.mjs';
 import { applyFailureCauseMigration } from './failure_cause_migration.mjs';
 import { ensureHolderStallIndexes, ensureLimitRefusedColumn, ensurePerformanceIndexes, ensureThreadOwners } from './performance_indexes.mjs';
 
@@ -1596,6 +1597,7 @@ export const MIGRATIONS = [
   { schemaVersion: 30, apply: applyScheduledWakesMigration }, // scheduled_wakes plus the upgrade-time cutoff (this row's applied_at); see scheduled_wakes.mjs.
   { schemaVersion: 31, apply: (db) => db.exec('ALTER TABLE deliveries ADD COLUMN brief_launch_token TEXT') }, // ac-kf9rt: the launch whose stdin brief showed the body; its busy mark receipts it
   { schemaVersion: 32, apply: applyFailureCauseMigration }, // ac-jfv.239: deliveries.failure_cause, a failed copy's durable cause (claims are not exported)
+  ...FEATURE_MIGRATIONS, // 33 and later live in feature_migrations.mjs so this ratchet-only file stops growing
 ];
 
 /**

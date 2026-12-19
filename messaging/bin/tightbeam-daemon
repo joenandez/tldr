@@ -5,14 +5,17 @@
 // shutdown; nonzero with a clear stderr message on a lock conflict or any
 // other startup failure.
 
+import '../src/protocol/login_path_init.mjs';
 import { startDaemon, attachProcessLifecycle } from '../src/daemon/daemon.mjs';
 import { resolveStateRoot } from '../src/daemon/state_root.mjs';
+import { startWithTakeover } from '../src/daemon/unit_lock_takeover.mjs';
 import { DAEMON_VERSION, PROTOCOL_VERSION } from '../src/protocol/envelope.mjs';
 
 function parseArgs(argv) {
   let stateRoot;
   let version = false;
   let json = false;
+  let supervised = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--state-root') {
@@ -24,13 +27,16 @@ function parseArgs(argv) {
       version = true;
     } else if (arg === '--json') {
       json = true;
+    } else if (arg === '--supervised') {
+      // Only tldr-tightbeam.service's ExecStart passes this: it may replace a proven lock holder.
+      supervised = true;
     }
   }
-  return { stateRoot, version, json };
+  return { stateRoot, version, json, supervised };
 }
 
 async function main() {
-  const { stateRoot: cliStateRoot, version, json } = parseArgs(process.argv.slice(2));
+  const { stateRoot: cliStateRoot, version, json, supervised } = parseArgs(process.argv.slice(2));
   if (version) {
     const report = { daemon_version: DAEMON_VERSION, protocol_version: PROTOCOL_VERSION };
     if (json) process.stdout.write(JSON.stringify(report) + '\n');
@@ -41,7 +47,7 @@ async function main() {
 
   let daemon;
   try {
-    daemon = await startDaemon({ stateRoot });
+    daemon = await startWithTakeover(startDaemon, stateRoot, { supervised });
   } catch (err) {
     if (err.code === 'DAEMON_LOCK_HELD') {
       process.stderr.write(`tightbeam-daemon: ${err.message}\n`);

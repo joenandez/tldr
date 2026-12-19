@@ -6,14 +6,17 @@ import { tightbeamStateRootFor } from "./store.mjs";
 const POLL_MS = 1000;
 export const FALLBACK_MS = 30_000;
 
-// Written by the Tightbeam daemon on every user-route delivery insert (ac-jfv.74.1); we poll its mtime.
+// Written by the Tightbeam daemon on every user-route delivery insert (ac-jfv.74.1); we poll its stat key.
 export const urgentWatermarkPath = (stateRoot = tightbeamStateRootFor()) =>
   userRouteSignalPath(stateRoot);
 
-// An fs stat, no daemon request. null: no file yet, which is not a move.
-export const mtimeOf = (path) => {
+// An fs stat, no daemon request: a key that changes on every write, whatever the timestamp
+// granularity (a coarse mtime repeats; an append grows the size; a replacing write, see
+// user_route_signal.mjs, gets a new inode). null: no file yet, which is not a move.
+export const watermarkKeyOf = (path) => {
   try {
-    return statSync(path).mtimeMs;
+    const { mtimeMs, size, ino } = statSync(path);
+    return `${mtimeMs}:${size}:${ino}`;
   } catch {
     return null;
   }
@@ -40,7 +43,7 @@ function wakeReason({ moved, probeAt, sinceTickMs, nowMs, fallbackMs }) {
 
 // One poll: stat the watermark, and tick when it moved, a probe is due, or the fallback period passed.
 async function pollOnce(state, { tick, watermarkPath, fallbackMs, now }) {
-  const current = mtimeOf(watermarkPath);
+  const current = watermarkKeyOf(watermarkPath);
   const reason = wakeReason({
     moved: current !== null && current !== state.seen,
     probeAt: state.probeAt,
@@ -80,7 +83,7 @@ export function createWatermarkWakeLane({
 }) {
   return async () => {
     const state = {
-      seen: mtimeOf(watermarkPath),
+      seen: watermarkKeyOf(watermarkPath),
       lastTickAt: -Infinity,
       probeAt: Infinity,
     };

@@ -1,18 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, readFileSync } from "node:fs";
 import { isSameProcessAlive } from "./process_liveness.mjs";
-import { buildSubspaceProviderLaunch } from "./subspace_memory_provider.mjs";
 import {
-  buildMemoryContext,
-  buildSubspaceMemoryLaunch,
-} from "./subspace_memory_launch.mjs";
-
-export { buildMemoryContext };
+  refineMemoryAfterRun,
+  selectMemoryProvider,
+} from "./memory_provider.mjs";
 
 const VALID_MEMORY_MODES = new Set(["read+write", "off"]);
-const WRAPPER_UNAVAILABLE_RE =
-  /\[helm-job-memory-wrapper\] grove env unavailable \(([^)]+)\)/;
-const WRAPPER_PREFLIGHT_EXIT = 86;
 
 function nowIso() {
   return new Date().toISOString();
@@ -30,61 +23,6 @@ export function normalizeMemoryMode(mode, fallback = null) {
   if (typeof mode !== "string") return fallback;
   const normalized = mode.trim().toLowerCase();
   return isValidMemoryMode(normalized) ? normalized : fallback;
-}
-
-export function scrubSubspaceMemoryEnv(env = {}) {
-  const next = {};
-  for (const [key, value] of Object.entries(env || {})) {
-    if (key.startsWith("GROVE_")) continue;
-    if (key.startsWith("SUBSPACE_")) continue;
-    if (key === "HELM_MEMORY_CONTEXT" || key === "HELM_MEMORY_MODE") continue;
-    next[key] = value;
-  }
-  return next;
-}
-
-export function isExecutableFile(path) {
-  if (typeof path !== "string" || !path) return false;
-  try {
-    accessSync(path, constants.X_OK);
-    let head = "";
-    try {
-      head = readFileSync(path, { encoding: "utf8", flag: "r" }).slice(0, 256);
-    } catch {
-      return true;
-    }
-    if (head.startsWith("#!")) {
-      const interpreter = head
-        .slice(2)
-        .split(/\r?\n/, 1)[0]
-        .trim()
-        .split(/\s+/, 1)[0];
-      if (interpreter.startsWith("/")) accessSync(interpreter, constants.X_OK);
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function memoryEvidence({
-  requestedMode = "read+write",
-  effectiveMode = "off",
-  reason = "no_provider",
-  cwd = null,
-  workspace = null,
-  notes = [],
-} = {}) {
-  return {
-    requested_mode: requestedMode,
-    effective_mode: effectiveMode,
-    reason,
-    workspace,
-    read: effectiveMode === "read+write",
-    write: effectiveMode === "read+write",
-    context_cwd: cwd,
-    notes,
-  };
 }
 
 export function resolveMemoryRequest({
@@ -109,59 +47,13 @@ export function resolveMemoryRequest({
   return { mode: "read+write", source: "default", warnings };
 }
 
-export function reasonFromWrapperUnavailable(rawReason) {
-  const reason = String(rawReason || "");
-  if (reason === "cwd_not_in_grove_db") return "cwd_unmappable";
-  if (reason === "grove_db_not_found") return "no_provider";
-  if (reason.includes("not_entitled") || reason.includes("not_enabled")) {
-    return "not_entitled";
-  }
-  return "provider_error";
-}
-
-export function wrapperDelegatesCommand({
-  wrapperPath,
-  cwd,
-  env = {},
-  requestedMode = "read+write",
-} = {}) {
-  if (!isExecutableFile(wrapperPath)) return false;
-  const { wrapperEnv } = buildSubspaceProviderLaunch(
-    env,
-    scrubSubspaceMemoryEnv,
-  );
-  const launch = buildSubspaceMemoryLaunch({
-    command: process.execPath,
-    args: ["-e", `process.exit(${WRAPPER_PREFLIGHT_EXIT})`],
-    env: wrapperEnv,
-    cwd,
-    requestedMode,
-  });
-  const result = spawnSync(wrapperPath, launch.args, {
-    cwd,
-    env: launch.env,
-    encoding: "utf8",
-    timeout: 10_000,
-  });
-  return !result.error && result.status === WRAPPER_PREFLIGHT_EXIT;
-}
-
 export function deriveMemoryAfterRun(memory, stderr = "") {
   if (!memory || memory.effective_mode !== "read+write") return memory || null;
-  const match = String(stderr || "").match(WRAPPER_UNAVAILABLE_RE);
-  if (!match) return memory;
-  const reason = reasonFromWrapperUnavailable(match[1]);
-  return {
-    ...memory,
-    effective_mode: "off",
-    reason,
-    workspace: null,
-    read: false,
-    write: false,
-    notes: [...(memory.notes || []), `wrapper:${match[1]}`],
-  };
+  return refineMemoryAfterRun(memory, stderr);
 }
 
+// Plans how a job's command launches under job memory. The selected MemoryProvider
+// decides; with no integration present the command runs directly and silently.
 export function planMemoryLaunch({
   command,
   args = [],
@@ -171,91 +63,11 @@ export function planMemoryLaunch({
   wrapperPath = undefined,
 } = {}) {
   const requested = normalizeMemoryMode(requestedMode, "read+write");
-  const provider = buildSubspaceProviderLaunch(
+  return selectMemoryProvider({
     env,
-    scrubSubspaceMemoryEnv,
-    wrapperPath,
-  );
-  if (requested === "off") {
-    return {
-      command,
-      args,
-      env: provider.cleanEnv,
-      memory: memoryEvidence({
-        requestedMode: requested,
-        effectiveMode: "off",
-        reason: "operator_off",
-        cwd,
-      }),
-    };
-  }
-
-  const { home, reason, candidates } = provider.selection;
-  process.stderr.write(
-    `${JSON.stringify({
-      event: "subspace_home_selected",
-      params: { home, reason, candidates },
-    })}\n`,
-  );
-
-  const resolvedWrapper =
-    typeof provider.wrapper === "string" && isExecutableFile(provider.wrapper)
-      ? provider.wrapper
-      : null;
-  if (!resolvedWrapper) {
-    return {
-      command,
-      args,
-      env: provider.directEnv,
-      memory: memoryEvidence({
-        requestedMode: requested,
-        effectiveMode: "off",
-        reason: "no_provider",
-        cwd,
-      }),
-    };
-  }
-
-  if (
-    !wrapperDelegatesCommand({
-      wrapperPath: resolvedWrapper,
-      cwd,
-      env: provider.wrapperEnv,
-      requestedMode: requested,
-    })
-  ) {
-    return {
-      command,
-      args,
-      env: provider.directEnv,
-      memory: memoryEvidence({
-        requestedMode: requested,
-        effectiveMode: "off",
-        reason: "provider_error",
-        cwd,
-        notes: ["wrapper_preflight_failed"],
-      }),
-    };
-  }
-
-  const launch = buildSubspaceMemoryLaunch({
-    command,
-    args,
-    env: provider.wrapperEnv,
-    cwd,
     requestedMode: requested,
-  });
-  return {
-    command: resolvedWrapper,
-    args: launch.args,
-    env: launch.env,
-    memory: memoryEvidence({
-      requestedMode: requested,
-      effectiveMode: "read+write",
-      reason: "ok",
-      cwd,
-    }),
-  };
+    wrapperPath,
+  }).plan({ command, args, cwd, env, requestedMode: requested, wrapperPath });
 }
 
 // Opportunity #9: tree snapshot with per-PID start times, so post-kill

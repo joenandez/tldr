@@ -19,6 +19,38 @@ const LEDGER_COMPACT_BYTES = 32 * 1024;
 // Compaction keeps shown rows within half the trigger, so the next rewrite is a full half-trigger of appends away.
 const LEDGER_KEEP_BYTES = LEDGER_COMPACT_BYTES / 2;
 
+// The daemon trims past 64 KiB, so a tail this size holds every live notice.
+export const NOTICE_TAIL_BYTES = 64 * 1024;
+
+/** Complete JSON lines of the file's last NOTICE_TAIL_BYTES; a torn last line waits for the next read. */
+export function readNoticeTail(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, "r");
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+  try {
+    const { size } = fs.fstatSync(fd);
+    const start = Math.max(0, size - NOTICE_TAIL_BYTES);
+    const buffer = Buffer.alloc(size - start);
+    const read = fs.readSync(fd, buffer, 0, buffer.length, start);
+    const lines = buffer.subarray(0, read).toString("utf8").split("\n");
+    lines.pop(); // "" after the last newline, or a torn line still being written
+    if (start > 0) lines.shift(); // a line cut by the tail's start
+    return lines.flatMap((line) => {
+      try {
+        return [JSON.parse(line)];
+      } catch {
+        return [];
+      }
+    });
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function readLedger(paths) {
   const latest = new Map();
   let raw = "";
@@ -56,15 +88,54 @@ function appendLedger(paths, row) {
   compactLedger(paths);
 }
 
-// Rewrites the ledger keeping live claims and the newest shown rows within LEDGER_KEEP_BYTES.
+// The notice keys the hook can still read: their shown rows must outlive compaction,
+// or the notice is shown again (ac-jfv.255). Bounded by the notice file's cap.
+function liveNoticeKeys(paths) {
+  if (!paths.notices) return new Set();
+  try {
+    return new Set(
+      readNoticeTail(paths.notices).map((n) =>
+        noticeKey(n.message_id, n.attempt),
+      ),
+    );
+  } catch {
+    return null; // unreadable now, maybe readable later: keep every row rather than guess
+  }
+}
+
+// Compaction drops a shown row only once its line has left the tail, and a trimmed line never
+// returns: a claimed notice still in the tail after its claim cannot have lost its shown row
+// before it. A claim whose line is gone may be a notice shown, trimmed and compacted away while
+// its reader paused (ac-jfv.255): release it, unconsumed; the drain owns lines outside the tail.
+// An unreadable tail releases every claim for a later boundary.
+export function keepClaimsInTail(paths, claimed) {
+  if (claimed.length === 0) return claimed;
+  const live = liveNoticeKeys(paths) ?? new Set();
+  return claimed.filter((n) => {
+    const key = noticeKey(n.message_id, n.attempt);
+    if (live.has(key)) return true;
+    withScratchLock(paths, () => releaseRow(paths, key));
+    return false;
+  });
+}
+
+// Rewrites the ledger keeping live claims, shown rows of notices still in the file, and the newest other shown rows within LEDGER_KEEP_BYTES.
 function compactLedger(paths) {
-  let budget = LEDGER_KEEP_BYTES;
-  const kept = [...readLedger(paths).values()]
-    .filter((r) => r.state !== "released")
+  const live = liveNoticeKeys(paths);
+  if (live === null) return; // the next append past the trigger tries again
+  const rows = [...readLedger(paths).values()].filter(
+    (r) => r.state !== "released",
+  );
+  const size = (r) => JSON.stringify(r).length + 1;
+  // Live rows are kept outright but spend the budget first, so the rewrite stays near the keep size, not keep + live.
+  let budget = rows
+    .filter((r) => live.has(r.id))
+    .reduce((left, r) => left - size(r), LEDGER_KEEP_BYTES);
+  const kept = rows
     .reverse()
     .filter(
       (r) =>
-        r.state === "claimed" || (budget -= JSON.stringify(r).length + 1) >= 0,
+        r.state === "claimed" || live.has(r.id) || (budget -= size(r)) >= 0,
     )
     .reverse()
     .map((r) => `${JSON.stringify(r)}\n`);

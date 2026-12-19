@@ -44,11 +44,47 @@ export function lastSuccessOf(scope, job) {
     (e) => e.kind === "completed" && e.status === "success" && e.session_id,
   );
   if (!done) return null;
-  // `completed` events carry no runtime. Never pin a guessed one: a wrong
-  // session/runtime pair is an identity the messaging layer never saw.
-  const runtime = providerOf(job) ?? job.state?.held?.provider ?? null;
+  // Never pin a guessed runtime: a wrong session/runtime pair is an identity the messaging layer never saw.
+  // The runtime that ran is the completed event's `agent`; an older event without one falls back to the stored
+  // provider (a followed Academy job's stored runtime may be stale, so only new events are exact).
+  const runtime =
+    done.payload?.agent ?? providerOf(job) ?? job.state?.held?.provider ?? null;
   if (!runtime) return null;
   return { session_id: done.session_id, runtime, at: done.ts };
+}
+
+const holdKeyOf = (job) =>
+  job.state?.held && `${job.state.held.provider}:${job.state.held.reason}`;
+
+// The sender for `key`: a held job's latest success, else that agent's (scope's) other jobs'. Only called to send;
+// history is read for the other jobs only when no held job has a session.
+function senderFor(loaded, key) {
+  const agents = loaded.filter(({ jobs }) =>
+    jobs.some((j) => holdKeyOf(j) === key),
+  );
+  const successes = (held) =>
+    agents.flatMap(({ scope, jobs }) =>
+      jobs
+        .filter((j) => (holdKeyOf(j) === key) === held)
+        .map((j) => ({ last_success: lastSuccessOf(scope, j) })),
+    );
+  return (
+    pickNoticeSender(successes(true)) ?? pickNoticeSender(successes(false))
+  );
+}
+
+const jobKey = (scope, job) => `${scope.scope_id}:${job.id}`;
+
+// "<scope_id>:<job_id>" -> latest successful run (ms): a held job's success after its episode began ends the limit.
+function latestSuccesses(loaded) {
+  const latest = {};
+  for (const { scope, jobs } of loaded)
+    for (const job of jobs) {
+      const at = Date.parse(job.state?.last_run_at);
+      if (job.state?.last_status === "success" && at > 0)
+        latest[jobKey(scope, job)] = at;
+    }
+  return latest;
 }
 
 /** One pass over all scopes. `deps` and `now` are injectable for tests. */
@@ -73,7 +109,11 @@ export async function runHeldReleaseTick({
   const released = await releaseDue(loaded, now, d);
   loaded = loadHolds(scopes, log);
   const holds = loaded.flatMap((l) =>
-    l.holds.map((j) => ({ ...j.state.held, scope_id: l.scope.scope_id })),
+    l.holds.map((j) => ({
+      ...j.state.held,
+      scope_id: l.scope.scope_id,
+      job_key: jobKey(l.scope, j),
+    })),
   );
   const read = new Set(loaded.map((l) => l.scope.scope_id));
   const notices = await syncNoticeEpisodes({
@@ -87,18 +127,8 @@ export async function runHeldReleaseTick({
       d.send(notice, {
         log: ({ event, status, ...fields }) => log(event, status, fields),
       }),
-    pickSender: () =>
-      pickNoticeSender(
-        loaded.flatMap(({ scope, jobs }) =>
-          jobs
-            .filter((j) => j.state?.held || j.tags?.includes("coordinator"))
-            .map((j) => ({
-              tags: j.tags,
-              held: Boolean(j.state?.held),
-              last_success: lastSuccessOf(scope, j),
-            })),
-        ),
-      ),
+    successes: latestSuccesses(loaded),
+    pickSender: (key) => senderFor(loaded, key),
   });
   const counts = {
     held: holds.length,

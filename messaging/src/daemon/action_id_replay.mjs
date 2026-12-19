@@ -15,6 +15,8 @@ import {
 } from "./lifecycle_transition.mjs";
 import { requirePrincipal, resolveSendBranch } from "./ops/message_shared.mjs";
 
+export { sendOnce } from "./send_once.mjs";
+
 /** The idempotency key for a request: its action-id key, or the caller's own. */
 export function commitIdempotencyKey(
   db,
@@ -164,6 +166,9 @@ export const messageActionReplayOp = {
       completion_mode: declared.completion_mode,
       sender_endpoint_id: declared.sender_endpoint_id,
       process_generation: declared.process_generation,
+      ...(declared.parent_work_id === undefined
+        ? {}
+        : { parent_work_id: declared.parent_work_id }), // a replay under another parent is flagged
     };
     const request = {
       action_id: text("action_id"),

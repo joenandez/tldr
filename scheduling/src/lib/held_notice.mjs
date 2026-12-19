@@ -10,7 +10,7 @@ import { writeJsonAtomic } from "./durable_file_io.mjs";
 const DEFAULT_BIN = fileURLToPath(
   new URL("../../../bin/tldr-agents", import.meta.url),
 );
-const PROVIDER_NAMES = { claude: "Claude", codex: "Codex" };
+const PROVIDER_NAMES = { claude: "Claude", codex: "Codex", unknown: "Academy" };
 // Ambient ids would outrank the pinned one in resolveAgentIdentity's chain.
 const AMBIENT_SESSION_VARS = [
   "CLAUDE_SESSION_ID",
@@ -58,7 +58,10 @@ export function heldNoticeCopy({
 }) {
   const name = PROVIDER_NAMES[provider] ?? provider;
   const waiting = plural(count);
-  if (reason === "provider_outage") {
+  if (
+    reason === "provider_outage" ||
+    reason === "academy_directory_unavailable"
+  ) {
     return {
       subject: `${name} is not responding`,
       body: `${name} isn't responding. ${waiting} waiting and will retry until ${clock(until, now)}. If it's back sooner, tell me and I'll resume them now.`,
@@ -78,20 +81,15 @@ export function heldNoticeCopy({
   };
 }
 
-// Entries: {tags, held, last_success: {session_id, runtime, at}|null}, one per
-// job across scopes. Coordinator's latest success wins, else any held job's.
-export function pickNoticeSender(jobsAcrossScopes) {
-  const latest = (jobs) =>
-    jobs
-      .filter((job) => job.last_success?.session_id)
+// Entries: {last_success: {session_id, runtime, at}|null}. The latest success wins; null when none has a session.
+// The caller passes only the held agent's jobs (ac-jfv.330): no tag decides the sender.
+export function pickNoticeSender(entries) {
+  const picked =
+    entries
+      .filter((e) => e.last_success?.session_id)
       .sort((a, b) =>
         String(b.last_success.at).localeCompare(a.last_success.at),
       )[0]?.last_success ?? null;
-  const coordinator = latest(
-    jobsAcrossScopes.filter((job) => job.tags?.includes("coordinator")),
-  );
-  const picked =
-    coordinator ?? latest(jobsAcrossScopes.filter((job) => job.held));
   return picked
     ? { session_id: picked.session_id, runtime: picked.runtime }
     : null;

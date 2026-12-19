@@ -8,6 +8,7 @@
  * helm-tasks can import it and drop its local copy — preventing two
  * divergent definitions from drifting apart.
  */
+import { parseNextWorkCheckFlag } from "./next_work_check.mjs";
 import { parseEvery } from "./schedule_eval.mjs";
 
 /**
@@ -37,6 +38,7 @@ export function nowDate() {
  *   --jitter-sec <n>
  *   --no-network-check
  *   --network-host <host>
+ *   --next-work-check-json <json|null>  (null or empty clears the check)
  *
  * Returns a schedule object when at least one schedule flag is present,
  * or null when no schedule flags were provided.
@@ -80,6 +82,11 @@ export function buildScheduleFromFlags(flags) {
     schedule.overlap_policy = flags["overlap-policy"];
   if (flags["jitter-sec"] !== undefined)
     schedule.jitter_sec = Number(flags["jitter-sec"]);
+
+  if (flags["next-work-check-json"] !== undefined)
+    schedule.next_work_check = parseNextWorkCheckFlag(
+      flags["next-work-check-json"],
+    );
 
   if (flags["no-network-check"]) {
     schedule.preconditions = {

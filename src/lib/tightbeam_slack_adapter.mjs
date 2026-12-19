@@ -22,6 +22,7 @@ import {
   writeBackoff,
   hasLeaseFields,
   messageText,
+  slackText,
   timed,
   validClaim,
 } from "./slack_delivery_claim.mjs";
@@ -91,7 +92,6 @@ async function recreateChannel(ctx, message, { lost, reason }) {
 }
 
 async function sendWithRecovery(ctx, message, target) {
-  const text = messageText(message);
   // Not awaited by postInParts: the receipt must not wait on Slack. clearWorking marks
   // the row terminal before its first await; the sweep re-clears if this is cut short.
   const onRoot = (root) =>
@@ -105,8 +105,7 @@ async function sendWithRecovery(ctx, message, target) {
     );
   const sending = { ...ctx, onRoot };
   try {
-    // A reply into an existing thread already sits under its subject.
-    const sent = (target.note ?? "") + (target.threadTs ? message.body : text);
+    const sent = (target.note ?? "") + slackText(message, target.threadTs);
     const posted = await postInParts(sending, target, sent);
     return { target, posted };
   } catch (error) {
@@ -123,7 +122,7 @@ async function sendWithRecovery(ctx, message, target) {
     noteOutboundAttempt(ctx.home, ctx.deliveryId, fresh);
     return {
       target: fresh,
-      posted: await postInParts(sending, fresh, note + text),
+      posted: await postInParts(sending, fresh, note + messageText(message)),
     };
   }
 }

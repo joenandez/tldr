@@ -18,7 +18,7 @@
 import { TightbeamError } from '../../protocol/envelope.mjs';
 import { requireActingEndpoint } from '../lifecycle_transition.mjs';
 import { chainNodes, chainWatches, conversationSubject, deriveChainLabel, isHostedLaunchFailure, launchFailureFor, sessionHandles } from './lifecycle_view.mjs';
-import { offerRecipientEndpointIds, replacementDeliveryFor } from './message_shared.mjs';
+import { offerAnswerableBy, replacementDeliveryFor } from './message_shared.mjs';
 import { holderNoteVisibleSql } from './reserved_notice.mjs';
 import { deliveryStepFor } from '../../protocol/delivery_step.mjs';
 import { skippedDeliverySql } from './claims_shared.mjs';
@@ -279,8 +279,7 @@ function callerActsOn(db, leaf, caller) {
 // answer. An offer with no exact recipient keeps principal semantics.
 function offerAddressedToCaller(db, node, caller) {
   if (node.accountable_principal_id !== caller.principalId) return false;
-  const answerers = offerRecipientEndpointIds(db, node.id);
-  if (answerers === null || answerers.includes(caller.endpointId)) return true;
+  if (offerAnswerableBy(db, node.id, caller.endpointId)) return true;
   caller.logger?.debug?.({
     event: 'thread_offer_withheld',
     params: { delegation_id: node.id, endpoint_id: caller.endpointId },

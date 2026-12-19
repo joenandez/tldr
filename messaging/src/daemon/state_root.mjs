@@ -4,6 +4,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { defaultReaders, lockHolderLive, lockIdentity } from '../protocol/daemon_identity.mjs';
+import { ABANDONED_LOCK_GRACE_MS, lockHeldError, linkLock, replaceIfUnchanged, sameLock, sleepSync, snapshotLock } from './lock_file.mjs';
 import { assertStateRootCreatable, resolveStateRoot as resolveConfiguredStateRoot } from '../protocol/state_root_location.mjs';
 
 // TIGHTBEAM_STATE_ROOT, else ~/.tldr-agents/tightbeam (Phase E). The daemon's
@@ -45,90 +47,89 @@ export function ensureStateRoot(root) {
   return statePaths(root);
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    // EPERM means the process exists but is owned by another user: treat
-    // as alive (fail closed) rather than assume it is safe to reclaim.
-    return err.code === 'EPERM';
-  }
-}
+const RECHECK_MS = 50;
+const MAX_ATTEMPTS = 8;
 
-function readLockFile(lockPath) {
-  try {
-    return JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function writeLockFile(fd) {
-  const contents = JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() });
-  fs.writeSync(fd, contents);
-}
-
-function createLockFile(lockPath) {
-  const fd = fs.openSync(lockPath, 'wx', 0o600);
-  writeLockFile(fd);
-  fs.closeSync(fd);
-}
+// Lock paths this process holds, shared by every copy of this module: a second acquire here is a live holder.
+const held = (globalThis[Symbol.for('tightbeam.heldDaemonLocks')] ??= new Set());
 
 /**
- * F7: `fs.rmSync` + `fs.openSync(path, 'wx')` (the stale-lock reclaim
- * path, below) is two separate syscalls, not one atomic operation — a
- * second daemon racing the same reclaim window could recreate the lock
- * file between our `rm` and our `open`. Read the lock file back
- * immediately after creating it and verify it records THIS process's pid;
- * abort (fail closed) if it does not, rather than proceed believing we
- * hold a lock we may not actually hold alone.
+ * F7: after taking our lock, read it back and verify it records THIS process's pid; abort (fail closed) if
+ * it does not, rather than proceed believing we hold a lock we may not hold alone.
  */
 function verifyOwnLock(lockPath) {
-  const recorded = readLockFile(lockPath);
+  const recorded = snapshotLock(lockPath)?.lock;
   if (!recorded || recorded.pid !== process.pid) {
-    const error = new Error(
+    throw lockHeldError(
       `lock file at "${lockPath}" no longer records this process after reclaim; another daemon may have won the race — refusing to proceed`,
+      recorded && recorded.pid,
     );
-    error.code = 'DAEMON_LOCK_HELD';
-    error.pid = recorded && recorded.pid;
-    throw error;
   }
+}
+
+// One key per real root, so a symlinked alias cannot start a second daemon in this process.
+function realLockKey(lockPath) {
+  try {
+    return path.join(fs.realpathSync(path.dirname(lockPath)), path.basename(lockPath));
+  } catch {
+    return path.resolve(lockPath);
+  }
+}
+
+// 'live' | 'stale' | 'changed' (the file moved while judging: look again).
+function judge(seen, { lockPath, root, readers, settle }) {
+  // Own pid with no lock held here is left by an earlier run that had this pid; a live holder in this process is `held`.
+  if (seen.lock) return seen.lock.pid === process.pid || !lockHolderLive(seen.lock, root, readers) ? 'stale' : 'live';
+  // abs: a future mtime (clock stepped back) is not a write in progress.
+  if (Math.abs(Date.now() - seen.mtimeMs) < ABANDONED_LOCK_GRACE_MS) return 'live';
+  settle();
+  return sameLock(seen, snapshotLock(lockPath)) ? 'stale' : 'changed';
+}
+
+function refusal(root, seen) {
+  return lockHeldError(
+    seen.lock
+      ? `another tightbeam-daemon is already running for state root "${root}" (pid ${seen.lock.pid})`
+      : `daemon.lock for state root "${root}" is unreadable and too new to call abandoned; refusing to proceed`,
+    seen.lock?.pid,
+  );
+}
+
+// One look at an existing lock: true when we replaced it, false to look again, throws when it is live.
+function reclaim(ctx, content) {
+  const seen = snapshotLock(ctx.lockPath);
+  if (!seen) return false; // vanished since the create
+  const verdict = judge(seen, ctx);
+  if (verdict === 'live') throw refusal(ctx.root, seen);
+  return verdict === 'stale' && replaceIfUnchanged(ctx.lockPath, seen, content);
 }
 
 /**
- * Acquires the exclusive per-state-root daemon lock (the architecture contract
- * §3). A live pid already holding the lock fails closed; a dead pid's
- * stale lock is reclaimable. Returns { lockPath, release() }.
+ * Acquires the exclusive per-state-root daemon lock (the architecture contract §3). The lock is replaced only when
+ * its holder is proven not a live daemon for this root: a dead pid, a reused pid, a foreign boot, a pid left by
+ * an earlier run of this process, or a lock file nobody finished writing. Anything unknown is live. A lock held by
+ * this process is live. Returns { lockPath, release() }. `readers` injects the platform pid readers.
  */
-export function acquireDaemonLock(root) {
-  const { lock: lockPath } = statePaths(root);
+export function acquireDaemonLock(root, { readers = defaultReaders, settle = () => sleepSync(RECHECK_MS) } = {}) {
+  const ctx = { lockPath: statePaths(root).lock, root, readers, settle };
+  const key = realLockKey(ctx.lockPath);
+  const content = JSON.stringify({ pid: process.pid, started_at: new Date().toISOString(), ...lockIdentity(readers) });
 
-  try {
-    createLockFile(lockPath);
-    return { lockPath, release: () => releaseLock(lockPath) };
-  } catch (err) {
-    if (err.code !== 'EEXIST') throw err;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    if (held.has(key)) {
+      throw lockHeldError(`another tightbeam-daemon is already running for state root "${root}" (pid ${process.pid}, this process)`, process.pid);
+    }
+    if (linkLock(ctx.lockPath, content) || reclaim(ctx, content)) {
+      verifyOwnLock(ctx.lockPath);
+      held.add(key);
+      return { lockPath: ctx.lockPath, release: () => releaseLock(ctx.lockPath, key, content) };
+    }
   }
-
-  const existing = readLockFile(lockPath);
-  if (existing && isPidAlive(existing.pid)) {
-    const error = new Error(
-      `another tightbeam-daemon is already running for state root "${root}" (pid ${existing.pid})`,
-    );
-    error.code = 'DAEMON_LOCK_HELD';
-    error.pid = existing.pid;
-    throw error;
-  }
-
-  // Stale lock from a dead pid: reclaim it.
-  fs.rmSync(lockPath, { force: true });
-  createLockFile(lockPath);
-  verifyOwnLock(lockPath);
-  return { lockPath, release: () => releaseLock(lockPath) };
+  throw lockHeldError(`could not settle daemon.lock for state root "${root}" after ${MAX_ATTEMPTS} attempts; refusing to proceed`);
 }
 
-function releaseLock(lockPath) {
-  fs.rmSync(lockPath, { force: true });
+// Removes the lock only while it is still the one this process wrote: a loser of a reclaim race must not unlock the winner.
+function releaseLock(lockPath, key, content) {
+  held.delete(key);
+  if (snapshotLock(lockPath)?.raw === content) fs.rmSync(lockPath, { force: true });
 }

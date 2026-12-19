@@ -2,7 +2,14 @@ import { spawn } from "node:child_process";
 import { statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+import { listenerState, nextFailureCount } from "./slack_listener_state.mjs";
+import { createSlackLease } from "./daemon_channel_lease.mjs";
 import { resolveNodeExecutable } from "./node_exec.mjs";
+import {
+  keepIfLockHeld,
+  lockGate,
+  releaseListenerLock,
+} from "./slack_listener_lock.mjs";
 import {
   DEFAULT_TLDR_AGENT_CHILD_GRACE_MS,
   tldrAgentSlackClaimLease,
@@ -18,6 +25,7 @@ import { slackCredentialsPath } from "./slack_credentials.mjs";
 import { outboundLogger } from "./slack_outbound_diagnostics.mjs";
 import { createSlackInboundLane } from "./slack_inbound.mjs";
 import { sweepWorking } from "./slack_working_sweep.mjs";
+import { hookLookup } from "./slack_endpoint_lookup.mjs";
 
 const SLACK_LISTENER_PATH = fileURLToPath(
   new URL("./slack_socket_listener.mjs", import.meta.url),
@@ -43,20 +51,6 @@ function terminate(current, graceMs, log) {
   }, graceMs);
 }
 
-// A listener that stayed up for a full backoff window starts the ladder over.
-function nextFailureCount(failures, upMs, maxBackoffMs) {
-  return (upMs > maxBackoffMs ? 0 : failures) + 1;
-}
-
-// running is the live child's credentials identity, or null.
-function listenerState({ identity, stopping, running, waiting }) {
-  if (!identity) return "idle";
-  let state = waiting ? "backoff" : "started";
-  if (running) state = identity === running ? "running" : "replace";
-  if (stopping) state = "stopping";
-  return state;
-}
-
 // Keeps at most one slack_socket_listener child alive; sync() is called once per daemon tick
 // with the credentials file identity (null when absent). The listener reads credentials only
 // at start, so a changed identity stops it and the next tick after its exit starts a new one.
@@ -69,7 +63,9 @@ export function createSlackListenerSupervisor({
   baseBackoffMs = 1000,
   maxBackoffMs = 60000,
   killGraceMs = DEFAULT_TLDR_AGENT_CHILD_GRACE_MS,
+  lockPid = process.pid,
   log = (entry) => logListenerEvent(home, entry),
+  lease = createSlackLease({ home, log }),
 } = {}) {
   let child = null;
   let stopping = false;
@@ -93,12 +89,14 @@ export function createSlackListenerSupervisor({
   const onGone = (current, result) => {
     if (child !== current) return;
     child = null;
+    releaseListenerLock(home, lockPid);
     clearTimeout(killTimer);
     if (stopping) stopping = false;
     else scheduleRestart(result);
   };
 
   const stop = (reason = "shutdown") => {
+    lease.disarm();
     failures = 0;
     nextStartAt = 0;
     if (child && !stopping) {
@@ -112,7 +110,7 @@ export function createSlackListenerSupervisor({
     }
   };
 
-  const start = (identity) => {
+  const spawnListener = (identity) => {
     const current = spawnChild(resolveNodeExecutable(), [listenerPath], {
       stdio: ["ignore", "ignore", "inherit"],
       env: { ...process.env, TLDR_AGENT_HOME: home },
@@ -128,8 +126,11 @@ export function createSlackListenerSupervisor({
       result: { pid: current.pid ?? null },
     });
   };
+  const takeLock = lockGate(home, lockPid, log);
+  // A blocked lock leaves the listener to the daemon that holds it (AC-2).
+  const start = (identity) => (takeLock() ? spawnListener(identity) : "locked");
 
-  function sync(identity) {
+  function syncListener(identity) {
     const state = listenerState({
       identity,
       stopping,
@@ -141,10 +142,16 @@ export function createSlackListenerSupervisor({
       idle: () => stop("removed"),
       replace: () => stop("credentials_changed"),
       started: () => start(identity),
+      running: () => keepIfLockHeld(home, lockPid, stop),
     };
-    actions[state]?.();
-    return state === "replace" ? "stopping" : state;
+    return actions[state]?.() ?? (state === "replace" ? "stopping" : state);
   }
+
+  // Strict only once the connector has seen a lease; otherwise always true.
+  const sync = (identity) =>
+    lease.guard(identity, () => stop("lease_lost"))
+      ? syncListener(identity)
+      : "lease_elsewhere";
 
   return { sync, stop: () => stop() };
 }
@@ -269,6 +276,7 @@ export function runSlackInboundOnce({ home, daemonInstanceId, signal }) {
           channel,
           home,
           signal,
+          lookupEndpoint: hookLookup, // a thread follows its endpoint across a runtime switch
           logger: stderrLogger,
         }).drainOnce(),
     },

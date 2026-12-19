@@ -32,6 +32,58 @@ payload_field() {
   fi
 }
 
+# ac-jfv.254.2: each process costs 0.1-0.6 s on a loaded host, so the two ids
+# every call needs are read without one when the payload has Claude Code's
+# shape: session_id is the first key, tool_use_id the last (PreToolUse) or
+# just before a numeric duration_ms (PostToolUse). A value anchored there is a
+# top-level key (`,"` cannot occur inside a JSON string, and the final `}` is
+# the payload's own), and in [A-Za-z0-9._-] it is exactly what plutil prints
+# for a well-formed payload. Any other shape returns 1: the caller asks
+# payload_field. Same code in post-tool-use.
+# plutil refuses a payload with a lone surrogate, which JSON.stringify writes
+# as \udXXX for an emoji cut in half; any \uD800-\uDFFF escape goes to the parser.
+fast_parseable() {
+  case "${payload}" in *'\u'[dD][89abcdefABCDEF]*) return 1 ;; esac
+}
+
+fast_session_id() {
+  fast_parseable || return 1
+  case "${payload}" in '{"session_id":"'*) ;; *) return 1 ;; esac
+  fast_rest=${payload#'{"session_id":"'}
+  fast_id=${fast_rest%%\"*}
+  case "${fast_id}" in ""|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  case "${fast_rest#"${fast_id}"}" in '",'*|'"}'*) session_id=${fast_id} ;; *) return 1 ;; esac
+}
+
+fast_tool_use_id() {
+  # ${payload##*...} costs O(size) per character it backs over in bash 3.2:
+  # past 64 KiB (0.06% of PreToolUse, 7.5% of PostToolUse calls) plutil is cheaper.
+  [ "${#payload}" -le 65536 ] && fast_parseable || return 1
+  # The key must sit in the last 128 characters, so ##* backs over no more:
+  # Codex sends tool_use_id before a long tool_response. Shorter payloads go to the parser.
+  fast_rest=${payload%????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????}
+  case "${payload}" in "${fast_rest}"*',"tool_use_id":"'*) ;; *) return 1 ;; esac
+  fast_rest=${payload##*,\"tool_use_id\":\"}
+  [ "${fast_rest}" != "${payload}" ] || return 1
+  fast_id=${fast_rest%%\"*}
+  case "${fast_id}" in ""|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  case "${fast_rest#"${fast_id}"}" in
+    '"}') ;;
+    '","duration_ms":'*'}') fast_ms=${fast_rest#"${fast_id}"'","duration_ms":'}; digits_only "${fast_ms%'}'}" || return 1 ;;
+    *) return 1 ;;
+  esac
+  action_id=${fast_id}
+}
+
+# file_text <path>: sets `ftext` to the file's bytes, read with the read
+# builtin (cmp and cat are processes). Returns 1 when it cannot be opened.
+file_text() {
+  ftext=
+  fline=
+  while IFS= read -r fline; do ftext=${ftext}${fline}${_NEWLINE}; fline=; done 2>/dev/null < "$1" || return 1
+  ftext=${ftext}${fline}
+}
+
 # Codex never fires PostToolUse for a background terminal, so this hook records
 # each Codex parent Bash call in pending-bg for the Stop hold, as one empty file
 # made in shell: no Node starts for it. "turn_id" is a key only Codex sends: a
@@ -51,53 +103,98 @@ physical_dir() {
 }
 
 # True when $1 is the absolute path of the front door in the same package
-# as the CLI this hook runs. The front door sets TIGHTBEAM_CLI to
-# <package root>/libexec/tightbeam, whose front door is <package root>/bin/;
-# a package from before the launchers moved (or a test binding) keeps its
-# CLI beside the front door. Hook recipes print exactly that path, and the
-# skills resolve the same file, so no other binary of the same name, and no
-# variable or relative path, is admitted.
+# as the CLI this hook runs, once symlinks are followed (so the ~/.local/bin
+# link a local install keeps on the current snapshot passes), or of a sibling
+# snapshot of the same local release (ac-jfv.254). The front door sets
+# TIGHTBEAM_CLI to <package root>/libexec/tightbeam, whose front door is
+# <package root>/bin/; a package from before the launchers moved (or a test
+# binding) keeps its CLI beside the front door. No other binary of the same
+# name, and no variable or relative path, is admitted.
 is_own_front_door() {
   [ -n "${TIGHTBEAM_CLI:-}" ] || return 1
   case "$1" in /*) ;; *) return 1 ;; esac
   [ "${1##*/}" = "${_TIGHTBEAM_FRONT_DOOR}" ] || return 1
-  [ -f "$1" ] && [ -x "$1" ] || return 1
   own_dir=${TIGHTBEAM_CLI%/*}
   case "${own_dir}" in
     */libexec) own_bin=$(physical_dir "${own_dir%/libexec}/bin") ;;
     *) own_bin=$(physical_dir "${own_dir}") ;;
   esac
-  candidate_bin=$(physical_dir "${1%/*}")
-  [ -n "${own_bin}" ] && [ "${own_bin}" = "${candidate_bin}" ]
+  [ -n "${own_bin}" ] || return 1
+  # Resolve exactly as the front door does (bin/tldr-agents): one symlink
+  # hop, then libexec beside the bin dir as written. What passes is what runs.
+  candidate=$1
+  if [ -L "${candidate}" ]; then
+    c_target=$(/usr/bin/readlink "${candidate}") || return 1
+    case "${c_target}" in
+      /*) candidate=${c_target} ;;
+      *) candidate=${candidate%/*}/${c_target} ;;
+    esac
+  fi
+  [ "${candidate##*/}" = "${_TIGHTBEAM_FRONT_DOOR}" ] || return 1
+  [ -f "${candidate}" ] && [ -x "${candidate}" ] && [ ! -L "${candidate}" ] || return 1
+  c_bin=${candidate%/*}
+  case "${c_bin}" in
+    */bin) c_libexec=${c_bin%/bin}/libexec ;;
+    *) c_libexec=${c_bin}/../libexec ;;
+  esac
+  c_bin=$(physical_dir "${c_bin}")
+  c_libexec=$(physical_dir "${c_libexec}")
+  [ -n "${c_bin}" ] || return 1
+  if [ "${c_bin}" = "${own_bin}" ]; then
+    # The libexec it will run must be this package's own (a bin dir reached
+    # through a directory link has a different sibling).
+    [ "${c_libexec}" = "$(physical_dir "${own_bin%/bin}/libexec")" ]
+    return
+  fi
+  # ac-jfv.254: a notice printed before the last local install names the
+  # snapshot it replaced: a sibling under the same snapshots/ dir, not a
+  # staging dir (.<digest>.<pid>.tmp), whose front door is byte-identical.
+  # shortcut: the sibling's libexec tree is trusted as an install's; the gate
+  # is an ordering nudge, not a sandbox against the same user.
+  own_pkg=${own_bin%/bin}
+  c_pkg=${c_bin%/bin}
+  [ "${own_pkg}/bin" = "${own_bin}" ] && [ "${c_pkg}/bin" = "${c_bin}" ] || return 1
+  [ "${c_libexec}" = "${c_pkg}/libexec" ] || return 1
+  case "${own_pkg%/*}" in */snapshots) ;; *) return 1 ;; esac
+  case "${c_pkg##*/}" in .*) return 1 ;; esac
+  [ "${own_pkg%/*}" = "${c_pkg%/*}" ] && [ -x "${c_libexec}/tightbeam" ] &&
+    /usr/bin/cmp -s "${candidate}" "${own_bin}/${_TIGHTBEAM_FRONT_DOOR}"
 }
 
-# A leading own front-door path (bare, '...' or "...") becomes the bare
-# front-door name in `command`, before quotes are stripped and words split,
-# so a path with a space survives. The own path comes from TIGHTBEAM_CLI as in
-# is_own_front_door (as written, then physical). Quoted patterns: a literal
-# match, never a glob. A form the shell would read differently is skipped:
-# '...' with a ', "..." with " $ ` or \, bare with anything but plain chars.
+# A leading own front-door path (bare, '...' or "...", as is_own_front_door
+# admits it) becomes the bare front-door name in `command`, before quotes are
+# stripped and words split, so a path with a space survives. Quoted patterns:
+# a literal match, never a glob. A form the shell would read differently is
+# skipped: "..." with $ ` or \, bare with anything but plain chars.
 own_front_door_prefix() {
   [ -n "${TIGHTBEAM_CLI:-}" ] || return 0
-  own_dir=${TIGHTBEAM_CLI%/*}
-  case "${own_dir}" in
-    */libexec) own_bin=${own_dir%/libexec}/bin ;;
-    *) own_bin=${own_dir} ;;
+  case "${command}" in
+    \'*) of_word=${command#?}; of_word=${of_word%%\'*}; of_form="'${of_word}'" ;;
+    \"*)
+      of_word=${command#?}; of_word=${of_word%%\"*}; of_form="\"${of_word}\""
+      case "${of_word}" in *[\$\`\\]*) return 0 ;; esac ;;
+    *)
+      of_word=${command%% *}; of_form=${of_word}
+      case "${of_word}" in *[!A-Za-z0-9/._+@%,:=-]*) return 0 ;; esac ;;
   esac
-  for own in "${own_bin}/${_TIGHTBEAM_FRONT_DOOR}" "$(physical_dir "${own_bin}")/${_TIGHTBEAM_FRONT_DOOR}"; do
-    case "${own}" in /*) ;; *) continue ;; esac
-    [ -f "${own}" ] && [ -x "${own}" ] || continue
-    for form in "'${own}'" "\"${own}\"" "${own}"; do
-      case "${form}" in
-        \'*) case "${own}" in *\'*) continue ;; esac ;;
-        \"*) case "${own}" in *[\"\$\`\\]*) continue ;; esac ;;
-        *) case "${own}" in *[!A-Za-z0-9/._+@%,:=-]*) continue ;; esac ;;
-      esac
-      case "${command}" in
-        "${form} "*) command=${_TIGHTBEAM_FRONT_DOOR}${command#"${form}"}; return 0 ;;
-      esac
-    done
-  done
+  case "${command}" in "${of_form} "*) ;; *) return 0 ;; esac
+  is_own_front_door "${of_word}" || return 0
+  command=${_TIGHTBEAM_FRONT_DOOR}${command#"${of_form}"}
+}
+
+# ac-jfv.254: `perl -e 'alarm N; exec @ARGV' [--] <command>`, this host's
+# stand-in for timeout(1), comes off the front of `command` (N digits only);
+# the command it runs is then checked like any other. Anything else is kept.
+strip_alarm_wrapper() {
+  case "${command}" in
+    "perl -e 'alarm "*"; exec @ARGV' "*) ;;
+    *) return 0 ;;
+  esac
+  aw_n=${command#"perl -e 'alarm "}
+  aw_n=${aw_n%%"; exec @ARGV' "*}
+  digits_only "${aw_n}" || return 0
+  command=${command#"perl -e 'alarm ${aw_n}; exec @ARGV' "}
+  command=${command#"-- "}
 }
 
 # The ack-first gate permits remediation, not arbitrary shell work that
@@ -105,7 +202,7 @@ own_front_door_prefix() {
 # is parsed. The grammar is the same after `tightbeam`, after the unified front
 # door's `tldr-agents messaging`, or after this plugin's own front door path:
 # While a user message is armed, only commands that answer it or read it pass:
-#   agent reply|ack|update|complete|cancel|decline ...   answer; free text
+#   agent reply|ack|ask|update|park|complete|cancel|decline ...   answer; free text
 #                                    starts at --body, --body-file or --reason
 #   agent delegate ...               park only: the raw command has --at and no
 #                                    --to substring anywhere (a park body that
@@ -118,7 +215,8 @@ own_front_door_prefix() {
 # Every other command (send, delegate --to, request, wait, drafts, setup, ...)
 # is refused until the reply, bounded by the CLI's 3 refusals and 5 minutes.
 # Allowed commands may be chained (`;`, `&&`, newline), after an optional alias
-# of the own front door: see safe_ack_remediation (ac-jfv.230).
+# of the own front door: see safe_ack_remediation (ac-jfv.230). Each may start
+# with `perl -e 'alarm N; exec @ARGV' [--] ` (strip_alarm_wrapper, ac-jfv.254).
 # An allowed command may end with ONE output-filter suffix, outside any quote,
 # stripped before every check below (which then run on the remainder):
 #   [ 2>&1 ] [ | head|tail -N | head|tail -n N | sed -n 'A,Bp' | sed -n "A,Bp"
@@ -303,8 +401,58 @@ next_segment() {
 # shortcut: assumes the agent's shell has default IFS and no attributes on
 # NAME (e.g. zsh `typeset -l T`); agent tool shells start fresh, so only a
 # session that set them itself is affected. Upgrade if a runtime keeps one.
+# tldr-41: the wake names only ack and result and points to --help or the tldr
+# messaging skill for every other verb, so opening the skill passes too: this
+# package's own SKILL.md (or a sibling snapshot's), a regular file reached with
+# no link, by the Skill tool, a read tool, or `cat` / `head -n N` /
+# `sed -n 'a,bp'` of that one file.
+skill_path_ok() {
+  case "$1" in /*/skills/messaging/SKILL.md) ;; *) return 1 ;; esac
+  case "$1" in *..*|*[!A-Za-z0-9/._+@%,:=-]*) return 1 ;; esac
+  [ -n "${TIGHTBEAM_CLI:-}" ] && [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  sp_dir=$(physical_dir "${1%/SKILL.md}")
+  sp_own=${TIGHTBEAM_CLI%/*}
+  sp_own=$(physical_dir "${sp_own%/libexec}/..")
+  [ -n "${sp_dir}" ] && [ -n "${sp_own}" ] || return 1
+  sp_pkg=${sp_dir%/skills/messaging}
+  sp_pkg=${sp_pkg%/.copilot-plugin}
+  [ "${sp_pkg}" = "${sp_own}" ] && return 0
+  # A sibling snapshot of the same local release (as is_own_front_door admits).
+  case "${sp_own%/*}" in */snapshots) [ "${sp_pkg%/*}" = "${sp_own%/*}" ] ;; *) return 1 ;; esac
+}
+
+safe_skill_tool() {
+  case "${tool_name}" in
+    Skill)
+      sk=$(payload_field "${payload}" tool_input.skill)
+      [ "${sk}" = "tldr:messaging" ] ;;
+    Read|read|view)
+      sk=$(payload_field "${payload}" tool_input.file_path)
+      [ -n "${sk}" ] || sk=$(payload_field "${payload}" tool_input.path)
+      skill_path_ok "${sk}" ;;
+    *) return 1 ;;
+  esac
+}
+
+safe_skill_read() {
+  strip_output_filter
+  case "${command}" in *[\;\|\&\<\>\`\\\$\(\)\"]*|*"${_NEWLINE}"*) return 1 ;; esac
+  set -f
+  set -- ${command}
+  set +f
+  case "$#:$1" in
+    2:cat) skill_path_ok "$2" ;;
+    4:head) [ "$2" = "-n" ] && digits_only "$3" && skill_path_ok "$4" ;;
+    4:sed)
+      sr=${3#\'}; sr=${sr%\'}
+      [ "$2" = "-n" ] && [ "${sr}" != "$3" ] && case "${sr}" in *[!0-9,p]*|p|*p*p*|*,*,*) false ;; [0-9]*p) true ;; *) false ;; esac && skill_path_ok "$4" ;;
+    *) return 1 ;;
+  esac
+}
+
 safe_ack_remediation() {
   tool_name=$(payload_field "${payload}" tool_name)
+  safe_skill_tool && return 0
   chain_rest=$(payload_field "${payload}" tool_input.command)
   [ "${tool_name}" = "Bash" ] || return 1
   alias_name=
@@ -329,6 +477,7 @@ safe_ack_remediation() {
   esac
   while :; do
     command=${segment}
+    strip_alarm_wrapper
     if [ -n "${alias_name}" ]; then
       for a_form in "\$${alias_name}" "\${${alias_name}}" "\"\$${alias_name}\"" "\"\${${alias_name}}\""; do
         case "${command}" in
@@ -336,7 +485,8 @@ safe_ack_remediation() {
         esac
       done
     fi
-    safe_one_command || return 1
+    sk_command=${command}
+    safe_one_command || { command=${sk_command}; safe_skill_read; } || return 1
     [ -n "${chain_more}" ] || return 0
     next_segment || return 1
   done
@@ -347,6 +497,11 @@ safe_one_command() {
   strip_output_filter
   [ -n "${command}" ] || return 1
   own_front_door_prefix
+  # The command word must be unquoted: the split below strips quotes, the
+  # shell does not ("tldr-agents x" y names a program "tldr-agents x"), and a
+  # space inside quotes would hand perl's exec one argument, which it runs
+  # through /bin/sh -c.
+  case "${command%% *}" in *[\'\"]*) return 1 ;; esac
   # The words end at the first free-text flag (a body, cancel's --reason); the
   # tail goes through body_ok.
   words=${command}
@@ -367,8 +522,16 @@ safe_one_command() {
     set -- tightbeam "$@"
   fi
   [ "$1" = tightbeam ] || return 1
+  # tldr-41: usage only, never an action: `--help`, `agent --help`, `agent <verb> --help`,
+  # checked before any verb's own rule (so `agent delegate --help` passes too).
+  if [ "${words}" = "${command}" ]; then
+    case "$#:$2:$3:${4:-}" in
+      2:--help::|3:agent:--help:) return 0 ;;
+      4:agent:*:--help) case "$3" in *[!a-z-]*|-*) ;; *) return 0 ;; esac ;;
+    esac
+  fi
   case "$2:$3" in
-    agent:reply|agent:ack|agent:update|agent:complete|agent:cancel|agent:decline|agent:accept)
+    agent:reply|agent:ack|agent:ask|agent:update|agent:park|agent:complete|agent:cancel|agent:decline|agent:accept)
       body_ok "${command#"${words}"}"; return ;;
     agent:delegate)
       # Flags may follow the body, so the whole command is searched, body text
@@ -463,7 +626,7 @@ main() {
 
   session_id=""
   if [ -n "${payload}" ]; then
-    session_id=$(payload_field "${payload}" session_id)
+    fast_session_id || session_id=$(payload_field "${payload}" session_id)
   fi
   if [ -z "${session_id}" ]; then
     session_id="${CLAUDE_SESSION_ID:-${CODEX_THREAD_ID:-${HELM_AGENT_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}}}"
@@ -488,10 +651,11 @@ main() {
 
   action_id=""
   if [ -n "${payload}" ]; then
-    action_id=$(payload_field "${payload}" tool_use_id)
+    fast_tool_use_id || action_id=$(payload_field "${payload}" tool_use_id)
   fi
   if [ -n "${action_id}" ] && [ -d "${dir}" ]; then
-    (umask 077; printf '%s\n' "${action_id}" > "${action}.$$") && /bin/mv -f "${action}.$$" "${action}" || /bin/rm -f "${action}.$$"
+    # One fork: the umask subshell becomes the mv.
+    (umask 077; printf '%s\n' "${action_id}" > "${action}.$$" && exec /bin/mv -f "${action}.$$" "${action}") || /bin/rm -f "${action}.$$"
   fi
   # The item name comes from the payload, so it gets the session id's guard.
   case "${action_id}" in
@@ -509,8 +673,10 @@ main() {
   # notice is shown. The dir is absent or empty otherwise, so the no-message
   # path stays one glob and no process or daemon contact. A subagent call
   # (payload agent_id) is not gated; the key is read as a field so command text
-  # that merely mentions it cannot skip the gate.
-  if ack_gate_armed && [ -z "$(payload_field "${payload}" agent_id)" ]; then
+  # that merely mentions it cannot skip the gate. Without the text "agent_id"
+  # there is no such key (Claude Code writes keys unescaped), so plutil is
+  # asked only when the text is there.
+  if ack_gate_armed && { case "${payload}" in *'"agent_id"'*) [ -z "$(payload_field "${payload}" agent_id)" ] ;; esac; }; then
     safe_ack_remediation && return 0
     ack_gate_run_cli
     # Allowed or failed open. The CLI hands the drain to its detached worker.
@@ -544,7 +710,8 @@ main() {
   # written a delivery for this session, and an unchanged one means
   # nothing new since the last drain.
   [ -s "${watermark}" ] || return 0
-  /usr/bin/cmp -s "${watermark}" "${seen}" && return 0
+  # cmp -s, in the read builtin: equal bytes skip; a file that cannot be read drains.
+  file_text "${watermark}" && w_text=${ftext} && file_text "${seen}" && [ "${ftext}" = "${w_text}" ] && return 0
   safe_ack_remediation && remedy=1
   drain
   drain_rc=$?

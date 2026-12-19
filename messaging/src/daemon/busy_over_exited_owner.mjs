@@ -6,9 +6,14 @@
 // strands it for good, as rolo's end_da4953c2 on 2026-11-17. The owner-exit
 // pass settles it as the exit would have (headless -> idle, interactive ->
 // dead), unless a live launch claim or a live daemon child holds the
-// endpoint, or a live agent process runs its session. Only daemon-launched
-// custody (an owner launch token) is settled: a session reopened by hand may
-// run without its id on the command line. A hosted Codex interactive turn may
+// endpoint, or a live agent process runs its session. An interactive row is
+// settled only under daemon-launched custody (an owner launch token): a
+// session reopened by hand may run without its id on the command line. A
+// headless Claude row is settled without one (ac-jfv.318): a resume whose
+// register was lost, or whose daemon restarted, leaves no token; its owner is
+// the claude process itself, so a recorded exit is the session's end. A Codex
+// owner capture can name another process (F34), so a tokenless Codex row is
+// left alone. A hosted Codex interactive turn may
 // outlive its TUI (F34), so that shape is left alone. Generation, epoch,
 // token and exit proof are untouched, so the pending request's next attempt
 // runs; updated_at is stamped, so a row stranded for days is not stale to the
@@ -19,6 +24,8 @@
 // ac-jfv.170: the same pass also settles a takeover_pending row nobody will
 // adopt (see orphaned_takeover.mjs), without abandoning its mail.
 import { basename } from "node:path";
+
+import { holderPatternsFor } from "../runtimes/owner_capture_spec.mjs";
 
 import { withArgv } from "./owner_activity.mjs";
 import { liveResumeChildFor } from "./resumer.mjs";
@@ -42,7 +49,7 @@ export const BUSY_OVER_EXITED_OWNER = `
     FROM endpoints e
    WHERE e.state = 'busy'
      AND e.provider_session_id IS NOT NULL AND length(e.provider_session_id) > 0
-     AND e.owner_launch_token IS NOT NULL
+     AND (e.owner_launch_token IS NOT NULL OR (e.launch_mode IS 'non_interactive' AND e.runtime = 'claude-code'))
      AND e.owner_process_pid IS NOT NULL
      AND e.owner_process_exited_at IS NOT NULL
      AND e.owner_process_generation = e.process_generation
@@ -53,7 +60,7 @@ export const BUSY_OVER_EXITED_OWNER = `
 const SETTLE = `
   UPDATE endpoints AS e SET state = ?, updated_at = ?
    WHERE e.id = ? AND e.state = 'busy' AND e.process_generation = ? AND e.launch_mode IS ?
-     AND e.owner_launch_token = ? AND e.owner_process_pid = ? AND e.owner_process_exited_at = ?
+     AND e.owner_launch_token IS ? AND e.owner_process_pid = ? AND e.owner_process_exited_at = ?
      AND e.updated_at IS ? AND e.owner_process_generation = e.process_generation
      AND NOT ${LIVE_LAUNCH_CLAIM}`;
 
@@ -73,9 +80,25 @@ const KIND = {
 
 // Agent processes only: an agent binary named anywhere before the session id
 // (a node path with spaces, `sh .../academy ... --resume <sid>`), never a
-// `tail -f .../<sid>.jsonl` or an editor on the transcript.
-const AGENT_BEFORE_SESSION =
-  /(?:^|\/)(node|claude|codex|copilot|academy)(?=\s|$)/;
+// `tail -f .../<sid>.jsonl` or an editor on the transcript. Which binaries are
+// agents is the runtime registry's (each record's command, plus node and
+// academy), so a manifest runtime holds its session with no code edit here.
+// The id counts only as the value of a session flag (--resume, -r, --session, --session-id, `codex [exec] resume <id>`),
+// never as prompt text: agents carry prompts naming session ids in argv (ac-jfv.318).
+// shortcut: a prompt that quotes "--resume <id>" verbatim still holds; upgrade to a parsed argv array if that is seen.
+const SESSION_FLAGS = new Set(["--resume", "-r", "--session", "--session-id"]);
+const isSessionFlag = (token, before) =>
+  SESSION_FLAGS.has(token) ||
+  (token === "resume" && /(?:^|\/)codex$|^exec$/.test(before ?? ""));
+function sessionAgent(command, sessionId, beforeSession) {
+  const tokens = command.split(/[\s=]+/);
+  // The last flagged occurrence has the longest prefix: if any occurrence follows an agent binary, it does.
+  const at = tokens.findLastIndex(
+    (token, i) =>
+      token === sessionId && isSessionFlag(tokens[i - 1], tokens[i - 2]),
+  );
+  return at > 0 && beforeSession.exec(tokens.slice(0, at - 1).join(" "));
+}
 const loggedHolds = new WeakMap(); // per daemon context: the holds logged by the last pass, so a hold that ends is forgotten
 
 const loggedFailures = new WeakMap(); // per daemon context: failures of the last pass, by endpoint and message
@@ -106,10 +129,11 @@ function liveHolder(context, row, snapshot) {
   const child = liveResumeChildFor(context, row.id);
   if (child) return { kind: "resume_child", pid: child.pid ?? null };
   for (const entry of snapshot.values()) {
-    const command = entry.command ?? "";
-    const at = command.indexOf(row.provider_session_id);
-    const agent =
-      at < 0 ? null : AGENT_BEFORE_SESSION.exec(command.slice(0, at));
+    const agent = sessionAgent(
+      entry.command ?? "",
+      row.provider_session_id,
+      holderPatternsFor(context).beforeSession,
+    );
     if (agent)
       return { kind: "session_process", pid: entry.pid, basename: agent[1] };
   }
@@ -201,15 +225,13 @@ export function busyOverExitedOwnerRows(context, now) {
 // only on a pass that has rows to judge, and once per process: a held row
 // costs no ps once its holder is known.
 // shortcut: a process that rewrites its own argv keeps its first one here; no agent binary does.
-const AGENT_COMM =
-  /^-?(node(\d+(\.\d+)*)?|claude|codex|copilot|academy|sh|bash|zsh|dash)$/;
 const argvCache = new WeakMap(); // per daemon context: pid -> { key, command }
 
-function argvCandidates(snapshot, cache) {
+function argvCandidates(snapshot, cache, agentComm) {
   const known = new Map();
   const want = [];
   for (const entry of snapshot.values()) {
-    if (!AGENT_COMM.test(basename(entry.comm ?? ""))) continue;
+    if (!agentComm.test(basename(entry.comm ?? ""))) continue;
     const key = `${entry.startIdentity}|${entry.comm}`;
     const hit = cache.get(entry.pid);
     if (hit?.key === key) known.set(entry.pid, hit);
@@ -224,6 +246,7 @@ async function argvView(context, processes, snapshot) {
   const { known, want } = argvCandidates(
     snapshot,
     argvCache.get(context) ?? new Map(),
+    holderPatternsFor(context).comm,
   );
   const argv = await processes.argv(want.map((entry) => entry.pid));
   if (!argv) return null;

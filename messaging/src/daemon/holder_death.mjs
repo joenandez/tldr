@@ -28,7 +28,7 @@ import { copilotWakeScopeSql } from "./copilot_wake.mjs";
 import { createRuntimeRegistry } from "../runtimes/registry.mjs";
 import { isPackageBoundCopilotRecord } from "../runtimes/copilot_wake_contract.mjs";
 import { requestContext } from "./held_request.mjs";
-import { LIMIT_KEY_PREFIX } from "./limit_note.mjs";
+import { LIMIT_KEY_PREFIX, RECOVER_KEY_PREFIX } from "./limit_note.mjs";
 import { launchIdentity, liveSupervisedChildFor } from "./resume_children.mjs";
 import {
   MAX_HOLDER_RETRIES,
@@ -76,13 +76,16 @@ function progressed(db, node, { last, endpointId, aliveUntil }) {
     .prepare(
       `SELECT MAX(d.read_at) AS read_at FROM deliveries d JOIN messages m ON m.id = d.message_id
         WHERE d.endpoint_id = ? AND d.read_at IS NOT NULL
-          AND (m.id = ? OR (m.idempotency_key >= ? AND m.idempotency_key < ?))`,
+          AND (m.id = ? OR (m.idempotency_key >= ? AND m.idempotency_key < ?)
+               OR (m.idempotency_key >= ? AND m.idempotency_key < ?))`,
     )
     .get(
       endpointId,
       last.id,
       `${LIMIT_KEY_PREFIX}${node.id}:`,
       `${LIMIT_KEY_PREFIX}${node.id};`,
+      `${RECOVER_KEY_PREFIX}${node.id}:`,
+      `${RECOVER_KEY_PREFIX}${node.id};`,
     );
   return (
     Boolean(taken?.read_at) &&

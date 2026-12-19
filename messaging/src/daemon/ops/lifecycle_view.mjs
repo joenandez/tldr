@@ -30,7 +30,8 @@ import { rootCompletionMode, rootRequesterLineage } from '../lifecycle_transitio
 import { offerRecipientEndpointIds } from './message_shared.mjs';
 import { HOSTED_LAUNCH_FAILURE_REASONS, hostedAttentionSource } from './resume_fail.mjs';
 import { operatorFacts, withOperatorFlag } from './lifecycle_operator_facts.mjs';
-import { rootResolution } from './root_resolution.mjs';
+import { rootResolution, rootsFilter } from './root_resolution.mjs';
+import { openChildWorkField, parentWorkField } from '../parent_work.mjs';
 
 const HANDLE_MIN_CHARS = 8;
 
@@ -50,11 +51,12 @@ export function sessionHandles(db) {
     const sessionId = endpoint.provider_session_id;
     if (typeof sessionId !== 'string' || sessionId.length === 0) return String(endpoint.id).replace(/^[^_]+_/, '').slice(0, HANDLE_MIN_CHARS);
     if (byPrefix === null) {
-      byPrefix = new Map();
+      const table = new Map(); // assigned after the loop: a query that throws must not cache a half-built table
       for (const row of db.prepare('SELECT DISTINCT provider_session_id AS id FROM endpoints WHERE provider_session_id IS NOT NULL').all()) {
         const prefix = row.id.slice(0, HANDLE_MIN_CHARS);
-        byPrefix.set(prefix, [...(byPrefix.get(prefix) ?? []), row.id]);
+        table.set(prefix, [...(table.get(prefix) ?? []), row.id]);
       }
+      byPrefix = table;
     }
     const rivals = (byPrefix.get(sessionId.slice(0, HANDLE_MIN_CHARS)) ?? []).filter((other) => other !== sessionId);
     return uniqueShortIds([sessionId, ...rivals], HANDLE_MIN_CHARS)[0];
@@ -348,7 +350,7 @@ function projectionForRoot(db, root, { operator = false } = {}) {
     notification: notificationProjection(db, root.id),
     attention,
     launch_failure: root.status === 'open' ? launchFailureFor(db, root.conversation_id) : null,
-    ...requesterProjection(db, root.id), ...(operator ? { operator: operatorFacts(db, { root, nodes, attention }) } : {}),
+    ...requesterProjection(db, root.id), ...parentWorkField(db, root.id), ...openChildWorkField(db, root), ...(operator ? { operator: operatorFacts(db, { root, nodes, attention }) } : {}),
   };
 }
 
@@ -361,23 +363,14 @@ function projectionForRoot(db, root, { operator = false } = {}) {
  */
 export function buildLifecycleView(db, appId, payload) {
   const request = validateViewRequest(payload);
+  const { where, params } = rootsFilter(db, appId, request);
   const roots = db
     .prepare(
       `SELECT o.* FROM obligations o JOIN principals p ON p.id = o.accountable_principal_id
-       WHERE o.role = 'root' AND p.created_by_app_id = ?
-         AND (? IS NULL OR o.conversation_id = ?)
-         AND (? IS NULL OR o.id = (WITH RECURSIVE up(id, parent_id) AS (SELECT id, parent_id FROM obligations WHERE id = ?
-             UNION SELECT o2.id, o2.parent_id FROM obligations o2 JOIN up ON o2.id = up.parent_id)
-           SELECT id FROM up WHERE parent_id IS NULL))
+       WHERE ${where.join(' AND ')}
        ORDER BY o.created_at ASC, o.id ASC`,
     )
-    .all(
-      appId,
-      request.conversation_id ?? null,
-      request.conversation_id ?? null,
-      request.root_obligation_id ?? null,
-      request.root_obligation_id ?? null,
-    );
+    .all(...params);
   return { chains: roots.map((root) => projectionForRoot(db, root, { operator: request.operator === true })) };
 }
 

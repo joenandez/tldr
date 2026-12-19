@@ -6,12 +6,15 @@ import {
   parseLaunchSpec,
 } from "./slack_channels_add.mjs";
 import { readAgentRows } from "./slack_agent_rows.mjs";
+import { runThreadsEntry } from "./slack_thread_resolve.mjs";
 import { tldrAgentHomeFor } from "./store.mjs";
 
 // `tldr-agents slack channels add <name>...` or `--agents-json <file|->` [--json]
+// `tldr-agents slack threads --url <permalink>... [--json]` (tldr-13)
 const usage = [
-  "tldr-agents slack channels add <name>... [--launch-cwd <dir> --launch-runtime <claude-code|codex>] [--json]",
+  "tldr-agents slack channels add <name>... [--launch-cwd <dir> [--launch-runtime <claude-code|codex>]] [--json]",
   "tldr-agents slack channels add --agents-json <file|-> [--json]",
+  "tldr-agents slack threads --url <permalink>... [--json]",
 ].join("\n");
 
 const VALUE_FLAGS = {
@@ -69,12 +72,12 @@ const noticesFor = (launches) =>
 const usageError = (message) =>
   new SlackChannelsError("SLACK_CHANNELS_USAGE", message);
 
-// Launch info is per agent: cwd and runtime together, one name. --launch-command
+// Launch info is per agent: one home, one name. --launch-command
 // is still accepted but unused: the shared path runs the runtime's own template.
 function launchesFor({ launch, names }) {
   if (!Object.keys(launch).length) return {};
-  if (!launch.cwd || !launch.runtime) {
-    throw usageError("Pass --launch-cwd and --launch-runtime together.");
+  if (!launch.cwd) {
+    throw usageError("Pass --launch-cwd with the launch options.");
   }
   if (names.length !== 1)
     throw usageError("Launch flags apply to one agent name.");
@@ -155,7 +158,10 @@ if (
   basename(process.argv[1]) === "slack_channels_entry.mjs"
 ) {
   const args = process.argv.slice(2);
-  const { envelope, exitCode, lines, notices } = await runChannelsEntry(args);
+  const { envelope, exitCode, lines, notices } =
+    args[0] === "threads"
+      ? runThreadsEntry(args.slice(1), { log, failure, usage })
+      : await runChannelsEntry(args);
   process.stderr.write(notices.map((notice) => `${notice}\n`).join(""));
   const json = args.includes("--json");
   if (json) process.stdout.write(`${JSON.stringify(envelope)}\n`);

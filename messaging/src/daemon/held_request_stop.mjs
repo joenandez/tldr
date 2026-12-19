@@ -6,8 +6,11 @@ import { tightbeamCommandName } from "../cli/package_context.mjs";
 import {
   hasPendingWake,
   leaveCapWake,
+  insertWake,
   migrationCutoff,
 } from "./scheduled_wakes.mjs";
+import { openChildWork } from "./child_work.mjs";
+import { userRequestCovered, userRequestState } from "./user_request_state.mjs";
 
 /** Attention source for a staged report whose exact delivery failed (DELIVERY-FAIL). */
 export const DELIVERY_FAILED_ATTENTION_SOURCE = "delivery.failed";
@@ -42,12 +45,20 @@ export function hasActiveStagedResolution(db, rootId) {
 // present a message this time (`unreadFirst`), so the session never sees a
 // block for a request it has not read. When that path lets Stop pass (its
 // escape, or only notices it skips), skipping would drop the request.
-function heldAttempts(db, endpoint, { rootOf, unreadFirst }) {
+// `covered` decides what else lets the attempt go: any pending wake for coverage, and for Stop a
+// user request's park or ask but not its eta wake (ac-jfv.332). Open child work always covers: a
+// delegation under the node, or, for the root's attempt only, a request opened with --parent-work for
+// its root (its report goes to that holder, not to a delegate under the root).
+function heldAttempts(
+  db,
+  endpoint,
+  { rootOf, unreadFirst, covered = hasPendingWake },
+) {
   const cutoff = migrationCutoff(db);
   if (!cutoff) return [];
   const held = db
     .prepare(
-      `SELECT a.id, EXISTS (
+      `SELECT a.id, a.role, EXISTS (
             SELECT 1 FROM deliveries d JOIN messages m ON m.id = d.message_id
              WHERE d.endpoint_id = a.custodian_endpoint_id AND d.read_at IS NULL
                AND d.state != 'failed' AND m.conversation_id = a.conversation_id) AS unread
@@ -58,11 +69,14 @@ function heldAttempts(db, endpoint, { rootOf, unreadFirst }) {
         ORDER BY a.id`,
     )
     .all(endpoint.id, cutoff)
-    .filter(
-      (attempt) =>
-        !hasPendingWake(db, attempt.id) &&
-        !hasActiveStagedResolution(db, rootOf(db, attempt.id)),
-    );
+    .filter((attempt) => {
+      const rootId = rootOf(db, attempt.id);
+      return (
+        !covered(db, attempt.id) &&
+        !hasActiveStagedResolution(db, rootId) &&
+        !(attempt.role === "attempt" && openChildWork(db, rootId).length > 0)
+      );
+    });
   const defer = held.some((attempt) => attempt.unread) && unreadFirst();
   return defer ? held.filter((attempt) => !attempt.unread) : held;
 }
@@ -77,7 +91,7 @@ export function ensureHeldCoverage(db, { endpoint, now, rootOf, logger }) {
   if (endpoint.state === "retiring") return 0;
   const held = heldAttempts(db, endpoint, { rootOf, unreadFirst: () => false });
   const woken = held.filter((attempt) =>
-    leaveCapWake(db, { attemptId: attempt.id, endpointId: endpoint.id, now }),
+    coverAttempt(db, { attemptId: attempt.id, endpointId: endpoint.id, now }),
   );
   if (woken.length > 0)
     logger?.info({
@@ -87,6 +101,20 @@ export function ensureHeldCoverage(db, { endpoint, now, rootOf, logger }) {
       status: "ok",
     });
   return woken.length;
+}
+
+// A user request (ac-9akau) waiting on the user gets no wake; one with an eta ahead wakes at it.
+function coverAttempt(db, { attemptId, endpointId, now }) {
+  const state = userRequestState(db, attemptId);
+  if (state?.waitingOnUser) return null;
+  if (state?.etaAt && state.etaAt > now)
+    return insertWake(db, {
+      attemptId,
+      endpointId,
+      reason: "at",
+      wakeAt: state.etaAt,
+    });
+  return leaveCapWake(db, { attemptId, endpointId, now });
 }
 
 /**
@@ -138,13 +166,14 @@ function renderHeldReason(rootIds) {
       (id) =>
         `  - ${id}\n` +
         `    done:  ${cli} agent complete --work ${id} --body "<the answer>"\n` +
-        `    later: ${cli} agent delegate --work ${id} --at <when you expect the answer> --body "<what you are doing and when you will report back>"`,
+        `    later: ${cli} agent park --work ${id} --until <when you expect the answer> --body "<what you will do and when>"\n` +
+        `    handed on: ${cli} agent delegate --work ${id} --to session:<session-id> --body "<instructions>" (its report wakes you)`,
     );
   const more =
     rootIds.length > 10 ? `\n  ...and ${rootIds.length - 10} more` : "";
   return (
-    `[tightbeam] Cannot stop: you hold ${rootIds.length} open request(s) you have not completed or parked:\n${lines.join("\n")}${more}\n` +
-    "Complete the request, or park it with delegate --at (a time like 1h or 2026-10-28T14:00:00Z), then stop again."
+    `[tightbeam] Cannot stop: you hold ${rootIds.length} open request(s) you have not completed, parked or handed on:\n${lines.join("\n")}${more}\n` +
+    "An ack does not end the turn. Complete the request, park it with park --until (a time like 1h or 2026-10-28T14:00:00Z; silent), or delegate it, then stop again."
   );
 }
 
@@ -160,10 +189,16 @@ export function heldRequestStop(
   db,
   { endpoint, now, trace, cap, rootOf, recordBlock, unreadFirst, logger },
 ) {
+  // An ack alone never lets a session stop (ac-jfv.332): only a park, an ask or open child work
+  // covers a user request; its eta wake is the backstop, not cover.
   const held =
     endpoint.state === "retiring"
       ? []
-      : heldAttempts(db, endpoint, { rootOf, unreadFirst });
+      : heldAttempts(db, endpoint, {
+          rootOf,
+          unreadFirst,
+          covered: userRequestCovered,
+        });
   if (held.length === 0) return null;
   // Only roots with block budget left block or are named; a root past its
   // cap waits for the cap pass, which wakes every held root.

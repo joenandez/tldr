@@ -5,7 +5,6 @@
 // resume request; the daemon's resumer spawns the runtime in the cwd and its
 // SessionStart adopts the placeholder.
 
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -49,7 +48,7 @@ function existingFolder(cwd) {
 // The resumer launches BUILTIN_RUNTIMES[id].command by name through PATH, so
 // that is the lookup that decides whether a launch could start at all.
 const onPath = (command) => resolveCommandOnPath(command, process.env.PATH);
-// The Slack lane's named Academy launch passes () => true: `academy run` resolves the
+// The Slack lane's named-agent launch passes () => true: the launcher resolves the
 // runtime binary itself, and the launchd daemon that prepares Slack launches has a minimal PATH.
 function availableRuntime(runtime, installed = onPath) {
   const id = LEGACY_RUNTIME_ALIASES[runtime] ?? runtime;
@@ -102,7 +101,7 @@ function newAgentTarget({ principal_id, endpoint_id, runtime, cwd, registered_af
  * registered, so its commit replays byte-identically and no second
  * placeholder is ever left unlaunched.
  */
-export async function prepareNewAgent(client, session, target, { log = debugLog, replay = null, academyAgentName = null, installed = onPath } = {}) {
+export async function prepareNewAgent(client, session, target, { log = debugLog, replay = null, academyAgentName = null, installed = onPath, beforeWrite = null } = {}) {
   // Copilot is not on PATH: only a named row whose registry has a package-bound copilot record may launch it.
   const namedCopilot = academyAgentName !== null && target.runtime === 'copilot' && Boolean(session?.runtime_registry) && packageBoundCopilotRuntimeIds(session.runtime_registry).includes('copilot');
   const { runtime, cwd } = validateNewAgent(target, { log, namedCopilot, installed });
@@ -111,6 +110,7 @@ export async function prepareNewAgent(client, session, target, { log = debugLog,
     log({ event: 'agent_new.register', params: { runtime }, result: { principal_id: remembered.principal_id, endpoint_id: remembered.endpoint_id }, status: 'replayed' });
     return newAgentTarget(remembered);
   }
+  await beforeWrite?.(); // send once (ac-jfv.326): a retried send registers no second placeholder
   const started = Date.now();
   const principal = await client.request('principal.register', { authority_name: session.authority_name, external_principal_ref: `${runtime}:${cwd}` });
   const registeredAfter = new Date().toISOString();
@@ -126,40 +126,6 @@ export async function prepareNewAgent(client, session, target, { log = debugLog,
   const prepared = { principal_id: principal.principal_id, endpoint_id: endpoint.endpoint_id, runtime, cwd, registered_after: registeredAfter };
   replay?.remember(prepared);
   return newAgentTarget(prepared);
-}
-
-function usableAcademyRow(row, name) {
-  if (row?.name !== name) return false;
-  if (typeof row.cwd !== 'string' || !path.isAbsolute(row.cwd)) return false;
-  return typeof row.runtime === 'string' && typeof row.draft === 'boolean';
-}
-
-function academyRefusal(message) {
-  return new AgentCommandError('usage_error', message, { next_action: `${tightbeamRecipeCommand()} agent --help` });
-}
-
-/**
- * Looks up `academy:<name>` with `academy list --agent-row <name>` on the
- * caller's PATH, before any write. The row is untrusted input: it is checked
- * before its cwd or runtime reach a registration.
- * @returns {{cwd: string, runtime: string}}
- */
-export function lookupAcademyAgent(name, { log = debugLog } = {}) {
-  const ran = spawnSync('academy', ['list', '--agent-row', name], { encoding: 'utf8', env: process.env, timeout: 15_000 });
-  log({ event: 'agent_academy.lookup', params: { name }, result: { status: ran.status, error: ran.error?.code ?? null }, status: ran.status === 0 ? 'ok' : 'refused' });
-  if (ran.error?.code === 'ENOENT') throw academyRefusal(`academy:${name} needs the academy command on PATH; it was not found`);
-  if (ran.error) throw academyRefusal(`academy list --agent-row ${name} failed: ${ran.error.message}`);
-  if (ran.status === 1) throw academyRefusal(`unknown Academy agent ${name}`);
-  let row = null;
-  try {
-    row = ran.status === 0 ? JSON.parse(ran.stdout.trim()) : null;
-  } catch {
-    // Falls through to the malformed-row refusal.
-  }
-  if (!usableAcademyRow(row, name)) throw academyRefusal(`academy list --agent-row ${name} returned an unusable answer (exit ${ran.status})`);
-  // academy run refuses a draft Owner, so no session could ever take the message.
-  if (row.draft) throw academyRefusal(`Academy agent ${name} has no signed mandate; run academy start ${name}`);
-  return { cwd: row.cwd, runtime: row.runtime };
 }
 
 // Measured commit -> adoption: Claude Code 2.1.293 7.0 s, Codex 0.160.1 9.1 s.

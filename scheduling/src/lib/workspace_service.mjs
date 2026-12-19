@@ -13,6 +13,7 @@ import {
 } from "./scopes.mjs";
 import { heartbeatStatus, removeHeartbeat } from "./heartbeat.mjs";
 import { serviceInstall, serviceStart, serviceStatus } from "./service.mjs";
+import { assertNotStaleSnapshot } from "./stale_snapshot_guard.mjs";
 import { runtimeHealth } from "./runtime.mjs";
 // R1 (Halcyon Phase-2 3.1): call deleteDueProjectionForScope directly on
 // bringWorkspaceDown so orphan projection rows are removed eagerly even when
@@ -52,7 +53,13 @@ export function ensureWorkspaceUp(scope, schedulerScriptPath) {
   ensureWorkspaceRuntime(scope);
   const registered = registerScope(scope);
   let service = serviceStatus(schedulerScriptPath);
-  if (!service.installed) service = serviceInstall(schedulerScriptPath);
+  if (!service.installed) {
+    assertNotStaleSnapshot(
+      schedulerScriptPath,
+      service.label || "ai.helm.scheduler",
+    );
+    service = serviceInstall(schedulerScriptPath);
+  }
   if (!service.running) service = serviceStart(schedulerScriptPath);
   const registryEntry =
     listRegisteredScopes().find((entry) => entry.scope_id === scope.scope_id) ||

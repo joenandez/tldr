@@ -23,6 +23,7 @@ import {
 } from "./store.mjs";
 import { defaultHelmHome, isProductionHelmHome } from "./state_root.mjs";
 import { tightbeamStateRoot } from "./tightbeam_sessions.mjs";
+import * as tldrUnits from "./systemd_units.mjs";
 import {
   assertNodeRuntimeContract,
   resolveExecutable,
@@ -35,9 +36,15 @@ import {
   trackHealthTransition,
 } from "./activity_stream.mjs";
 import { tailFile } from "./file_tail.mjs";
-import { bootoutLaunchdJob } from "./launchd_bootout.mjs";
+import {
+  bootoutLaunchdJob,
+  LAUNCHD_RELEASE_TIMEOUT_MS,
+  logLaunchd,
+} from "./launchd_bootout.mjs";
 import { isProcessAlive } from "./process_liveness.mjs";
+import { assertNotStaleSnapshot } from "./stale_snapshot_guard.mjs";
 import { processTreePids } from "./process_wrapper.mjs";
+import { memoryServiceEnv } from "./memory_provider.mjs";
 import {
   processTreeResourceSnapshot,
   vmmapSummaryForPid,
@@ -139,14 +146,6 @@ const FORWARDED_ENV_KEYS = [
   "HELM_CANONICAL_CHECKOUT",
 ];
 
-// Only an explicit SUBSPACE_HOME is baked. The home is chosen per job launch
-// (subspace_memory_provider.mjs); carrying the previous install's value
-// forward would pin a home whose app may be closed and whose token expired.
-function resolveSubspaceHome() {
-  const home = process.env.SUBSPACE_HOME;
-  return home ? { source: "env", home } : { source: "none", home: null };
-}
-
 function serviceEnvironment() {
   const nodePath = resolveServiceNodeExecutable();
   const claudePath = resolveExecutable("claude");
@@ -164,8 +163,7 @@ function serviceEnvironment() {
   for (const key of FORWARDED_ENV_KEYS) {
     if (process.env[key]) env[key] = process.env[key];
   }
-  const subspaceHome = resolveSubspaceHome().home;
-  if (subspaceHome) env.SUBSPACE_HOME = subspaceHome;
+  Object.assign(env, memoryServiceEnv().env);
   return env;
 }
 
@@ -528,6 +526,17 @@ function sentinelFakeStatePath() {
 // launchctl and never came back. 30s keeps it registered while a transient
 // condition clears.
 const LAUNCHD_THROTTLE_SECONDS = 30;
+// launchctl kickstart exit status for EALREADY: the job is mid-transition, so waiting can clear it.
+const LAUNCHD_EALREADY = 37;
+// A start may only be called failed after launchd's own timers: a job that exits
+// early is respawned no sooner than ThrottleInterval (30 s). The release wait
+// already ran in serviceStop, so the release timeout is margin here (it covers
+// ExitTimeOut plus slack for a start that still races a draining job). A fixed
+// 3 s window failed `helm service update` at high host load.
+export const LAUNCHD_START_DEADLINE_MS =
+  LAUNCHD_THROTTLE_SECONDS * 1000 + LAUNCHD_RELEASE_TIMEOUT_MS;
+// Unset ProcessType means launchd throttles CPU and I/O; Interactive is the only unthrottled value.
+const LAUNCHD_JOB_POLICY = `  <key>ThrottleInterval</key>\n  <integer>${LAUNCHD_THROTTLE_SECONDS}</integer>\n  <key>ProcessType</key>\n  <string>Interactive</string>`;
 const DAEMON_MAX_OLD_SPACE_MB = 256;
 const SENTINEL_DEFAULT_REPAIR_MODE = "restart_loaded_only";
 
@@ -542,8 +551,7 @@ export function sentinelPlistContent(scriptPath) {
     HELM_SENTINEL_REPAIR_MODE: repairMode,
   };
   if (process.env.HELM_CANONICAL_CHECKOUT) {
-    sentinelEnv.HELM_CANONICAL_CHECKOUT =
-      process.env.HELM_CANONICAL_CHECKOUT;
+    sentinelEnv.HELM_CANONICAL_CHECKOUT = process.env.HELM_CANONICAL_CHECKOUT;
   }
   // Run the sentinel from the repo source so Node's main-module detection
   // (import.meta.url === process.argv[1]) matches and the loop actually starts,
@@ -564,8 +572,7 @@ export function sentinelPlistContent(scriptPath) {
   <true/>
   <key>KeepAlive</key>
   <true/>
-  <key>ThrottleInterval</key>
-  <integer>${LAUNCHD_THROTTLE_SECONDS}</integer>
+${LAUNCHD_JOB_POLICY}
   <key>EnvironmentVariables</key>
   <dict>
 ${Object.entries(sentinelEnv)
@@ -606,8 +613,7 @@ export function plistContent(schedulerScriptPath) {
   <true/>
   <key>KeepAlive</key>
   <true/>
-  <key>ThrottleInterval</key>
-  <integer>${LAUNCHD_THROTTLE_SECONDS}</integer>
+${LAUNCHD_JOB_POLICY}
   <key>EnvironmentVariables</key>
   <dict>
 ${Object.entries(definition.env)
@@ -1096,14 +1102,17 @@ function waitForLaunchd(schedulerScriptPath, predicate, timeoutMs = 5000) {
   return status;
 }
 
-function assertLaunchdRunningStatus(status, action = "start") {
+function assertLaunchdRunningStatus(status, action = "start", context = {}) {
   const livePid =
     Number.isInteger(status?.pid) &&
     status.pid > 0 &&
     isProcessAlive(status.pid);
   if (status?.running === true && livePid) return status;
+  const { waitedMs = null, cause, details, note } = context;
+  const waited = waitedMs === null ? "" : ` after waiting ${waitedMs} ms`;
   const err = new Error(
-    `scheduler_service_not_running: launchd ${action} did not produce a running scheduler pid`,
+    `scheduler_service_not_running: launchd ${action} did not produce a running scheduler pid${waited}${note ? ` (${note})` : ""}`,
+    cause ? { cause } : undefined,
   );
   err.code = "scheduler_service_not_running";
   err.details = {
@@ -1112,8 +1121,48 @@ function assertLaunchdRunningStatus(status, action = "start") {
     running: Boolean(status?.running),
     pid: status?.pid || null,
     label: status?.label || schedulerLabel(),
+    waited_ms: waitedMs,
+    ...details,
   };
   throw err;
+}
+
+function kickstartContext(kick) {
+  if (!kick) return {};
+  const stderr = (kick.stderr || kick.stdout || "").trim();
+  return {
+    cause: new Error(stderr || `launchctl kickstart exited ${kick.status}`),
+    note: `kickstart exited ${kick.status}: ${stderr}`,
+    details: { kickstart_status: kick.status, kickstart_stderr: stderr },
+  };
+}
+
+// Poll until launchd reports a running pid or LAUNCHD_START_DEADLINE_MS passes.
+function startedLaunchd(schedulerScriptPath, path, kick = null) {
+  const began = Date.now();
+  let polls = 0;
+  const status = waitForLaunchd(
+    schedulerScriptPath,
+    (next) => {
+      polls += 1;
+      return next.running;
+    },
+    LAUNCHD_START_DEADLINE_MS,
+  );
+  const waitedMs = Date.now() - began;
+  const params = { path, polls, latency_ms: waitedMs };
+  if (!status.running) {
+    logLaunchd("error", "launchd_start_timeout", {
+      ...params,
+      deadline_ms: LAUNCHD_START_DEADLINE_MS,
+    });
+  } else if (polls > 1) {
+    logLaunchd("info", "launchd_start_waited", params);
+  }
+  return assertLaunchdRunningStatus(status, "start", {
+    waitedMs,
+    ...kickstartContext(kick),
+  });
 }
 
 function launchdStart(schedulerScriptPath) {
@@ -1121,41 +1170,41 @@ function launchdStart(schedulerScriptPath) {
   assertDevServiceConfiguration();
   const status = launchdStatus(schedulerScriptPath);
   if (!status.installed) {
+    assertNotStaleSnapshot(schedulerScriptPath, schedulerLabel());
     launchdInstall(schedulerScriptPath);
   }
   const current = launchdStatus(schedulerScriptPath);
-  if (!current.loaded) {
+  if (current.running) return assertLaunchdRunningStatus(current, "start");
+  const path = current.loaded ? "kickstart" : "bootstrap";
+  logLaunchd("info", "launchd_start_path", { path, label: schedulerLabel() });
+  let kick = null;
+  if (current.loaded) {
+    // Loaded with no pid under KeepAlive: mid-spawn or throttled. Plain kickstart
+    // starts a throttled job at once; -k would kill a process launchd just spawned.
+    const result = spawnSync("launchctl", ["kickstart", launchdTarget()], {
+      encoding: "utf8",
+    });
+    if (result.status !== 0) kick = result;
+  } else {
+    // RunAtLoad is spawning the job; wait for it rather than kickstart it.
     runCommand("launchctl", [
       "bootstrap",
       `gui/${process.getuid()}`,
       launchAgentPath(),
     ]);
   }
-  let afterBootstrap = waitForLaunchd(
-    schedulerScriptPath,
-    (next) => next.loaded || next.running,
-    3000,
-  );
-  if (afterBootstrap.running) {
-    return assertLaunchdRunningStatus(afterBootstrap, "start");
+  // Only EALREADY (mid-transition) can clear by waiting; any other status cannot.
+  if (kick && kick.status !== LAUNCHD_EALREADY) {
+    logLaunchd("error", "launchd_start_kickstart_failed", {
+      path,
+      status: kick.status,
+    });
+    assertLaunchdRunningStatus(current, "start", {
+      waitedMs: 0,
+      ...kickstartContext(kick),
+    });
   }
-  try {
-    runCommand("launchctl", ["kickstart", "-k", launchdTarget()]);
-  } catch (err) {
-    afterBootstrap = waitForLaunchd(
-      schedulerScriptPath,
-      (next) => next.running,
-      3000,
-    );
-    if (afterBootstrap.running) {
-      return assertLaunchdRunningStatus(afterBootstrap, "start");
-    }
-    throw err;
-  }
-  return assertLaunchdRunningStatus(
-    waitForLaunchd(schedulerScriptPath, (next) => next.running, 3000),
-    "start",
-  );
+  return startedLaunchd(schedulerScriptPath, path, kick);
 }
 
 function sentinelLaunchdProcessEnvironment(pid) {
@@ -1211,6 +1260,7 @@ function systemdInstall(schedulerScriptPath) {
   const path = systemdUnitPath();
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, systemdContent(schedulerScriptPath), "utf8");
+  tldrUnits.writeTldrUnits(serviceScriptPath(schedulerScriptPath));
   runCommand("systemctl", ["--user", "daemon-reload"]);
   return systemdStatus(schedulerScriptPath);
 }
@@ -1256,29 +1306,26 @@ function systemdStatus(schedulerScriptPath) {
 function systemdStart(schedulerScriptPath) {
   assertServiceMutationAllowed(schedulerScriptPath);
   assertDevServiceConfiguration();
-  const current = systemdStatus(schedulerScriptPath);
-  if (!current.installed) {
+  if (!systemdStatus(schedulerScriptPath).installed)
     systemdInstall(schedulerScriptPath);
-  }
   runCommand("systemctl", ["--user", "daemon-reload"]);
   runCommand("systemctl", ["--user", "enable", "--now", SYSTEMD_UNIT]);
   runCommand("systemctl", ["--user", "restart", SYSTEMD_UNIT]);
+  tldrUnits.startTldrUnits();
   return systemdStatus(schedulerScriptPath);
 }
 
 function systemdStop(schedulerScriptPath) {
   assertServiceMutationAllowed(schedulerScriptPath);
-  const current = systemdStatus(schedulerScriptPath);
-  if (current.installed) {
+  if (systemdStatus(schedulerScriptPath).installed)
     runCommand("systemctl", ["--user", "stop", SYSTEMD_UNIT]);
-  }
   return systemdStatus(schedulerScriptPath);
 }
 
 function systemdUninstall(schedulerScriptPath) {
   assertServiceMutationAllowed(schedulerScriptPath);
-  const current = systemdStatus(schedulerScriptPath);
-  if (current.installed) {
+  tldrUnits.removeTldrUnits();
+  if (systemdStatus(schedulerScriptPath).installed) {
     spawnSync("systemctl", ["--user", "disable", "--now", SYSTEMD_UNIT], {
       encoding: "utf8",
     });
@@ -1291,18 +1338,15 @@ function systemdUninstall(schedulerScriptPath) {
 export function serviceInstall(schedulerScriptPath) {
   assertNodeRuntimeContract();
   const mode = detectServiceMode();
-  const subspaceHome = resolveSubspaceHome();
+  const memoryActivity = memoryServiceEnv().activity;
   let result;
   if (mode === "fake") result = fakeInstall(schedulerScriptPath);
   else if (mode === "launchd") result = launchdInstall(schedulerScriptPath);
   else if (mode === "systemd") result = systemdInstall(schedulerScriptPath);
   else throw new Error("service mode unsupported on this platform");
-  appendActivityEvent({
-    type: "service.subspace_home",
-    kind: "service",
-    source: "cli",
-    data: subspaceHome,
-  });
+  for (const event of memoryActivity) {
+    appendActivityEvent({ ...event, source: "cli" });
+  }
   appendActivityEvent({
     type: "service_installed",
     source: "cli",
@@ -1535,6 +1579,7 @@ export function sentinelStart(schedulerScriptPath) {
   }
   let status = sentinelLaunchdStatus();
   if (!status.installed) {
+    assertNotStaleSnapshot(schedulerScriptPath, sentinelLabel());
     sentinelInstall(schedulerScriptPath);
     status = sentinelLaunchdStatus();
   }

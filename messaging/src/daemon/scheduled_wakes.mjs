@@ -72,6 +72,15 @@ export function cancelWakesForAttempt(db, attemptId, now) {
     .run(now, attemptId).changes;
 }
 
+// Cancels only pending rows: a fired row keeps its 1 h check (a quiet user-request status, ac-9akau).
+export function cancelUnfiredWakes(db, attemptId, now) {
+  return db
+    .prepare(
+      "UPDATE scheduled_wakes SET cancelled_at = ? WHERE attempt_id = ? AND cancelled_at IS NULL AND fired_at IS NULL",
+    )
+    .run(now, attemptId).changes;
+}
+
 // The requester was already told in this silence: another row of the attempt
 // ran its 1 h check and no update or complete has cancelled it since.
 export function toldThisSilence(db, wake) {
@@ -132,14 +141,19 @@ export function launchFailed(db, wake) {
 // taking its cut-off or limit note (limit_note.mjs) before the silence check; while the note is unread
 // (a usage limit can hold that launch for hours) the requester is not told.
 // Keys 1..3 = MAX_HOLDER_RETRIES (holder_failed_notice.mjs; an import would cycle).
+// A recover note (`recovery limit-ended`) suspends the notice while it is unread only while it is younger than that same window (read, as any note): nothing
+// may carry it (a session that never takes it), and an unread note must not silence the requester for good.
 const RETRY_SUSPENDS_SQL = `NOT EXISTS (
   SELECT 1 FROM messages m JOIN deliveries d ON d.message_id = m.id AND d.endpoint_id = w.endpoint_id
    WHERE m.app_id IN (SELECT id FROM applications) AND (m.idempotency_key IN ('holder-retry:' || w.attempt_id || ':1', 'holder-retry:' || w.attempt_id || ':2', 'holder-retry:' || w.attempt_id || ':3')
-          OR (m.idempotency_key >= 'holder-limit:' || w.attempt_id || ':' AND m.idempotency_key < 'holder-limit:' || w.attempt_id || ';'))
+          OR (m.idempotency_key >= 'holder-limit:' || w.attempt_id || ':' AND m.idempotency_key < 'holder-limit:' || w.attempt_id || ';')
+          OR (m.idempotency_key >= 'limit-recover:' || w.attempt_id || ':' AND m.idempotency_key < 'limit-recover:' || w.attempt_id || ';' AND (d.read_at IS NOT NULL OR m.created_at > ?)))
      AND (d.read_at IS NULL OR d.read_at > ?))`;
 
+const SILENCE_WINDOW_MS = 60 * 60 * 1000;
+
 export function dueRewakes(db, now) {
-  const hourAgo = new Date(Date.parse(now) - 60 * 60 * 1000).toISOString();
+  const hourAgo = new Date(Date.parse(now) - SILENCE_WINDOW_MS).toISOString();
   return db
     .prepare(
       `SELECT w.* FROM scheduled_wakes w
@@ -147,7 +161,7 @@ export function dueRewakes(db, now) {
           AND (w.rewake_at <= ? OR ${LAUNCH_FAILED_SQL}) AND ${RETRY_SUSPENDS_SQL}
         ORDER BY w.rewake_at, w.wake_id`,
     )
-    .all(now, hourAgo);
+    .all(now, hourAgo, hourAgo);
 }
 
 // An unread scheduled-wake delivery: lets the stale-window check spare the endpoint.

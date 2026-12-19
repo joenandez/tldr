@@ -22,13 +22,14 @@ import {
 import { reserveNoticeRefusals, showNoticeRefusal } from "./hook_ack_gate.mjs";
 import {
   claimNotice,
+  keepClaimsInTail,
   markNoticeShown,
+  readNoticeTail,
   releaseNotice,
   shownSnapshot,
 } from "./notice_ledger.mjs";
 
-// The daemon trims past 64 KiB, so a tail this size holds every live notice.
-export const NOTICE_TAIL_BYTES = 64 * 1024;
+export { NOTICE_TAIL_BYTES, readNoticeTail } from "./notice_ledger.mjs";
 
 function readOrNull(file) {
   try {
@@ -53,35 +54,6 @@ export function markCapturedWatermarkSeen(paths, watermark) {
     } catch {}
     fs.rmSync(temporary, { force: true });
     throw err;
-  }
-}
-
-/** Complete JSON lines of the file's last NOTICE_TAIL_BYTES; a torn last line waits for the next read. */
-export function readNoticeTail(file) {
-  let fd;
-  try {
-    fd = fs.openSync(file, "r");
-  } catch (error) {
-    if (error.code === "ENOENT") return [];
-    throw error;
-  }
-  try {
-    const { size } = fs.fstatSync(fd);
-    const start = Math.max(0, size - NOTICE_TAIL_BYTES);
-    const buffer = Buffer.alloc(size - start);
-    const read = fs.readSync(fd, buffer, 0, buffer.length, start);
-    const lines = buffer.subarray(0, read).toString("utf8").split("\n");
-    lines.pop(); // "" after the last newline, or a torn line still being written
-    if (start > 0) lines.shift(); // a line cut by the tail's start
-    return lines.flatMap((line) => {
-      try {
-        return [JSON.parse(line)];
-      } catch {
-        return [];
-      }
-    });
-  } finally {
-    fs.closeSync(fd);
   }
 }
 
@@ -167,7 +139,8 @@ function claimUnseen(paths, isShown, notices) {
     if (claim?.claimed) claimed.push(notice);
     else if (claim && claim.reason !== "shown") deferred += 1;
   }
-  return { claimed, deferred };
+  const kept = keepClaimsInTail(paths, claimed);
+  return { claimed: kept, deferred: deferred + claimed.length - kept.length };
 }
 
 /**
@@ -189,14 +162,14 @@ function claimUnseen(paths, isShown, notices) {
  */
 export function readUnseenNotices(paths, session) {
   const watermark = readWatermark(paths);
+  // Before the notice tail: a row compacted away after this snapshot belongs to a line the tail read no longer sees (ac-jfv.255).
+  const isShown = shownSnapshot(paths);
   const owned = watermark ? safeOwnedNotices(paths, session) : [];
   const eligible = session.subagent
     ? owned.filter((notice) => !isUserNotice(notice))
     : owned;
   const leftForMain = owned.length - eligible.length;
-  // Before claiming: the shown ledger must be read as it was before this hook.
   const identity = watermark ? watermarkIdentity(watermark) : {};
-  const isShown = shownSnapshot(paths);
   const found = owned.some((notice) =>
     isWatermarkNotice(isShown, notice, identity),
   );

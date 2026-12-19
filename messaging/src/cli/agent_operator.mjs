@@ -1,6 +1,6 @@
 // Operator verbs outside a session (ac-3d5.95, drive-liveness T5):
-// `agent status --work <id> --operator` and `agent cancel --work <id> --operator
-// --reason <text>`. Same trust as `agent sessions` without a caller: the same
+// `agent status --work <id> --operator`, `agent cancel --work <id> --operator
+// --reason <text>`, and `agent show --message <id> --operator` (ac-3d5.153.1). Same trust as `agent sessions` without a caller: the same
 // user, over the local socket, with the state root's credentials. Nothing here
 // registers a session.
 
@@ -11,6 +11,9 @@ import {
   runAgentCommand,
   workChain,
 } from "./agent_commands.mjs";
+import { operatorInterrupt } from "./agent_events.mjs";
+import { operatorNudge } from "./agent_nudge.mjs";
+import { operatorSupersede } from "./agent_supersede.mjs";
 import { deriveSessionState, ownerFacts } from "./agent_sessions.mjs";
 
 // No caller: nothing is "you", so waiting-on reads "them" and no offer is pending.
@@ -178,24 +181,74 @@ export async function operatorCancel(client, command) {
   };
 }
 
+/** One message by id, read-only: origin, time, body, thread. Never marks it received. */
+export async function operatorShow(client, command) {
+  let message;
+  try {
+    message = await client.request("message.operator_show", {
+      message_id: command.messageId,
+    });
+  } catch (error) {
+    if (error?.details?.reason === "message_not_found")
+      throw new AgentCommandError("message_not_found", error.message, {
+        details: { message_id: command.messageId },
+      });
+    if (error?.details?.reason === "message_ambiguous")
+      throw new AgentCommandError("message_ambiguous", error.message, {
+        details: {
+          prefix: error.details.prefix,
+          count: error.details.count,
+        },
+      });
+    if (/unknown operation: message\.operator_show/.test(error?.message ?? ""))
+      throw new AgentCommandError(
+        "daemon_too_old",
+        "the running daemon predates agent show --operator; restart it on the current build",
+        { details: { daemon_message: error.message } },
+      );
+    throw error;
+  }
+  const { message_id, origin, created_at, body, conversation_id } = message;
+  return {
+    message_id,
+    origin,
+    created_at,
+    body,
+    conversation_id,
+    rendered: `${message_id} · ${origin} · ${created_at} · thread ${conversation_id}\n${body}`,
+  };
+}
+
+const OPERATOR_VERBS = {
+  cancel: operatorCancel,
+  interrupt: operatorInterrupt,
+  nudge: operatorNudge,
+  show: operatorShow,
+  status: operatorStatus,
+  supersede: operatorSupersede,
+};
+
 /** Builds its own client (the verb is session-less), runs the verb, logs the boundary, and always closes the client. */
 export async function runOperatorVerb(command, openClient, log = () => {}) {
   const startedAt = Date.now();
   const params = {
     verb: command.command,
     work_id: command.workId,
+    message_id: command.messageId ?? null,
+    by_work_id: command.byWorkId ?? null,
     timeout_ms: command.deadlineMs ?? null,
   };
   let client;
   try {
     client = await openClient();
-    const result = await (command.command === "cancel"
-      ? operatorCancel(client, command)
-      : operatorStatus(client, command));
+    const result = await OPERATOR_VERBS[command.command](client, command);
     log({
       event: "agent_operator",
       params,
-      result: { work_status: result.work_status ?? result.outcome },
+      result: {
+        work_status: result.work_status ?? result.outcome,
+        origin: result.origin,
+      },
       status: "ok",
       latency_ms: Date.now() - startedAt,
     });

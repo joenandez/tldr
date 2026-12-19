@@ -260,7 +260,7 @@ export async function runTldrAgentDaemonHealthServer({
   unref = false,
   onListen = null,
   evaluateHealth = evaluateTldrAgentDaemonHealth,
-  runtimeIdentity = tldrAgentSourceIdentity(),
+  runtimeIdentity, // unset: read on the first /livez, not before the daemon's first tick
 } = {}) {
   const server = createServer((request, response) => {
     const pathname = new URL(request.url || "/", `http://${host}:${port}`)

@@ -60,16 +60,20 @@ export function selectablePendingSql(alias, runtimes, nowIso) {
           -- A representative already in flight is the endpoint's bounded
           -- launch fence. Its completion/failure/expiry releases eligibility
           -- without adding another lease or endpoint state.
+          -- Starts from this endpoint's claimed requests (a seek), then asks each for its live
+          -- claim, so the fence never walks claim history (ac-srg29.5).
           AND NOT EXISTS (
             SELECT 1
               FROM resume_requests active
-              JOIN claims active_claim
-                ON active_claim.resource_type = 'resume_request'
-               AND active_claim.resource_id = active.id
-               AND active_claim.state = 'claimed'
              WHERE active.endpoint_id = ${alias}.endpoint_id
                AND active.state = 'claimed'
-               AND active_claim.lease_expires_at > ?
+               AND EXISTS (
+                 SELECT 1 FROM claims active_claim
+                  WHERE active_claim.resource_type = 'resume_request'
+                    AND active_claim.resource_id = active.id
+                    AND active_claim.state = 'claimed'
+                    AND active_claim.lease_expires_at > ?
+               )
           )`,
     params: [...resumableEndpointParams(), ...runtimes.ids, nowIso],
   };

@@ -60,6 +60,9 @@ function receiptRows(db, owner, appId) {
       ),
     );
     // Oldest first: a row this owner cannot receipt now holds every later one.
+    // shortcut: a stamped body whose own work closed after the brief, behind an
+    // older closed notice, stops here and stays unread (safe, ac-jfv.254.2.4);
+    // upgrade if `stopped_at` shows up in endpoint_busy_brief_receipt logs.
     if (!outcome) {
       stoppedAt = messageId;
       break;

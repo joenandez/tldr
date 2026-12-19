@@ -25,11 +25,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { withoutSessionEnv } from "../protocol/session_env.mjs";
-import {
-  ownerLockRelease,
-  readBootstrapLockOwner,
-  tryOwnerLock,
-} from "./bootstrap.mjs";
+import { tryOwnerLock } from "./bootstrap.mjs";
+import { recordOwner } from "./detach_claim.mjs";
 import { appendLog, errorFields } from "./detach_log.mjs";
 import {
   DRAIN_VERB,
@@ -101,6 +98,7 @@ export function runDetached(
     },
   );
   // The claim outlives this process: it names the child, which adopts it. No pid: no child will, so give it back.
+  // Null when its worker already ran and released (or a reclaim took it): nothing left to name (ac-jfv.277).
   child.pid ? recordOwner(lock, child.pid, claim) : release();
   // The payload stays pending, so the next job's worker runs it.
   child.on("error", (error) => {
@@ -233,7 +231,8 @@ async function drainPending(job) {
 
 function acquireJobLock(paths, verb, claim) {
   const lock = lockPath(paths, verb);
-  const release = adoptClaim(lock, claim) ?? tryOwnerLock(lock);
+  // The worker a foreground spawned adopts the lock that foreground claimed for it.
+  const release = recordOwner(lock, process.pid, claim) ?? tryOwnerLock(lock);
   if (!release) return null;
   // A handler that calls process.exit mid-job skips `finally`.
   process.once("exit", release);
@@ -241,25 +240,6 @@ function acquireJobLock(paths, verb, claim) {
     process.removeListener("exit", release);
     release();
   };
-}
-
-/** The worker a foreground spawned takes over the lock that foreground claimed for it. */
-function adoptClaim(lock, claim) {
-  // String(): an absent claim never matches, not even a lock with no readable owner.
-  if (readBootstrapLockOwner(lock)?.token !== String(claim)) return null;
-  recordOwner(lock, process.pid, claim);
-  return ownerLockRelease(lock, claim);
-}
-
-/** Names `pid` as the owner of this claim's lock (atomic replace, so a liveness check never reads half a file). */
-function recordOwner(lock, pid, claim) {
-  const temp = path.join(lock, `owner.${process.pid}.tmp`);
-  fs.writeFileSync(
-    temp,
-    `${JSON.stringify({ pid, token: claim, started_at: new Date().toISOString() })}\n`,
-    { mode: 0o600 },
-  );
-  fs.renameSync(temp, path.join(lock, "owner.json"));
 }
 
 /** Takes the pending payload by rename, so a newer one written meanwhile stays pending. */

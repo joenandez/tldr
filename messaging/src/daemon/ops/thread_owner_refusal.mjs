@@ -2,6 +2,7 @@
 // owner, as an offered session's accept or decline, or as work the sender holds; the rest is refused.
 import { TightbeamError } from "../../protocol/envelope.mjs";
 import { tightbeamCommandName } from "../../cli/package_context.mjs";
+import { supersededRequesterEndpoints } from "../supersession.mjs";
 import { newest, ownersOf } from "./thread_owners.mjs";
 
 // A session that holds an open obligation must be able to update or close it, or that work can never
@@ -25,23 +26,59 @@ function holdsNamedWork(db, { conversationId, effect, requireCustody }) {
   }
 }
 
+// An operator superseded this thread's work into closed work the sender had asked for (acad-48 T3):
+// its plain follow-ups are the point of the link, so they are admitted here.
+const followsSupersededWork = (db, { conversationId, effect }) =>
+  effect.type === "none" &&
+  supersededRequesterEndpoints(db, conversationId).some(
+    (id) => newest(db, id) === effect.sender_endpoint_id,
+  );
+
+const actsOnOwnWork = (db, args) =>
+  holdsNamedWork(db, args) || followsSupersededWork(db, args);
+
+const principalOf = (db, endpointId) =>
+  db.prepare("SELECT principal_id FROM endpoints WHERE id = ?").get(endpointId)
+    ?.principal_id;
+
+// ac-9akau: any session of an agent may post a plain follow-up (a `none` effect) in a thread where a
+// user wrote to that agent, so it never forks a new thread. Work effects keep their custody check
+// (actsOnOwnWork), and agent-to-agent threads keep one writer per side.
+const userWroteHere = (db, conversationId) =>
+  Boolean(
+    db
+      .prepare(
+        "SELECT 1 FROM messages WHERE conversation_id = ? AND origin_channel_route_id IS NOT NULL LIMIT 1",
+      )
+      .get(conversationId),
+  );
+
+const sameAgentInUserThread = (db, { conversationId, effect }, owners) =>
+  effect.type === "none" &&
+  owners.some(
+    (id) => principalOf(db, id) === principalOf(db, effect.sender_endpoint_id),
+  ) &&
+  userWroteHere(db, conversationId);
+
+const ownerOrSameAgent = (db, args, owners) =>
+  owners.some((id) => newest(db, id) === args.effect.sender_endpoint_id) ||
+  sameAgentInUserThread(db, args, owners);
+
 const isAdmitted = (db, args, owners) =>
   owners.length === 0 ||
-  owners.some((id) => newest(db, id) === args.effect.sender_endpoint_id) ||
+  ownerOrSameAgent(db, args, owners) ||
   ["handoff.accept", "handoff.decline"].includes(args.effect.type) ||
-  holdsNamedWork(db, args);
+  actsOnOwnWork(db, args);
 
 // The owner a refused sender is told to reach: the owner on its own side (same principal), else the
 // target owner, as its newest endpoint. `agent send --to session:` takes a provider session id, and
 // only a live endpoint that has one can be sent to; a placeholder or restart window has none yet.
 function ownerToReach(db, owners, senderEndpointId) {
-  const principalOf = (id) =>
-    db.prepare("SELECT principal_id FROM endpoints WHERE id = ?").get(id)
-      ?.principal_id;
   const owner = newest(
     db,
-    owners.find((id) => principalOf(id) === principalOf(senderEndpointId)) ??
-      owners.at(-1),
+    owners.find(
+      (id) => principalOf(db, id) === principalOf(db, senderEndpointId),
+    ) ?? owners.at(-1),
   );
   const row = db
     .prepare("SELECT provider_session_id, state FROM endpoints WHERE id = ?")

@@ -14,6 +14,7 @@ import { spawnSync } from "node:child_process";
 import { parseArgs, commandName, output, fail } from "./lib/json_io.mjs";
 import { TASKS_COMMAND } from "./lib/helm_context.mjs";
 import { RELEASE_HELD_HELP, runReleaseHeld } from "./cli/release_held.mjs";
+import { NEXT_DUE_HELP, runNextDue } from "./cli/next_due.mjs";
 import {
   ensureWorkspaceConfigDir,
   helmHome,
@@ -73,7 +74,7 @@ import {
   publicEventsPath,
 } from "./lib/read_store.mjs";
 import {
-  academyProviderDefault,
+  resolveProviderDefault,
   bulkDeleteByTag,
   bulkSetPausedByTag,
   cloneJob,
@@ -86,6 +87,7 @@ import {
   validateJob,
   validationDiagnostics,
 } from "./lib/job_service.mjs";
+import { withCallerProviderConfig } from "./lib/integrations/academy_provider.mjs";
 import {
   cancelJob,
   dispatchScope,
@@ -175,6 +177,7 @@ function usage() {
       "pause",
       "resume",
       "release-held",
+      "next-due",
       "list",
       "list-all",
       "get",
@@ -284,6 +287,7 @@ const HELP_COMMANDS = [
   "pause",
   "resume",
   "release-held",
+  "next-due",
   "service status",
   "service update",
   "system migrate-home",
@@ -296,8 +300,7 @@ const HELP_CATALOG = {
   service: {
     command: "service",
     summary: "Manage the Helm scheduler and service definitions.",
-    usage:
-      `${TASKS_COMMAND} service <status|update|restart|start|stop|install|uninstall>`,
+    usage: `${TASKS_COMMAND} service <status|update|restart|start|stop|install|uninstall>`,
     required: [],
     available_commands: [
       "service status",
@@ -350,8 +353,7 @@ const HELP_CATALOG = {
   report: {
     command: "report",
     summary: "Report the outcome of the current managed agent run.",
-    usage:
-      `${TASKS_COMMAND} report --status <ok|fail> --summary <text> [--origin-thread <id> --completion-message <id>] [--run <run-id>] [--job <job-id>]`,
+    usage: `${TASKS_COMMAND} report --status <ok|fail> --summary <text> [--origin-thread <id> --completion-message <id>] [--run <run-id>] [--job <job-id>]`,
     required: ["--status <ok|fail>      Required for managed assignment runs."],
     options: [
       "--summary <text>        One-line outcome summary.",
@@ -366,8 +368,7 @@ const HELP_CATALOG = {
     examples: [
       {
         label: "report successful work from a managed run",
-        command:
-          `${TASKS_COMMAND} report --status ok --summary "Completed the requested work"`,
+        command: `${TASKS_COMMAND} report --status ok --summary "Completed the requested work"`,
       },
     ],
     notes: [
@@ -379,8 +380,7 @@ const HELP_CATALOG = {
     command: "schedule",
     summary:
       "Create runnable scheduled work and activate the workspace runtime.",
-    usage:
-      `${TASKS_COMMAND} schedule --cwd <path> --id <id> <schedule> ( --prompt <text> --provider <agent> | --prompt-file <path> --provider <agent> | --command <cmd> [-- <args...>] )`,
+    usage: `${TASKS_COMMAND} schedule --cwd <path> --id <id> <schedule> ( --prompt <text> --provider <agent> | --prompt-file <path> --provider <agent> | --command <cmd> [-- <args...>] )`,
     required: [
       "--id <id>",
       "--prompt/--prompt-file + --provider for managed agents, or --command <executable> for deterministic jobs",
@@ -413,27 +413,24 @@ const HELP_CATALOG = {
       "--prompt-file <path>",
       "--tags <a,b,c>",
       "--timeout-sec <seconds>",
+      "--next-work-check-json <json|null>",
     ],
     examples: [
       {
         label: "managed Codex agent one week from now",
-        command:
-          `${TASKS_COMMAND} schedule --cwd "$PWD" --id metrics-analysis --in 1w --prompt "Analyze metrics and summarize findings" --provider codex`,
+        command: `${TASKS_COMMAND} schedule --cwd "$PWD" --id metrics-analysis --in 1w --prompt "Analyze metrics and summarize findings" --provider codex`,
       },
       {
         label: "managed Codex agent at exact time",
-        command:
-          `${TASKS_COMMAND} schedule --cwd "$PWD" --id metrics-analysis --once-at 2026-05-11T09:00:00-07:00 --prompt "Analyze metrics and summarize findings" --provider codex`,
+        command: `${TASKS_COMMAND} schedule --cwd "$PWD" --id metrics-analysis --once-at 2026-05-11T09:00:00-07:00 --prompt "Analyze metrics and summarize findings" --provider codex`,
       },
       {
         label: "managed Claude recurring prompt file",
-        command:
-          `${TASKS_COMMAND} schedule --cwd "$PWD" --id weekly-review --cron "0 9 * * 1" --timezone America/Los_Angeles --prompt-file prompts/weekly-review.md --provider claude`,
+        command: `${TASKS_COMMAND} schedule --cwd "$PWD" --id weekly-review --cron "0 9 * * 1" --timezone America/Los_Angeles --prompt-file prompts/weekly-review.md --provider claude`,
       },
       {
         label: "deterministic command job",
-        command:
-          `${TASKS_COMMAND} schedule --cwd "$PWD" --id nightly-sync --cron "0 3 * * *" --timezone America/Los_Angeles --command node -- scripts/nightly-sync.mjs`,
+        command: `${TASKS_COMMAND} schedule --cwd "$PWD" --id nightly-sync --cron "0 3 * * *" --timezone America/Los_Angeles --command node -- scripts/nightly-sync.mjs`,
       },
       {
         label: "json job",
@@ -444,20 +441,20 @@ const HELP_CATALOG = {
       "Use --provider with --prompt or --prompt-file for managed agent jobs; Helm owns argv, prompt injection, session capture, and resume metadata.",
       "Use --command for deterministic non-agent subprocesses. JSON jobs use process.command and process.args for command jobs.",
       "Everything after -- is passed as literal subprocess args. Use either -- or --args-json, not both.",
+      '--next-work-check-json \'{"command":"/abs/path","args":[],"env":{}}\' lets a job tell `next-due --host-pause` when it next has work (stdout: {"next_work_at": <iso>|null}); a stopped host is then not woken for slots before that time. null clears it; any failure keeps the plain slot.',
       "schedule validates, activates the service, writes the job, and returns activation.scope_registered, activation.service_running, activation.health, and activation.will_dispatch.",
       "--replace redefines an existing job from exactly the flags given; omitted definition fields are dropped. Run history and an operator pause carry over, and the next run time is kept unless the schedule changed.",
       "--merge upserts: it creates the job if missing, otherwise changes only the fields given and keeps the rest (conditions, env, metadata, schedule.misfire_grace_sec, ...). Run history and an operator pause carry over as with --replace. Prefer --merge for idempotent re-registration.",
       "Command jobs return after a short startup window but stay running: history records the command's real exit (success, or failure with exit_code_N) when it ends.",
       "Agent and provider jobs hand off once their session starts: history shows the run as started (last_status: started) until the session ends, then success, or failure with exit_code_N or signal_<SIG>.",
-      "A provider that decides not to start a session exits 0 after printing one stdout line {\"type\":\"helm.skip\",\"version\":1,\"reason\":\"<code>\",...}; the run is recorded as skipped with that reason and no fallback agent runs.",
+      'A provider that decides not to start a session exits 0 after printing one stdout line {"type":"helm.skip","version":1,"reason":"<code>",...}; the run is recorded as skipped with that reason and no fallback agent runs.',
     ],
   },
   create: {
     command: "create",
     summary:
       "Create a stored job and register its scope into the dispatch rotation. Pass --activate to also ensure the supervised service is running and healthy.",
-    usage:
-      `${TASKS_COMMAND} create --cwd <path> --id <id> <schedule> --command <cmd> [--activate]`,
+    usage: `${TASKS_COMMAND} create --cwd <path> --id <id> <schedule> --command <cmd> [--activate]`,
     required: [
       "--id <id>",
       "--command <executable> or --prompt <text>",
@@ -475,8 +472,7 @@ const HELP_CATALOG = {
     examples: [
       {
         label: "draft job",
-        command:
-          `${TASKS_COMMAND} create --cwd "$PWD" --id draft-review --in 1h --command echo -- "review later"`,
+        command: `${TASKS_COMMAND} create --cwd "$PWD" --id draft-review --in 1h --command echo -- "review later"`,
       },
     ],
     notes: [
@@ -501,8 +497,7 @@ const HELP_CATALOG = {
     examples: [
       {
         label: "validate json",
-        command:
-          `cat job.json | ${TASKS_COMMAND} validate --cwd "$PWD" --stdin --pretty`,
+        command: `cat job.json | ${TASKS_COMMAND} validate --cwd "$PWD" --stdin --pretty`,
       },
     ],
     notes: [
@@ -551,7 +546,10 @@ const HELP_CATALOG = {
       "--limit <n>",
     ],
     examples: [
-      { label: "list jobs", command: `${TASKS_COMMAND} list --cwd "$PWD" --pretty` },
+      {
+        label: "list jobs",
+        command: `${TASKS_COMMAND} list --cwd "$PWD" --pretty`,
+      },
     ],
     notes: [],
   },
@@ -578,8 +576,7 @@ const HELP_CATALOG = {
     examples: [
       {
         label: "recent runs",
-        command:
-          `${TASKS_COMMAND} history --cwd "$PWD" --id metrics-analysis --limit 20 --pretty`,
+        command: `${TASKS_COMMAND} history --cwd "$PWD" --id metrics-analysis --limit 20 --pretty`,
       },
     ],
     notes: [],
@@ -587,8 +584,7 @@ const HELP_CATALOG = {
   logs: {
     command: "logs",
     summary: "Read stdout or stderr logs for the latest or selected run.",
-    usage:
-      `${TASKS_COMMAND} logs --cwd <path> --id <id> [--stdout|--stderr] [--run-id <run-id>]`,
+    usage: `${TASKS_COMMAND} logs --cwd <path> --id <id> [--stdout|--stderr] [--run-id <run-id>]`,
     required: ["--id <id>"],
     options: ["--stdout", "--stderr", "--run-id <run-id>", "--follow"],
     examples: [
@@ -608,8 +604,7 @@ const HELP_CATALOG = {
     examples: [
       {
         label: "active run",
-        command:
-          `${TASKS_COMMAND} job-status --cwd "$PWD" --id metrics-analysis --pretty`,
+        command: `${TASKS_COMMAND} job-status --cwd "$PWD" --id metrics-analysis --pretty`,
       },
     ],
     notes: [
@@ -651,8 +646,7 @@ const HELP_CATALOG = {
     examples: [
       {
         label: "run now",
-        command:
-          `${TASKS_COMMAND} run-now --cwd "$PWD" --id metrics-analysis --pretty`,
+        command: `${TASKS_COMMAND} run-now --cwd "$PWD" --id metrics-analysis --pretty`,
       },
     ],
     notes: ["run is an alias for run-now."],
@@ -703,8 +697,7 @@ const HELP_CATALOG = {
     command: "system migrate-home",
     summary:
       "Rewrite stored absolute paths from an old Helm home prefix to a new one after the home was renamed.",
-    usage:
-      `${TASKS_COMMAND} system migrate-home --from <old-helm-home-abs-path> --to <new-helm-home-abs-path> [--dry-run] --json`,
+    usage: `${TASKS_COMMAND} system migrate-home --from <old-helm-home-abs-path> --to <new-helm-home-abs-path> [--dry-run] --json`,
     required: ["--from <abs-path>", "--to <abs-path>"],
     options: [
       "--from <abs-path>      Old Helm home prefix to rewrite; may be missing or a symlink.",
@@ -716,8 +709,7 @@ const HELP_CATALOG = {
     examples: [
       {
         label: "preview the Phase E rewrite",
-        command:
-          `${TASKS_COMMAND} system migrate-home --from "$HOME/.helm" --to "$HOME/.tldr-agents/helm" --dry-run --json`,
+        command: `${TASKS_COMMAND} system migrate-home --from "$HOME/.helm" --to "$HOME/.tldr-agents/helm" --dry-run --json`,
       },
     ],
     notes: [
@@ -753,8 +745,7 @@ const HELP_CATALOG = {
   "dev-daemon": {
     command: "dev-daemon",
     summary: "Run an isolated development scheduler daemon.",
-    usage:
-      `${TASKS_COMMAND} dev-daemon <up|status|down> --name <name> [--port <port>]`,
+    usage: `${TASKS_COMMAND} dev-daemon <up|status|down> --name <name> [--port <port>]`,
     required: ["--name <task-or-branch>"],
     options: ["--name <name>", "--port <non-45173>", "--pretty"],
     examples: [
@@ -791,8 +782,7 @@ const HELP_CATALOG = {
   "desired-state": {
     command: "desired-state",
     summary: "Inspect or set the durable scheduler desired state.",
-    usage:
-      `${TASKS_COMMAND} desired-state set --mode <disabled|live> [--lockout <reason|none>] [--outbound-mode <disabled|dry_run|allowlist|live>]`,
+    usage: `${TASKS_COMMAND} desired-state set --mode <disabled|live> [--lockout <reason|none>] [--outbound-mode <disabled|dry_run|allowlist|live>]`,
     required: [],
     options: [
       "--mode <mode>",
@@ -806,8 +796,7 @@ const HELP_CATALOG = {
     examples: [
       {
         label: "emergency lockout",
-        command:
-          `${TASKS_COMMAND} desired-state set --mode disabled --lockout emergency --cwd "$PWD"`,
+        command: `${TASKS_COMMAND} desired-state set --mode disabled --lockout emergency --cwd "$PWD"`,
       },
     ],
     notes: [
@@ -823,8 +812,7 @@ const HELP_CATALOG = {
     examples: [
       {
         label: "cancel a scheduled job",
-        command:
-          `${TASKS_COMMAND} cancel --cwd "$PWD" --id metrics-analysis --pretty`,
+        command: `${TASKS_COMMAND} cancel --cwd "$PWD" --id metrics-analysis --pretty`,
       },
     ],
     notes: [
@@ -836,8 +824,7 @@ const HELP_CATALOG = {
     command: "update",
     summary:
       "Apply a partial patch to an existing job (reschedule, retarget, retag).",
-    usage:
-      `${TASKS_COMMAND} update --cwd <path> --id <id> ( --patch-file <path> | --stdin | flags )`,
+    usage: `${TASKS_COMMAND} update --cwd <path> --id <id> ( --patch-file <path> | --stdin | flags )`,
     required: ["--id <id> (or id inside the patch payload)"],
     options: [
       "--patch-file <path>       JSON patch with the fields to merge.",
@@ -854,8 +841,7 @@ const HELP_CATALOG = {
     examples: [
       {
         label: "reschedule a one-off",
-        command:
-          `${TASKS_COMMAND} update --cwd "$PWD" --id metrics-analysis --once-at 2026-05-18T09:00:00-07:00 --pretty`,
+        command: `${TASKS_COMMAND} update --cwd "$PWD" --id metrics-analysis --once-at 2026-05-18T09:00:00-07:00 --pretty`,
       },
       {
         label: "patch from stdin",
@@ -876,8 +862,7 @@ const HELP_CATALOG = {
     examples: [
       {
         label: "delete one job",
-        command:
-          `${TASKS_COMMAND} delete --cwd "$PWD" --id metrics-analysis --pretty`,
+        command: `${TASKS_COMMAND} delete --cwd "$PWD" --id metrics-analysis --pretty`,
       },
       {
         label: "bulk delete by tag",
@@ -925,6 +910,7 @@ const HELP_CATALOG = {
     notes: [],
   },
   "release-held": RELEASE_HELD_HELP,
+  "next-due": NEXT_DUE_HELP,
   onboard: {
     command: "onboard",
     summary:
@@ -949,13 +935,11 @@ const HELP_CATALOG = {
       },
       {
         label: "non-interactive",
-        command:
-          `${TASKS_COMMAND} onboard --non-interactive --name Joe --email joe@example.com`,
+        command: `${TASKS_COMMAND} onboard --non-interactive --name Ada --email ada@example.com`,
       },
       {
         label: "switch primary agent",
-        command:
-          `${TASKS_COMMAND} onboard --reconfigure agents --non-interactive --primary-agent codex --secondary-agent claude --fallback-policy always`,
+        command: `${TASKS_COMMAND} onboard --reconfigure agents --non-interactive --primary-agent codex --secondary-agent claude --fallback-policy always`,
       },
     ],
     test_edge_cases: [
@@ -988,13 +972,11 @@ function helpPayload(command = null) {
     common_workflows: [
       {
         label: "schedule one-off work",
-        command:
-          `${TASKS_COMMAND} schedule --cwd "$PWD" --id metrics-analysis --in 1w --prompt "Analyze metrics and summarize findings" --provider codex`,
+        command: `${TASKS_COMMAND} schedule --cwd "$PWD" --id metrics-analysis --in 1w --prompt "Analyze metrics and summarize findings" --provider codex`,
       },
       {
         label: "schedule recurring work",
-        command:
-          `${TASKS_COMMAND} schedule --cwd "$PWD" --id nightly-digest --cron "0 23 * * *" --timezone America/Los_Angeles --prompt-file prompts/nightly-digest.md --provider claude`,
+        command: `${TASKS_COMMAND} schedule --cwd "$PWD" --id nightly-digest --cron "0 23 * * *" --timezone America/Los_Angeles --prompt-file prompts/nightly-digest.md --provider claude`,
       },
       {
         label: "refresh installed skills after updating Helm",
@@ -1261,9 +1243,8 @@ async function readRuntimeControlState() {
 }
 
 async function assertSchedulerStartAllowed() {
-  const { assertDesiredStateAllowsStart, assertHelmHomeSafe } = await import(
-    "./lib/runtime_store.mjs"
-  );
+  const { assertDesiredStateAllowsStart, assertHelmHomeSafe } =
+    await import("./lib/runtime_store.mjs");
   const desiredState = assertDesiredStateAllowsStart({ initialize: false });
   const helmHomeSafety = assertHelmHomeSafe();
   return { desiredState, helmHomeSafety };
@@ -1437,7 +1418,7 @@ function buildExecutionHintsFromFlags(flags) {
   if (flags["academy-runtime"] !== undefined)
     providerConfig.academy_runtime =
       flags["academy-runtime"] === "null" ? null : flags["academy-runtime"];
-  const permission_mode = flags["permission-mode"]; // an Academy/copilot job needs it
+  const permission_mode = flags["permission-mode"]; // a copilot job needs it
   if (permission_mode) providerConfig.runtime_options = { permission_mode };
   if (Object.keys(providerConfig).length > 0)
     hints.provider_config = providerConfig;
@@ -1610,23 +1591,26 @@ function resolveInputObject(flags, scope, partial = false, trailingArgs = []) {
 
 // Only for new agent/prompt jobs: command (process) jobs run no provider.
 // Rewrites a missing provider, claude or codex; any other provider stays.
-function withAcademyProviderDefault(raw, scope) {
+function withProviderDefault(raw, scope) {
   const hints = raw?.execution_hints;
-  if (!raw || raw.process) return raw;
-  if (hints?.provider_config?.academy_agent !== undefined) return raw;
   // JSON null is an explicit "no provider", unlike an omitted key.
-  if (hints?.provider === null) return raw;
-  const academy = academyProviderDefault(scope.cwd, hints?.provider ?? null);
-  if (!academy) return raw;
+  const leaveAlone =
+    !raw ||
+    raw.process ||
+    hints?.provider_config?.academy_agent !== undefined ||
+    hints?.provider === null;
+  const resolved =
+    !leaveAlone && resolveProviderDefault(scope.cwd, hints?.provider ?? null);
+  if (!resolved) return raw;
   return {
     ...raw,
     execution_hints: {
       ...hints,
-      provider: academy.provider,
-      provider_config: {
-        ...academy.provider_config,
-        ...hints?.provider_config,
-      },
+      provider: resolved.provider,
+      provider_config: withCallerProviderConfig(
+        resolved.provider_config,
+        hints?.provider_config,
+      ),
     },
   };
 }
@@ -1827,11 +1811,8 @@ async function run() {
   // Runs before scope resolution: it works on the explicit --to home only and
   // must not resolve, create, or write the default Helm home.
   if (cmd === "system.migrate-home") {
-    const {
-      MIGRATE_HOME_COMMAND,
-      MigrateHomeError,
-      migrateHelmHome,
-    } = await import("./lib/migrate_home.mjs");
+    const { MIGRATE_HOME_COMMAND, MigrateHomeError, migrateHelmHome } =
+      await import("./lib/migrate_home.mjs");
     try {
       const data = migrateHelmHome({
         from: typeof flags.from === "string" ? flags.from : undefined,
@@ -1855,6 +1836,11 @@ async function run() {
 
   if (cmd === "release-held") {
     await runReleaseHeld({ flags, pretty });
+    return;
+  }
+  // Global: runs before scope resolution so it creates no scope for the cwd.
+  if (cmd === "next-due") {
+    await runNextDue({ flags, pretty });
     return;
   }
   const scope = resolveScope({
@@ -1900,9 +1886,8 @@ async function run() {
 
   if (cmd === "migrate") {
     try {
-      const { runRuntimeMigrations } = await import(
-        "./lib/runtime_migrations.mjs"
-      );
+      const { runRuntimeMigrations } =
+        await import("./lib/runtime_migrations.mjs");
       const result = runRuntimeMigrations({
         dryRun: Boolean(flags["dry-run"]),
       });
@@ -2786,7 +2771,7 @@ async function run() {
   }
 
   if (cmd === "create") {
-    const raw = withAcademyProviderDefault(
+    const raw = withProviderDefault(
       resolveInputObject(flags, scope, false, trailingArgs),
       scope,
     );
@@ -2882,7 +2867,7 @@ async function run() {
   if (cmd === "schedule") {
     const input = resolveInputObject(flags, scope, false, trailingArgs);
     // --merge patches an existing job; its provider is not ours to default.
-    const raw = flags.merge ? input : withAcademyProviderDefault(input, scope);
+    const raw = flags.merge ? input : withProviderDefault(input, scope);
     // --merge input may be partial; scheduleJob validates the merged job.
     if (flags.merge) {
       if (!raw?.id) {
@@ -3694,7 +3679,7 @@ async function run() {
   if (cmd === "report") {
     const exitCode = runReportCommand({
       flags,
-      cwd: process.cwd(),
+      cwd: scope.cwd, // HELM_SCOPE_CWD: Helm reads reports there, not from a skill's cd
       now: nowIso(),
       pretty,
     });
@@ -3705,7 +3690,7 @@ async function run() {
   if (cmd === "sessions") {
     // Read-only view of agent sessions from Tightbeam's session endpoints,
     // plus sessions known only from the retired Helm hooks' legacy files
-    // (one-release fallback). Subspace's compose UI consumes the JSON output.
+    // (one-release fallback). A compose UI consumes the JSON output.
     // Session identity is the full session_id; Helm no longer emits short
     // session aliases for display or routing.
     const sub = positionals[1] || null;

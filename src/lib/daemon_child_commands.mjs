@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { resolveNodeExecutable } from "./node_exec.mjs";
 
+export const LEASE_DEADLINE_ENV = "TLDR_CHANNEL_LEASE_DEADLINE_MS";
+
 function schedulerWorkingDir(schedulerScriptPath) {
   return resolve(dirname(schedulerScriptPath), "..", "..");
 }
@@ -161,20 +163,40 @@ export function runHelmTasksJsonChild({
   });
 }
 
+// The child's timeout under a lease deadline: the earlier of the caller's timeout
+// and the time left. undefined keeps the child's 15 s default as the bound; null
+// (no timeout) is bounded by the lease alone. No deadline: unchanged.
+export function leaseChildTimeoutMs(
+  timeoutMs,
+  leaseDeadlineMs,
+  now = Date.now,
+) {
+  if (leaseDeadlineMs === null) return timeoutMs;
+  const own = timeoutMs === undefined ? 15000 : (timeoutMs ?? Infinity);
+  return Math.max(1, Math.min(own, leaseDeadlineMs - now()));
+}
+
 export function runInboxPollChild({
   schedulerScriptPath,
   scope,
   daemonInstanceId,
   signal,
   timeoutMs,
+  leaseDeadlineMs = null,
 } = {}) {
+  // A strict channel lease ends at leaseDeadlineMs: the child never starts a
+  // poll after it and is killed at it (acad-43).
   return runHelmTasksJsonChild({
     schedulerScriptPath,
     scope,
     daemonInstanceId,
     signal,
-    timeoutMs,
+    timeoutMs: leaseChildTimeoutMs(timeoutMs, leaseDeadlineMs),
     args: ["__tldr-agent-channel-poll", "--mode", "inbound"],
+    env:
+      leaseDeadlineMs === null
+        ? {}
+        : { [LEASE_DEADLINE_ENV]: String(leaseDeadlineMs) },
   });
 }
 

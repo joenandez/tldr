@@ -30,7 +30,10 @@ import {
 } from "./provider_run_marker.mjs";
 import { appendJobHistoryEvent } from "./read_store.mjs";
 import { mutateJobs } from "./scope_runtime.mjs";
-import { settleFiredOnceRun, stableStringify } from "./job_reregistration.mjs";
+import {
+  scheduleSignature,
+  settleFiredOnceRun,
+} from "./job_reregistration.mjs";
 import { scopeRuntimeRoot } from "./store.mjs";
 
 const MARKER_VERSION = "1.0";
@@ -108,7 +111,7 @@ export function recordPendingProviderRun(
     // the agent that finally ran (start fallback); holdAtExit classifies its output
     agent: agent || null,
     // the schedule the run fired; the exit keeps a still-once job fired (fgp.65, .66)
-    run_schedule: runSchedule ? stableStringify(runSchedule) : null,
+    run_schedule: runSchedule ? scheduleSignature(runSchedule) : null,
   };
   try {
     mkdirSync(pendingDir(scope), { recursive: true });

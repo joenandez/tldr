@@ -98,12 +98,67 @@ const endpointOf = (row) =>
     ? { endpointId: row.endpoint_id, principalId: row.principal_id }
     : {};
 
+// tldr-40: a runtime switch replaces the row's endpoint with one on the agent's current runtime. Follow the
+// replacement chain and rebind the row, so the thread's next post goes to the live session. Opt-in (the lane
+// passes ctx.lookupEndpoint); a lookup that fails keeps the stored endpoint, which the daemon still routes
+// to the newest lineage replacement.
+async function followSupersession(ctx, launched, key) {
+  try {
+    const live = ctx.lookupEndpoint
+      ? await newestEndpoint(ctx, launched.endpoint_id)
+      : null;
+    if (
+      !live ||
+      live.superseded_by_endpoint_id ||
+      live.endpoint_id === launched.endpoint_id
+    )
+      return launched;
+    recordThreadLaunch(ctx.home, {
+      ...key,
+      endpointId: live.endpoint_id,
+      principalId: live.principal_id,
+      runtime: live.runtime ?? launched.runtime,
+      launchedAt: launched.launched_at,
+    });
+    ctx.logger?.({
+      event: "slack_inbound_thread_rebound",
+      status: "ok",
+      params: key,
+      result: {
+        from: launched.endpoint_id,
+        to: live.endpoint_id,
+        runtime: live.runtime ?? null,
+      },
+    });
+    return lookupThreadLaunch(ctx.home, key);
+  } catch (error) {
+    ctx.logger?.({
+      event: "slack_inbound_thread_follow_failed",
+      status: "warn",
+      params: key,
+      result: { code: error.code ?? null, message: error.message },
+    });
+    return launched;
+  }
+}
+
+// The end of the replacement chain (at most `hops` links), or the last endpoint found.
+async function newestEndpoint(ctx, id, hops = 5) {
+  const found = (await ctx.lookupEndpoint(id, ctx)).endpoint;
+  if (!found?.superseded_by_endpoint_id || hops === 0) return found;
+  return (
+    (await newestEndpoint(ctx, found.superseded_by_endpoint_id, hops - 1)) ??
+    found
+  );
+}
+
 // The endpoint a started thread's replies go to. A row written before upgrade
 // has none: resolve it once and store it on the row. {endpointId}, {retry} or {}.
 export async function launchedEndpoint(ctx, launched, key) {
   // A post whose placeholder was never prepared owns no session to reply to.
-  if (launched.endpoint_id || launched.session_key === THREAD_PREPARING)
-    return endpointOf(launched);
+  if (launched.endpoint_id)
+    return endpointOf(await followSupersession(ctx, launched, key));
+  if (launched.session_key === THREAD_PREPARING) return endpointOf(launched);
   const legacy = await resolveLegacySession(ctx, launched);
   ctx.logger?.({
     event: "slack_inbound_legacy_launch_resolved",

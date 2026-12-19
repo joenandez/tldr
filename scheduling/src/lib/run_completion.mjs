@@ -106,7 +106,7 @@ function isHandoffTerminal(event) {
     HANDOFF_REASONS.has(event.reason) ||
     HANDOFF_REASONS.has(event.error) ||
     HANDOFF_SOURCES.has(event.payload?.terminal_source) ||
-    event.payload?.handoff === true
+    event.payload?.skyhook === true // not payload.handoff: command exits carry it too
   );
 }
 

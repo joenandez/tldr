@@ -2,6 +2,7 @@
 // Shared by every terminal finalize seam (classic completion, Skyhook pre-start, provider_run_outcome).
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { classifyAgentRun } from "./agent_fallback.mjs";
+import { delegationFor } from "./provider_delegation.mjs";
 import { neverLaunched } from "./fallback_never_launched.mjs";
 import { classifyHoldableFailure } from "./holdable_failure.mjs";
 import { computeHeldDeadline, nextHeldRetry } from "./held_state.mjs";
@@ -42,11 +43,12 @@ export function readStdoutTail(path, maxBytes = TAIL_BYTES) {
   }
 }
 
-// execution_hints.provider is the adapter; academy jobs run claude unless configured otherwise.
+// execution_hints.provider is the adapter; a delegating provider runs claude unless configured otherwise.
 export function providerOf(job) {
   const hints = job.execution_hints;
-  if (hints?.provider !== "academy") return hints?.provider || null;
-  const runtime = hints.provider_config?.academy_runtime;
+  const delegation = delegationFor(hints?.provider);
+  if (!delegation) return hints?.provider || null;
+  const runtime = hints.provider_config?.[delegation.config_key];
   return runtime === "codex" ? "codex" : "claude";
 }
 
@@ -250,7 +252,7 @@ export function holdAtExit(job, terminal, run) {
   const slot = Date.parse(run.scheduledAt ?? run.scheduled_at);
   if (!Number.isFinite(slot)) return null;
   const fb = terminal.agent_fallback;
-  const agent = decidingAgent(fb) || run.agent;
+  const agent = decidingAgent(fb) || run.agent || terminal.held_provider;
   return holdOnFailure(job, {
     runId: run.runId ?? run.run_id,
     slot,

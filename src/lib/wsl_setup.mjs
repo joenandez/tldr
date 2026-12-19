@@ -78,7 +78,8 @@ const logonTaskExists = async (ctx) =>
 
 const systemdRunning = (ctx) => readOr(ctx.pid1CommPath).trim() === "systemd";
 
-async function lingerEnabled(ctx) {
+// ctx needs only { run, user }; linux_setup.mjs reuses both for plain Linux.
+export async function lingerEnabled(ctx) {
   const shown = await ctx.run("loginctl", ["show-user", ctx.user]);
   return shown.ok && /^Linger=yes$/m.test(shown.stdout);
 }
@@ -176,7 +177,7 @@ async function ensureSystemd(ctx, state) {
   state.restart = true;
 }
 
-async function ensureLinger(ctx) {
+export async function ensureLinger(ctx) {
   if (await lingerEnabled(ctx)) return;
   const enabled = await ctx.run("loginctl", ["enable-linger", ctx.user]);
   if (!enabled.ok) throw fail("wsl_linger_failed", "could not enable linger");

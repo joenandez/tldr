@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:capabilities",
+  "title": "Capabilities",
+  "description": "The capability strings a daemon advertises, returned beside the handshake result and by capabilities.list. A client enables a feature only when its capability is present.",
+  "type": "array",
+  "items": {
+    "type": "string",
+    "pattern": "^[a-z][a-z0-9_.-]*$"
+  }
+}

@@ -1,5 +1,6 @@
 import { codexExecEvent } from "./holdable_failure.mjs";
 import { readIdentity } from "./identity.mjs";
+import { delegatedSessionEvent } from "./provider_delegation.mjs";
 
 export {
   agentFromCommand,
@@ -46,10 +47,14 @@ function parseJsonLines(text) {
   return out;
 }
 
+// Copilot starts through a delegating provider that announces its session with a
+// structured event; the provider's manifest variant names the event to match.
 function copilotSessionId(event) {
+  const start = delegatedSessionEvent("copilot");
   if (
+    !start ||
     JSON.stringify([event.type, event.version, event.provider]) !==
-    '["academy.session.started",1,"copilot"]'
+      JSON.stringify([start.type, start.version, start.provider])
   )
     return null;
   if (

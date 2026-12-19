@@ -4,13 +4,8 @@ import { withRouteLock } from "./email_disconnect_marker.mjs";
 import { SlackApiError, createPrivateChannel, invite } from "./slack_api.mjs";
 import {
   lookupAgentChannel,
-  lookupChannelAgent,
   lookupLatestReplyBinding,
-  lookupSenderAgent,
-  lookupSenderChannel,
   recordAgentChannel,
-  recordSenderAgent,
-  recordSenderChannel,
 } from "./slack_channel_map.mjs";
 import { readSlackCredentials } from "./slack_credentials.mjs";
 
@@ -104,21 +99,19 @@ export async function inviteOwner(ctx, channelId) {
   if (owner) await invite(channelId, [owner], ctx.slackOpts);
 }
 
-// The sender's agent channel key, or "" when it has no Academy name.
-// A named principal is looked up once, ever; an unnamed one on each send.
+// The sender's agent channel key, or "" when it has no Academy name. Keyed by
+// the sending endpoint, never its principal: one principal (runtime + cwd) can
+// hold endpoints for several agents (ac-3c33t). The claim carries the endpoint's
+// own name; a claim without the field falls back to the endpoint lookup.
 async function senderKey(ctx, message) {
-  const principal = message.sender_principal_id;
-  const cached = lookupSenderAgent(ctx.home, principal)?.agentName;
-  if (cached) return cached;
-  const session = await senderSession(ctx, message);
-  const key = agentChannelKey(session.academy_agent_name);
-  if (key) {
-    recordSenderAgent(ctx.home, { senderPrincipal: principal, agentName: key });
+  if ("sender_academy_agent_name" in message) {
+    return agentChannelKey(message.sender_academy_agent_name);
   }
-  return key;
+  const session = await senderSession(ctx, message);
+  return agentChannelKey(session.academy_agent_name);
 }
 
-// Creates the named agent's channel and maps it by sender and by name.
+// Creates the named agent's channel and maps it by name.
 async function createChannel(ctx, message, key) {
   const principal = message.sender_principal_id;
   const tag = principal.replace(/^prn_/, "").slice(0, 6);
@@ -143,7 +136,6 @@ async function createChannel(ctx, message, key) {
   }
   // Mapped before the invite, so a failed invite's retry reuses this channel.
   const record = { channelId: created.id, channelName: created.name };
-  recordSenderChannel(ctx.home, { senderPrincipal: principal, ...record });
   recordAgentChannel(ctx.home, { agentName: key, ...record });
   await inviteOwner(ctx, created.id);
   return created.id;
@@ -178,11 +170,6 @@ const channelNotAdded = (key) => {
 };
 
 export async function resolveSenderChannel(ctx, message) {
-  const known = lookupSenderChannel(ctx.home, message.sender_principal_id);
-  // Already part of a named agent's channel: no tightbeam lookup per send.
-  if (known && lookupChannelAgent(ctx.home, known.channelId)) {
-    return useExisting(ctx, known.channelId);
-  }
   const key = await senderKey(ctx, message);
   if (!key) throw namedAgentsOnly();
   const found = lookupAgentChannel(ctx.home, key);

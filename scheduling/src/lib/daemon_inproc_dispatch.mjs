@@ -36,6 +36,7 @@
 
 import { evaluateScopeDispatch } from "./dispatch_evaluator.mjs";
 import { persistInprocScheduleDecision } from "./dispatch_service.mjs";
+import { loadJobsReadOnly } from "./store.mjs";
 
 // ---------------------------------------------------------------------------
 // Flag lever for the in-process evaluator path.
@@ -74,10 +75,23 @@ export function isInprocDispatchEnabled() {
  * @param {boolean} [opts.dryRun]           - default false
  * @returns {Promise<{jobDecisions: Array}>}
  */
+// A dispatch index hit returns compact rows (id, state, meta). Evaluate the
+// authoritative definitions so a hit decides exactly like a miss (ops-46 R2).
+// Checks the key, not its value: evaluation owns per-job errors (AC-2).
+const isIndexRow = (job) => !job || !("schedule" in job);
+
+function hydrateIndexRows(scope, jobs) {
+  if (!jobs.some(isIndexRow)) return jobs;
+  const byId = new Map(loadJobsReadOnly(scope).map((job) => [job.id, job]));
+  return jobs
+    .map((job) => (isIndexRow(job) ? byId.get(job?.id) : job))
+    .filter(Boolean);
+}
+
 export async function runInprocDispatch(scope, opts = {}) {
   const {
     at,
-    jobs = [],
+    jobs: rows = [],
     activeRuns = {},
     startRunFn,
     persistScheduleDecisionFn = persistInprocScheduleDecision,
@@ -85,6 +99,7 @@ export async function runInprocDispatch(scope, opts = {}) {
     maxCatchupRuns = 1,
     dryRun = false,
   } = opts;
+  const jobs = hydrateIndexRows(scope, rows);
 
   // Normalize activeRuns: callers may pass the full loadActiveRunsReadOnly
   // result ({version, runs: {...}}) or just the runs map directly.

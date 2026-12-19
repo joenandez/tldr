@@ -19,21 +19,33 @@ import { endpointStateSetOp } from './endpoint_state_set.mjs';
 import { endpointCloseOp } from './endpoint_close.mjs';
 import { endpointRetirementGetOp } from './endpoint_retirement_get.mjs';
 import { endpointListOp } from './endpoint_list.mjs';
+import { endpointHeldWorkOp } from './endpoint_held_work.mjs';
+import { endpointSubscribeOp } from './endpoint_subscribe.mjs';
+import { conversationEventsAppendOp } from './conversation_events_append.mjs';
+import { conversationEventsSubscribeOp } from './conversation_events_subscribe.mjs';
 import { threadListOp } from './thread_list.mjs';
 import { threadHistoryOp } from './thread_history.mjs';
+import { workSiblingCheckOp } from './work_sibling.mjs';
 import { channelRouteImpactOp, channelRouteListOp, channelRouteRegisterOp, channelRouteRetireOp } from './channel_route.mjs';
 import { recoveryMirrorRepliesOp, recoveryRewakeOp } from './channel_reply_mirror.mjs';
 import { conversationCreateOp } from './conversation_create.mjs';
 import { conversationCloseOp } from './conversation_close.mjs';
 import { messageCommitOp } from './message_commit.mjs';
 import { messageActionReplayOp } from '../action_id_replay.mjs';
+import { messageSendOnceOp } from '../send_once.mjs';
 import { messageDeliveryListOp } from './message_delivery_list.mjs';
+import { recoveryLimitEndedOp } from './recovery_limit_ended.mjs';
+import { recoveryLimitObservedOp } from './recovery_limit_observe.mjs';
 import { recoveryRetryOp } from './recovery_retry.mjs';
 import { recoverySwitchOp } from './recovery_switch.mjs';
 import { recoveryTransferOp } from './recovery_transfer.mjs';
 import { sessionStopOp } from './session_stop.mjs';
 import { lifecycleViewOp } from './lifecycle_view.mjs';
 import { lifecycleOperatorCancelOp } from './lifecycle_operator_cancel.mjs';
+import { lifecycleSupersedeOp } from './lifecycle_supersede.mjs';
+import { workHolderCheckOp } from './work_holder_check.mjs';
+import { lifecycleOperatorNudgeOp } from './lifecycle_operator_nudge.mjs';
+import { messageOperatorShowOp } from './lifecycle_operator_facts.mjs';
 import { recoveryContextOp } from './recovery_context.mjs';
 import { inboxListOp } from './inbox_list.mjs';
 import { messageReadOp } from './message_read.mjs';
@@ -47,6 +59,7 @@ import { inboxSubscribeOp } from './inbox_subscribe.mjs';
 import { hostSubscribeOp } from './host_subscribe.mjs';
 import { hostWakeResultOp } from './host_wake_result.mjs';
 import { hostMessageLookupOp } from './host_message_lookup.mjs';
+import { hostHeldWorkListOp } from './host_held_work_list.mjs';
 import { resumeListOp } from './resume_list.mjs';
 import { resumeClaimOp } from './resume_claim.mjs';
 import { resumeAssertActiveOp } from './resume_assert_active.mjs';
@@ -123,11 +136,15 @@ export function buildOpTable() {
   // The caller-scoped session read: Helm gets session facts here, through
   // the CLI, instead of from its own session hooks.
   registerOp(table, endpointListOp);
+  // tldr-27: what a few listed sessions are working on, read beside endpoint.list.
+  registerOp(table, endpointHeldWorkOp);
   // The participant-gated thread read: a validated session sees the threads
   // it (and the sessions it replaced) belongs to, never another session's.
   registerOp(table, threadListOp);
   // One thread's ordered history, gated the same way and read-only.
   registerOp(table, threadHistoryOp);
+  // Whether another session holds work under the same parent work as the caller (acad-48 T2).
+  registerOp(table, workSiblingCheckOp);
   registerOp(table, channelRouteRegisterOp);
   registerOp(table, channelRouteListOp);
   registerOp(table, channelRouteRetireOp);
@@ -148,6 +165,7 @@ export function buildOpTable() {
   // for typed rejections; nothing else may write lifecycle truth.
   registerOp(table, messageCommitOp);
   registerOp(table, messageActionReplayOp);
+  registerOp(table, messageSendOnceOp);
   registerOp(table, messageDeliveryListOp);
   // The explicit administrative recovery transitions (transitions.yaml
   // RECOVERY-RETRY / RECOVERY-SWITCH) join message.commit as the only
@@ -158,6 +176,8 @@ export function buildOpTable() {
   registerOp(table, recoveryTransferOp);
   registerOp(table, recoveryMirrorRepliesOp);
   registerOp(table, recoveryRewakeOp);
+  registerOp(table, recoveryLimitEndedOp);
+  registerOp(table, recoveryLimitObservedOp);
   // The idempotent Stop decision (transitions.yaml STOP-REQUEST): engine-
   // owned block-or-allow behind a thin wrapper, agent scope gated on the
   // endpoint-administration grant the Stop actor's identity already rests on.
@@ -167,10 +187,14 @@ export function buildOpTable() {
   // records only — no stored combined status, no listener input.
   registerOp(table, lifecycleViewOp);
   registerOp(table, lifecycleOperatorCancelOp);
+  registerOp(table, lifecycleSupersedeOp);
+  registerOp(table, lifecycleOperatorNudgeOp);
+  registerOp(table, workHolderCheckOp);
   registerOp(table, recoveryContextOp);
   for (const disabled of DISABLED_LIFECYCLE_OPERATIONS) registerOp(table, disabled);
   registerOp(table, inboxListOp);
   registerOp(table, messageReadOp);
+  registerOp(table, messageOperatorShowOp);
   registerOp(table, messageReceiveOp);
   registerOp(table, messageNotificationNextOp);
   registerOp(table, messageAcknowledgeOp);
@@ -179,8 +203,12 @@ export function buildOpTable() {
   registerOp(table, deliveryReleaseOp);
   registerOp(table, inboxSubscribeOp);
   registerOp(table, hostSubscribeOp);
+  registerOp(table, endpointSubscribeOp);
+  registerOp(table, conversationEventsAppendOp);
+  registerOp(table, conversationEventsSubscribeOp);
   registerOp(table, hostWakeResultOp);
   registerOp(table, hostMessageLookupOp);
+  registerOp(table, hostHeldWorkListOp);
   registerOp(table, resumeListOp);
   registerOp(table, resumeClaimOp);
   registerOp(table, resumeAssertActiveOp);

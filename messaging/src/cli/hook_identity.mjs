@@ -12,12 +12,11 @@ import tty from 'node:tty';
 import { execFileSync as runFile } from 'node:child_process';
 
 import { createRuntimeRegistry } from '../runtimes/registry.mjs';
-import { COPILOT_OWNER_CAPTURE_SOURCE, COPILOT_OWNER_COMMAND } from '../runtimes/copilot_wake_contract.mjs';
+import { BUILTIN_OWNER_SPECS, isOwnerCommand, ownerCaptureSpec } from '../runtimes/owner_capture_spec.mjs';
 
 import { isSafeSessionId } from '../protocol/session_paths.mjs';
 import { HOST_NAME_PATTERN, HOST_REF_PATTERN } from '../protocol/host_binding.mjs';
 import {
-  CODEX_COMMAND,
   claudeArgsAreHeadless,
   claudeInvocationArgs,
   commandBaseName,
@@ -237,28 +236,12 @@ export function hasControllingTerminal() {
   }
 }
 
-// Item 42 C: the capture source each runtime's hook stamps, mirroring
-// src/daemon/owner_process_contract.mjs (no daemon import); 'claude' aliases 'claude-code'.
-const OWNER_CAPTURE_SOURCES = Object.freeze({ codex: 'codex-hook', 'claude-code': 'claude-hook', claude: 'claude-hook' });
-
-// The process names that can own a session's transcript: the runtime's own
-// binary (`codex`, a platform-suffixed Codex build, `claude`) or `node` for
-// an npm-installed runtime. Everything else between the hook and the
-// runtime is a relay — `sh -c`, the user's shell, the tldr-agents launcher
-// chain, or a runtime helper — and is walked past. Walking past an
-// unexpected name can only land on a LONGER-lived ancestor, which delays a
-// headless resume; stopping at a short-lived helper would read its exit as
-// the session's and resume beside a live pane, so it is never done.
-const OWNER_RUNTIME_COMMANDS = Object.freeze({
-  codex: CODEX_COMMAND,
-  'claude-code': /^claude$/i,
-  claude: /^claude$/i,
-});
+// Walking past an unexpected process name can only land on a LONGER-lived
+// ancestor, which delays a headless resume; stopping at a short-lived helper
+// would read its exit as the session's and resume beside a live pane, so it
+// is never done. What names an owner is the runtime's capture spec
+// (runtimes/owner_capture_spec.mjs), the same one the daemon validates against.
 export const OWNER_CAPTURE_MAX_HOPS = 8;
-
-function isOwnerCommand(runtime, name) {
-  return name === 'node' || OWNER_RUNTIME_COMMANDS[runtime].test(name);
-}
 
 /**
  * The runtime process that owns this session, observed from the installed
@@ -277,8 +260,9 @@ function isOwnerCommand(runtime, name) {
  * capture is `unknown` and records nothing. Older Codex, `--no-daemon`,
  * `codex exec` and Claude hook directly under the runtime process.
  *
- * Built-ins and `copilot` (package-bound record; command `copilot`, not `node`) capture. Null — never a partial
- * snapshot — for any other runtime, an unobservable ancestor, a chain that
+ * Every runtime with a capture spec captures: the builtins, the package-bound Copilot record (command `copilot`, not
+ * `node`), and any other registry `record` (source `<id>-hook`, its manifest command or `node`). Null — never a partial
+ * snapshot — for a runtime without a spec, an unobservable ancestor, a chain that
  * does not reach the runtime process within OWNER_CAPTURE_MAX_HOPS, or an
  * app-server layout whose TUI is not provable; the daemon then has no
  * liveness evidence and never resumes an interactive session on that
@@ -287,8 +271,9 @@ function isOwnerCommand(runtime, name) {
  * decision naming the signal that chose the owner (never arguments, ids or
  * folders).
  */
-export function captureOwnerProcess({ runtime, copilot = false, parentProcessId = process.ppid, sessionId, cwd, execFileSync = runFile, log } = {}) {
-  const captureSource = copilot ? COPILOT_OWNER_CAPTURE_SOURCE : Object.hasOwn(OWNER_CAPTURE_SOURCES, runtime) ? OWNER_CAPTURE_SOURCES[runtime] : null;
+export function captureOwnerProcess({ runtime, record = null, parentProcessId = process.ppid, sessionId, cwd, execFileSync = runFile, log } = {}) {
+  const ownerSpec = ownerCaptureSpec(runtime, record);
+  const captureSource = ownerSpec?.source ?? null;
   const report = (status, extra = {}) => {
     if (typeof log === 'function') log({ event: 'owner_process_capture', params: { runtime: runtime ?? null }, status, ...extra });
   };
@@ -310,8 +295,8 @@ export function captureOwnerProcess({ runtime, copilot = false, parentProcessId 
         return null;
       }
       const name = commandBaseName(observed.command);
-      if (copilot ? COPILOT_OWNER_COMMAND.test(name) : isOwnerCommand(runtime, name)) {
-        if (runtime === 'codex') {
+      if (isOwnerCommand(ownerSpec, name)) {
+        if (ownerSpec.appServer) {
           const args = readProcessArgs(observed.pid, execFileSync);
           if (args === null) {
             report('unknown', { result: 'owner_args_unobservable', relays });
@@ -360,8 +345,8 @@ export function nearestRuntimeAncestor({ parentProcessId = process.ppid, execFil
       const observed = observeOwnerCandidate(pid, execFileSync);
       if (!observed) return null;
       const name = commandBaseName(observed.command);
-      for (const [runtime, pattern] of Object.entries(OWNER_RUNTIME_COMMANDS)) {
-        if (runtime !== 'claude' && pattern.test(name)) return runtime;
+      for (const [runtime, { command }] of Object.entries(BUILTIN_OWNER_SPECS)) {
+        if (command.test(name)) return runtime;
       }
       if (observed.ppid <= 1) return null;
       pid = observed.ppid;

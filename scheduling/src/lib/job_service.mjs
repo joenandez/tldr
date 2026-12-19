@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   parseCron,
   parseEvery,
@@ -12,12 +12,19 @@ import { bypassesNetworkPrecondition } from "./network_precondition_policy.mjs";
 import { isSafeJobId } from "./job_id.mjs";
 import { FALLBACK_POLICIES } from "./agent_fallback.mjs";
 import { normalizeJobRuntimeFields } from "./job_runtime_fields.mjs";
-import { academyCopilotOptionErrors } from "./runtime_options.mjs";
+import { delegatedRuntimeOptionErrors } from "./runtime_options.mjs";
+import { delegationFor, isKnownProvider } from "./provider_delegation.mjs";
+import { providerDefaultResolvers } from "./integrations/index.mjs";
 import {
   carryRuntimeState,
   mergeJobDefinition,
 } from "./job_reregistration.mjs";
 import { clearHeldWhenPaused } from "./held_release_expire.mjs";
+import {
+  nextWorkCheckValid,
+  normalizeNextWorkCheck,
+  patchSchedule,
+} from "./next_work_check.mjs";
 
 function resolveSource(opts) {
   return opts?.source || "cli";
@@ -28,57 +35,26 @@ const VALID_CHANNELS = new Set(["stdout", "file", "webhook"]);
 const VALID_SCHEDULE_TYPES = new Set(["once", "recurring", "interval"]);
 const VALID_BACKOFF_TYPES = new Set(["none", "linear", "exponential"]);
 const VALID_MEMORY_MODES = new Set(["read+write", "off"]);
-const VALID_PROVIDERS = new Set([
-  "academy",
-  "claude",
-  "codex",
-  "gemini",
-  "cursor",
-  "droid",
-  "hermes",
-]);
-const VALID_ACADEMY_RUNTIMES = new Set(["claude", "codex", "copilot"]);
+// A ProviderDefaultResolver is `(cwd, requested, env) => {provider, provider_config} | null`:
+// it lets an integration fill in the provider for a job created from a given cwd.
+// `requested` is the provider the caller named (null for none). The first
+// non-null answer wins; null from all of them leaves the job alone.
+const PROVIDER_DEFAULT_RESOLVERS = [...providerDefaultResolvers];
 
-// An agent that creates a job from inside its Academy home would otherwise get
-// plain `claude -p` or `codex`: its hooks and session registration never load.
-// `requested` is the provider the caller named (undefined/null for none). Only
-// none, claude and codex are rewritten; the requested runtime wins over
-// agent.yaml. Returns the provider fields to merge in, or null when env, cwd or
-// provider say leave the job alone.
-export function academyProviderDefault(
+export function registerProviderDefaultResolver(resolver) {
+  PROVIDER_DEFAULT_RESOLVERS.push(resolver);
+}
+
+export function resolveProviderDefault(
   cwd,
   requested = null,
   env = process.env,
 ) {
-  if (requested !== null && requested !== "claude" && requested !== "codex")
-    return null;
-  const agent = env.ACADEMY_AGENT_NAME;
-  const dir = env.ACADEMY_AGENT_DIR;
-  if (!agent || !dir) return null;
-  let realCwd;
-  try {
-    realCwd = realpathSync(cwd);
-    const rel = relative(realpathSync(dir), realCwd);
-    if (rel.startsWith("..") || isAbsolute(rel)) return null;
-  } catch {
-    return null;
+  for (const resolver of PROVIDER_DEFAULT_RESOLVERS) {
+    const resolved = resolver(cwd, requested, env);
+    if (resolved) return resolved;
   }
-  let yaml = "";
-  try {
-    yaml = readFileSync(join(dir, "agent.yaml"), "utf8");
-  } catch {
-    // no agent.yaml: claude is the default runtime
-  }
-  const runtime =
-    requested ??
-    (/^runtime:\s*["']?codex["']?\s*(#.*)?$/m.test(yaml) ? "codex" : "claude");
-  process.stderr.write(
-    `${JSON.stringify({ ts: new Date().toISOString(), level: "info", event: "academy_provider_defaulted", params: { agent, runtime, cwd: realCwd, from: requested ?? "none" } })}\n`,
-  );
-  return {
-    provider: "academy",
-    provider_config: { academy_agent: agent, academy_runtime: runtime },
-  };
+  return null;
 }
 function nowDate() {
   return process.env.HELM_NOW ? new Date(process.env.HELM_NOW) : new Date();
@@ -144,10 +120,12 @@ function isJsonValue(value) {
 
 function normalizeProviderConfig(provider, config) {
   if (!isPlainObject(config)) return undefined;
-  if (provider !== "academy") return config;
+  const delegation = delegationFor(provider);
+  if (!delegation) return config;
   return {
     ...config,
-    academy_runtime: config.academy_runtime ?? "claude",
+    [delegation.config_key]:
+      config[delegation.config_key] ?? delegation.default,
   };
 }
 
@@ -235,6 +213,7 @@ export function normalizeJob(input, scope) {
         network: networkPrecondition,
         network_host: schedule.preconditions?.network_host ?? null,
       },
+      next_work_check: normalizeNextWorkCheck(schedule.next_work_check),
     },
     limits: {
       timeout_sec: normalizedTimeout,
@@ -483,7 +462,7 @@ export function validateJob(job, opts = {}) {
   if (
     provider !== undefined &&
     provider !== null &&
-    !VALID_PROVIDERS.has(provider)
+    !isKnownProvider(provider)
   ) {
     errors.push("execution_hints_provider_invalid");
   }
@@ -493,23 +472,22 @@ export function validateJob(job, opts = {}) {
   ) {
     errors.push("execution_hints_provider_config_invalid");
   }
-  if (provider === "academy" && isPlainObject(providerConfig)) {
+  const delegation = delegationFor(provider);
+  if (delegation && isPlainObject(providerConfig)) {
+    const agentField = delegation.required_config;
     if (
-      typeof providerConfig.academy_agent !== "string" ||
-      !providerConfig.academy_agent.trim()
+      typeof providerConfig[agentField] !== "string" ||
+      !providerConfig[agentField].trim()
     ) {
-      errors.push("execution_hints_academy_agent_required");
+      errors.push(`execution_hints_${agentField}_required`);
     }
-    const academyRuntime = providerConfig.academy_runtime ?? "claude";
-    if (
-      typeof academyRuntime !== "string" ||
-      !VALID_ACADEMY_RUNTIMES.has(academyRuntime)
-    ) {
-      errors.push("execution_hints_academy_runtime_invalid");
+    const runtime = providerConfig[delegation.config_key] ?? delegation.default;
+    if (typeof runtime !== "string" || !delegation.runtimes.includes(runtime)) {
+      errors.push(`execution_hints_${delegation.config_key}_invalid`);
     }
-    errors.push(...academyCopilotOptionErrors(job));
-  } else if (provider === "academy") {
-    errors.push("execution_hints_academy_agent_required");
+    errors.push(...delegatedRuntimeOptionErrors(job));
+  } else if (delegation) {
+    errors.push(`execution_hints_${delegation.required_config}_required`);
   }
   const unmanaged = job.execution_hints?.unmanaged === true;
   const sessionRequired = job.execution_hints?.session_required;
@@ -662,6 +640,10 @@ export function validateJob(job, opts = {}) {
     }
   }
 
+  if (!nextWorkCheckValid(job.schedule?.next_work_check)) {
+    errors.push("schedule_next_work_check_invalid");
+  }
+
   if (
     job.schedule?.jitter_sec !== undefined &&
     job.schedule?.jitter_sec !== null
@@ -760,6 +742,11 @@ export function validationDiagnostics(input = {}, errors = []) {
     'Choose one: flags --in, --once-at/--at, --cron, --every; or JSON schedule.type "once", "recurring", or "interval".',
   );
   add(
+    "schedule_next_work_check_invalid",
+    "schedule.next_work_check must be null or { command, args, env }.",
+    'command is an absolute path, args are strings, env values are strings. Example: --next-work-check-json \'{"command":"/usr/bin/true","args":[],"env":{}}\'.',
+  );
+  add(
     "schedule_once_start_at_invalid",
     "Once schedules require a valid schedule.start_at timestamp.",
     'Example: "schedule": { "type": "once", "start_at": "2026-05-11T09:00:00-07:00" }.',
@@ -818,6 +805,7 @@ function ensureMutatedJob(scope, patchOrJob, existing = null) {
     ? {
         ...existing,
         ...patchOrJob,
+        ...patchSchedule(existing, patchOrJob),
         id: existing.id,
         meta: { ...existing.meta },
       }

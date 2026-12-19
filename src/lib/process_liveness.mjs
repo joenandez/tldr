@@ -32,7 +32,28 @@ export function isSameProcessAlive(
   if (!capturedStartTime) return true;
   const evidence = processStartEvidence(pid, { spawnSyncImpl });
   if (!evidence.start_time) return true;
-  return evidence.start_time === capturedStartTime;
+  if (evidence.start_time === capturedStartTime) return true;
+  // A record written before the fixed-env capture holds this env's lstart;
+  // matching it too only ever errs toward "alive".
+  return psField(pid, "lstart", { spawnSyncImpl }) === capturedStartTime;
+}
+
+// `ps -o lstart` prints in the caller's TZ and locale; a fixed env makes one
+// process read the same from a launchd daemon, a unit, or a user shell.
+const STABLE_PS_ENV = { ...process.env, LC_ALL: "C", TZ: "UTC" };
+
+// One `ps -o <field>=` read; null when ps fails or prints nothing.
+function psField(pid, field, { spawnSyncImpl, env = process.env }) {
+  try {
+    const result = spawnSyncImpl("ps", ["-o", `${field}=`, "-p", String(pid)], {
+      encoding: "utf8",
+      env,
+    });
+    if (result?.status !== 0) return null;
+    return String(result?.stdout || "").trim() || null;
+  } catch {
+    return null;
+  }
 }
 
 export function processStartEvidence(pid, { spawnSyncImpl = spawnSync } = {}) {
@@ -42,49 +63,23 @@ export function processStartEvidence(pid, { spawnSyncImpl = spawnSync } = {}) {
   }
   const alive = isProcessAlive(numericPid, { spawnSyncImpl });
   if (!alive) return { pid: numericPid, alive: false, start_time: null };
-  try {
-    const result = spawnSyncImpl(
-      "ps",
-      ["-o", "lstart=", "-p", String(numericPid)],
-      { encoding: "utf8" },
-    );
-    if (result?.status !== 0) {
-      return { pid: numericPid, alive: true, start_time: null };
-    }
-    const startTime = String(result?.stdout || "").trim() || null;
-    return { pid: numericPid, alive: true, start_time: startTime };
-  } catch {
-    return { pid: numericPid, alive: true, start_time: null };
-  }
+  return {
+    pid: numericPid,
+    alive: true,
+    start_time: psField(numericPid, "lstart", {
+      spawnSyncImpl,
+      env: STABLE_PS_ENV,
+    }),
+  };
 }
 
 export function processParentPid(pid, { spawnSyncImpl = spawnSync } = {}) {
   const numericPid = Number(pid);
   if (!Number.isFinite(numericPid) || numericPid <= 0) return null;
-  try {
-    const result = spawnSyncImpl(
-      "ps",
-      ["-o", "ppid=", "-p", String(numericPid)],
-      {
-        encoding: "utf8",
-      },
-    );
-    if (result?.status !== 0) return null;
-    const parsed = Number(String(result?.stdout || "").trim());
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-  } catch {
-    return null;
-  }
+  const parsed = Number(psField(numericPid, "ppid", { spawnSyncImpl }));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 function processStat(pid, spawnSyncImpl) {
-  try {
-    const result = spawnSyncImpl("ps", ["-o", "stat=", "-p", String(pid)], {
-      encoding: "utf8",
-    });
-    if (result?.status !== 0) return null;
-    return String(result?.stdout || "").trim();
-  } catch {
-    return null;
-  }
+  return psField(pid, "stat", { spawnSyncImpl });
 }

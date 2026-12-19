@@ -120,10 +120,52 @@ function projection(context, row) {
   };
 }
 
+// Byte-stable: the hot-plan snapshot keys on this SQL text. Shared with projectEndpointById.
+const ENDPOINT_SELECT = `SELECT id, principal_id, authority_name, runtime, provider_session_id, state, launch_mode,
+                authority_reference, academy_agent_name, owner_process_pid, owner_process_exited_at, owner_process_start_identity, owner_process_generation, process_generation, owner_launch_token,
+                tachyon_armed_process_generation, created_at, updated_at, closed_at,
+                (SELECT original.replacement_endpoint_id FROM resume_requests original
+                  WHERE original.endpoint_id = endpoints.id
+                    AND original.state = 'failed' AND original.recovery_mode = 'exact_resume'
+                    AND original.replacement_endpoint_id IS NOT NULL
+                  LIMIT 1) AS superseded_by_endpoint_id,
+                (SELECT MIN(held.background_wait_at) FROM listeners held
+                  WHERE held.endpoint_id = endpoints.id AND held.process_generation = endpoints.process_generation
+                    AND held.state IN ('parked', 'attached', 'waking') AND held.background_wait_at IS NOT NULL) AS background_wait_since
+           FROM endpoints`;
+
 // One authority narrows inside the query, before the limit: a filter after it can miss the row.
-function listedAuthorities(grant, authorityName) {
+export function listedAuthorities(grant, authorityName) {
   const granted = Array.isArray(grant?.allowed_authorities) ? grant.allowed_authorities : [];
   return authorityName === null ? granted : granted.filter((name) => name === authorityName);
+}
+
+// One endpoint by primary key, shaped exactly as endpoint.list returns it; no ownership filter.
+// created_by_app_id is read apart so the shared SELECT text stays unchanged.
+// Compiled once per db: the change feed calls this on every subscribed endpoint write.
+const byIdStatements = new WeakMap();
+function byIdStatement(db) {
+  let statements = byIdStatements.get(db);
+  if (!statements) {
+    statements = {
+      row: db.prepare(`${ENDPOINT_SELECT} WHERE id = ?`),
+      owner: db.prepare('SELECT created_by_app_id, authority_name FROM endpoints WHERE id = ?'),
+    };
+    byIdStatements.set(db, statements);
+  }
+  return statements;
+}
+
+// The owner alone, so the change feed can skip a projection no subscriber may see.
+export function endpointOwnerById(context, endpointId) {
+  return byIdStatement(context.db).owner.get(endpointId) ?? null;
+}
+
+export function projectEndpointById(context, endpointId) {
+  const row = byIdStatement(context.db).row.get(endpointId);
+  if (!row) return null;
+  const { created_by_app_id } = endpointOwnerById(context, endpointId);
+  return { row: { ...row, created_by_app_id }, projection: projection(context, row) };
 }
 
 export const endpointListOp = {
@@ -181,18 +223,7 @@ export const endpointListOp = {
     // One extra row answers "was the result cut off" without a COUNT.
     const rows = context.db
       .prepare(
-        `SELECT id, principal_id, authority_name, runtime, provider_session_id, state, launch_mode,
-                authority_reference, academy_agent_name, owner_process_pid, owner_process_exited_at, owner_process_start_identity, owner_process_generation, process_generation, owner_launch_token,
-                tachyon_armed_process_generation, created_at, updated_at, closed_at,
-                (SELECT original.replacement_endpoint_id FROM resume_requests original
-                  WHERE original.endpoint_id = endpoints.id
-                    AND original.state = 'failed' AND original.recovery_mode = 'exact_resume'
-                    AND original.replacement_endpoint_id IS NOT NULL
-                  LIMIT 1) AS superseded_by_endpoint_id,
-                (SELECT MIN(held.background_wait_at) FROM listeners held
-                  WHERE held.endpoint_id = endpoints.id AND held.process_generation = endpoints.process_generation
-                    AND held.state IN ('parked', 'attached', 'waking') AND held.background_wait_at IS NOT NULL) AS background_wait_since
-           FROM endpoints
+        `${ENDPOINT_SELECT}
           WHERE ${where.join(' AND ')}
           ORDER BY ${filters.orderBy} DESC, id DESC
           LIMIT ?`,

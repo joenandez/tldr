@@ -19,14 +19,17 @@ const marketplace = readJson(".claude-plugin/marketplace.json");
 const codexPlugin = readJson(".codex-plugin/plugin.json");
 const codexMarketplace = readJson(".agents/plugins/marketplace.json");
 const activation = readJson("release/activation-manifest.json");
+const identity = readJson("release/public-name.json");
 
 assert.equal(sourceManifest.schema_version, 1);
-assert.equal(sourceManifest.package.name, "@joenandez/tldr");
+assert.equal(sourceManifest.package.name, identity.npmPackage);
+assert.equal(packageJson.name, identity.npmPackage);
+assert.equal(sourceManifest.source.repository, identity.publicRepo);
 assert.equal(sourceManifest.package.version, packageJson.version);
 assert.match(sourceManifest.source.commit, /^[0-9a-f]{40}$/u);
 assert.equal(
   packageJson.repository.url,
-  "git+https://github.com/joenandez/tldr.git",
+  `git+https://github.com/${identity.publicRepo}.git`,
 );
 assert.equal(packageJson.publishConfig.access, "public");
 assert.equal(packageJson.publishConfig.provenance, true);
@@ -35,7 +38,7 @@ assert.equal(packageJson.cpu, undefined);
 // The unified package installs exactly one command.
 assert.deepEqual(packageJson.bin, { "tldr-agents": "./bin/tldr-agents" });
 assert.equal(plugin.name, "tldr");
-assert.equal(plugin.displayName, "tldr;");
+assert.equal(plugin.displayName, identity.productName);
 assert.equal(plugin.version, packageJson.version);
 assert.equal(marketplace.plugins[0].source.package, packageJson.name);
 assert.equal(marketplace.plugins[0].source.version, packageJson.version);

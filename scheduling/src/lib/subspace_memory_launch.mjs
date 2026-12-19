@@ -77,7 +77,7 @@ function withSubspaceClaudeSettings(command, args, env) {
   // shortcut: a bare `academy run <agent>` (stored runtime) is treated as Claude;
   // pass the job's academy_runtime down if a non-Claude job ever runs bare.
   const usesOtherRuntime = academyArgs.some((arg, index) =>
-    ["--agent", "--runtime-once"].some(
+    ["--agent", "--runtime-once", "--runtime"].some(
       (flag) =>
         (arg === flag && !isClaude(academyArgs[index + 1])) ||
         (arg.startsWith(`${flag}=`) && !isClaude(arg.slice(flag.length + 1))),

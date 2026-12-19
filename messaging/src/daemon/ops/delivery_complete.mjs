@@ -25,7 +25,7 @@
 
 import { TightbeamError } from '../../protocol/envelope.mjs';
 import { withTransaction } from '../db.mjs';
-import { CONSUMER_FAILED, releaseClaim, verifyClaimToken } from './claims_shared.mjs';
+import { consumerFailure, readConsumerCause, releaseClaim, verifyClaimToken } from './claims_shared.mjs';
 import { ensureStagedDeliveryCoverage } from '../held_request_stop.mjs';
 import { acceptProviderAcknowledgement, advanceReplyWaitForDelivery, closeStagedDeliveryConfirmedChain, markStagedDeliveryFailedAttention } from '../lifecycle_transition.mjs';
 
@@ -54,11 +54,13 @@ export const deliveryCompleteOp = {
     if (reason !== undefined && (outcomeValue !== 'failed' || !SKIP_REASONS.has(reason))) {
       throw new TightbeamError('malformed_request', `reason must be one of ${[...SKIP_REASONS].join(', ')} with outcome "failed"`, { field: 'reason' });
     }
+    // Optional on a failure that is not a skip (ac-9glj): the consumer's cause, kept on the row.
+    const cause = readConsumerCause(payload, { allowed: outcomeValue === 'failed' && reason === undefined, rule: 'with outcome "failed" and no reason' });
 
     const now = new Date();
     const claimOutcome = reason === undefined ? OUTCOME_TO_CLAIM_OUTCOME[outcomeValue] : `${SKIPPED_CLAIM_PREFIX}${reason}`;
     // The row's durable cause (ac-jfv.239): none on a delivered copy.
-    const failureCause = outcomeValue === 'delivered' ? null : reason === undefined ? CONSUMER_FAILED : claimOutcome;
+    const failureCause = outcomeValue === 'delivered' ? null : reason === undefined ? consumerFailure(cause) : claimOutcome;
     const resultFields = reason === undefined ? {} : { reason };
 
     const startedAt = Date.now();

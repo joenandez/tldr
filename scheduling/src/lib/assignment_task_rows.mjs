@@ -14,6 +14,22 @@ import { sep } from "node:path";
 export const isAssignment = (job) =>
   Array.isArray(job?.tags) && job.tags.includes("assignment");
 
+// Job tags as published on list/show rows: strings only, [] when none.
+export const jobTags = (job) =>
+  Array.isArray(job?.tags)
+    ? job.tags.filter((tag) => typeof tag === "string")
+    : [];
+
+// Job metadata as published on list/show rows: the stored object, {} when
+// none. No allowlist or size cap, except `assignment`: that is Helm's own
+// record and resends the description the row already publishes capped.
+export const jobMetadata = (job) => {
+  const m = job?.metadata;
+  if (!m || typeof m !== "object" || Array.isArray(m)) return {};
+  const { assignment: _assignment, ...rest } = m;
+  return rest;
+};
+
 // An assignment carries its own lifecycle status (it can be archived). A plain
 // job has only the enabled bit, so its status is derived from that.
 export function jobStatus(job) {

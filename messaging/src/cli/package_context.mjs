@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REPLY_BINDING_POLICY, REPLY_WAIT_HOST_WINDOW_MS } from '../protocol/reply_listener_policy.mjs';
@@ -41,6 +42,26 @@ export function unifiedPackageCopilotPluginHooksPath(packageRoot = defaultPackag
 // A path the shell passes through as one word, unquoted.
 const SHELL_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/;
 
+// A local install links ~/.local/bin/<front door> to the current snapshot's
+// front door, and the next install moves the link; a recipe that names the
+// link stays runnable after this snapshot is replaced (ac-jfv.254: agents
+// copied old snapshot paths from earlier notices). The hook admits the link
+// as its own front door. Any other install keeps its package path.
+function stableFrontDoor(frontDoor) {
+  if (frontDoor === null) return null;
+  const link = path.join(os.homedir(), '.local', 'bin', FRONT_DOOR_COMMAND);
+  try {
+    // One hop, as the front door and the reply-first gate resolve it.
+    const target = path.resolve(path.dirname(link), readlinkSync(link));
+    return !lstatSync(target).isSymbolicLink() &&
+      realpathSync(target) === realpathSync(frontDoor)
+      ? link
+      : frontDoor;
+  } catch {
+    return frontDoor; // no link (a plugin-only install) or an unreadable one
+  }
+}
+
 // This package's own front door as a runnable prefix: its absolute path
 // (`<package root>/bin/tldr-agents messaging`), or the bare command when that
 // path would need quoting or no package front door exists. Recipes name the exact launcher the hook and the
@@ -48,7 +69,7 @@ const SHELL_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/;
 // install puts nothing on PATH), and the PreToolUse ACK gate admits this
 // path only when it is the front door beside the hook's own CLI.
 function unifiedMessagingRecipe(packageRoot) {
-  const frontDoor = unifiedPackageFrontDoorPath(packageRoot);
+  const frontDoor = stableFrontDoor(unifiedPackageFrontDoorPath(packageRoot));
   return frontDoor !== null && SHELL_WORD.test(frontDoor)
     ? `${frontDoor} messaging`
     : FRONT_DOOR_MESSAGING_COMMAND;
@@ -58,7 +79,7 @@ function unifiedMessagingRecipe(packageRoot) {
 // single-quoted when the shell would split it. Never the bare command for a
 // path that needs quoting, because a plugin-only install puts nothing on PATH.
 export function quotedMessagingRecipe(packageRoot = defaultPackageRoot) {
-  const frontDoor = unifiedPackageFrontDoorPath(packageRoot);
+  const frontDoor = stableFrontDoor(unifiedPackageFrontDoorPath(packageRoot));
   if (frontDoor === null) return FRONT_DOOR_MESSAGING_COMMAND;
   return `${SHELL_WORD.test(frontDoor) ? frontDoor : `'${frontDoor.replaceAll("'", `'\\''`)}'`} messaging`;
 }
@@ -129,16 +150,17 @@ export function offerActionCommands(delegationId, prefix = tightbeamRecipeComman
 // the same. `ack` applies only to work that arrived as a user message.
 export function workActionCommands(workId, prefix = tightbeamRecipeCommand()) {
   return {
-    ack: `${prefix} agent ack --work ${workId} --body "<progress>"`,
+    ack: `${prefix} agent ack --work ${workId} --body "<what you will do>" --eta <when the result comes>`,
+    ask: `${prefix} agent ask --work ${workId} --kind clarify --body "<question>"`,
     update: `${prefix} agent update --work ${workId} --body "<progress>"`,
     complete: `${prefix} agent complete --work ${workId} --body "<result>"`,
     delegate: `${prefix} agent delegate --work ${workId} --to session:<session-id> --body "<instructions>"`,
-    park: `${prefix} agent delegate --work ${workId} --at <when you expect the answer> --body "<what you are doing and when you will report back>"`,
+    park: `${prefix} agent park --work ${workId} --until <when you expect the answer>`,
   };
 }
 
 // The text lines for held work, in one fixed order: the work id, then update,
-// complete, delegate, park (delegate --at), and (only when owed) ack. `commandSuffix` turns `Update`
+// complete, delegate, park, and (only when owed) ack and ask. `commandSuffix` turns `Update`
 // into `Update command`, as the notification block words its other commands.
 export function workActionLines(work, { prefix = tightbeamRecipeCommand(), indent = '', workLabel = 'Work', commandSuffix = '' } = {}) {
   const commands = workActionCommands(work.work_id, prefix);
@@ -148,7 +170,7 @@ export function workActionLines(work, { prefix = tightbeamRecipeCommand(), inden
     `${indent}Complete${commandSuffix}: ${commands.complete}`,
     `${indent}Delegate${commandSuffix}: ${commands.delegate}`,
     `${indent}Park${commandSuffix}: ${commands.park}`,
-    ...(work.ack_pending ? [`${indent}Ack${commandSuffix}: ${commands.ack}`] : []),
+    ...(work.ack_pending ? [`${indent}Ack${commandSuffix}: ${commands.ack}`, `${indent}Ask${commandSuffix}: ${commands.ask}`] : []),
   ];
 }
 

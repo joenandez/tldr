@@ -1,6 +1,7 @@
-// Notice episodes (AC-8): one canned notice per provider:reason episode; an episode closes when no hold remains for its key.
+// Notice episodes (AC-8): one canned notice per provider:reason episode. An episode outlives its holds until the
+// limit is really gone (held_episode_rules.mjs, ac-jfv.330).
 import { readHeldNotices, writeHeldNotices } from "./held_notice.mjs";
-import { knownReset } from "./held_state.mjs";
+import { groupHolds, settleIdle, trackHeld } from "./held_episode_rules.mjs";
 
 const RETRY_EVERY_MS = 5 * 60_000;
 // Named refusals that will not clear by retrying within the episode.
@@ -14,24 +15,6 @@ const PERMANENT_REFUSALS = new Set([
 const isPermanent = (reason) =>
   PERMANENT_REFUSALS.has(reason) || /retired/.test(reason);
 
-// Outage copy says "will retry until <deadline>"; limit copy says "resume at <until>", only for a reset still ahead (fgp.58).
-const noticeTime = (h) =>
-  h.reason === "provider_outage" ? h.deadline : knownReset(h) ? h.until : null;
-
-function groupHolds(holds) {
-  const groups = new Map();
-  for (const h of holds) {
-    const key = `${h.provider}:${h.reason}`;
-    const g = groups.get(key) ?? { ...h, count: 0, until: null, scopes: [] };
-    g.count += 1;
-    if (h.scope_id && !g.scopes.includes(h.scope_id)) g.scopes.push(h.scope_id);
-    const when = noticeTime(h);
-    if (Number.isFinite(when)) g.until = Math.max(g.until ?? 0, when);
-    groups.set(key, g);
-  }
-  return groups;
-}
-
 const pending = (ep, now) =>
   !ep.notified_at &&
   !ep.unavailable &&
@@ -40,10 +23,10 @@ const pending = (ep, now) =>
 // Records notified_at only after delivery; sendHeldNotice logs sent/unavailable itself.
 async function attempt(ep, group, { send, pickSender, log, now, persist }) {
   const { provider, reason, until, count } = group;
-  const sender = pickSender();
+  const sender = pickSender(`${provider}:${reason}`);
   ep.last_attempt_at = now;
   if (!sender) {
-    // Logged once per episode; later ticks retry silently in case a coordinator run appears.
+    // Logged once per episode; later ticks retry silently in case the held agent gets a session.
     if (ep.skipped !== "no_sender")
       log("held_notice.skipped", "warn", {
         provider,
@@ -141,24 +124,40 @@ function trackScopes(ep, group, failed) {
 }
 
 // Close ended episodes and open new ones in place; returns the keys to send for.
-function planEpisodes(episodes, groups, { now, failedScopes = [] }) {
+function planEpisodes(
+  episodes,
+  groups,
+  { now, failedScopes = [], successes = {} },
+) {
   const failed = new Set(failedScopes);
-  const closed = Object.keys(episodes).filter(
-    (k) => !groups.has(k) && !frozen(episodes[k], failed),
-  );
+  const settled = Object.keys(episodes)
+    .filter((k) => !groups.has(k) && !frozen(episodes[k], failed))
+    .map((k) => [k, settleIdle(episodes[k], { now, successes })]);
+  const closed = settled.filter(([, s]) => s === "closed").map(([k]) => k);
+  const idled = settled.filter(([, s]) => s === "idle").map(([k]) => k);
   const opened = [...groups.keys()].filter((k) => !(k in episodes));
   for (const key of closed) delete episodes[key];
   for (const key of opened) episodes[key] = { episode_started_at: now };
-  const tracked = [...groups.keys()].filter((k) =>
-    trackScopes(episodes[k], groups.get(k), failed),
-  );
+  const tracked = [...groups.keys()].filter((k) => {
+    const scopes = trackScopes(episodes[k], groups.get(k), failed);
+    const held = trackHeld(episodes[k], groups.get(k));
+    return scopes || held;
+  });
   const retry = [...groups.keys()].filter(
     (k) => !opened.includes(k) && pending(episodes[k], now),
   );
-  return { closed, opened, retry, tracked };
+  return { closed, opened, retry, tracked: [...tracked, ...idled] };
 }
 
-async function syncEpisodes({ home, holds, now, failedScopes, ...hooks }) {
+// successes: "<scope_id>:<job_id>" -> latest successful run (ms) across readable scopes.
+async function syncEpisodes({
+  home,
+  holds,
+  now,
+  failedScopes,
+  successes,
+  ...hooks
+}) {
   const groups = groupHolds(holds);
   let problem = null;
   const episodes = readHeldNotices(
@@ -174,7 +173,8 @@ async function syncEpisodes({ home, holds, now, failedScopes, ...hooks }) {
   );
   // An unreadable file sends nothing: it may hold a notified episode.
   const plan =
-    episodes && planEpisodes(episodes, groups, { now, failedScopes });
+    episodes &&
+    planEpisodes(episodes, groups, { now, failedScopes, successes });
   const { closed = [], opened = [], retry = [], tracked = [] } = plan || {};
   const persist = () => saveEpisodes(home, episodes, hooks.log);
   const changed =

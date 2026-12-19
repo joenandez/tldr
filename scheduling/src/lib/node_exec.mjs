@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { daemonPath } from "../../../messaging/src/protocol/session_env.mjs";
 
 const _require = createRequire(import.meta.url);
 
@@ -346,35 +347,16 @@ export function assertNodeRuntimeContract({
   }
 }
 
-// PATH entries that exist only for the process installing the service: npm
-// run's node_modules/.bin chain and run-script shims, and the plugin bin/
-// directories Claude Code adds to its Bash PATH (plugin caches and tldr's own
-// local-release snapshots, which put the component launchers of an older
-// snapshot on PATH and are pruned by later updates). A launchd service outlives
-// the installer, so these never belong in its PATH.
-const TRANSIENT_PATH_ENTRY = [
-  /\/node_modules\/\.bin$/u,
-  /\/@npmcli\/run-script\//u,
-  /\/local-release\/snapshots\//u,
-  /\/\.claude\/plugins\//u,
-  /\/\.codex\/plugins\//u,
-];
-
-/** The service PATH: the given executables' directories, then the installer's PATH without transient entries. */
-export function runtimePath(extraExecutables = [], { log = logInstallIdentity } = {}) {
-  const inherited = (process.env.PATH || "").split(":").filter(Boolean);
-  const dropped = inherited.filter((entry) =>
-    TRANSIENT_PATH_ENTRY.some((pattern) => pattern.test(entry)),
-  );
-  if (dropped.length > 0) {
-    log?.("info", "service_path_transient_entries_dropped", "ok", {
-      dropped: dropped.length,
-      kept: inherited.length - dropped.length,
-    });
-  }
+/**
+ * The service PATH: the given executables' directories, then the daemon PATH (ac-wp3la, ac-z7drh).
+ * The installer's own PATH is not used: an install from a dev worktree's `npm run` would otherwise
+ * bake its node_modules/.bin into the plist, and one on a trimmed PATH would lose /opt/homebrew/bin.
+ */
+// runtimeBin null: the installer's own node is not the service's; the service node comes in extraExecutables.
+export function runtimePath(extraExecutables = [], { daemon = daemonPath({ runtimeBin: null }) } = {}) {
   const entries = [
     ...extraExecutables.filter(Boolean).map((path) => dirname(path)),
-    ...inherited.filter((entry) => !dropped.includes(entry)),
+    ...daemon.split(":"),
   ];
   return [...new Set(entries)].join(":");
 }

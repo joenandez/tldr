@@ -27,7 +27,6 @@
 // without change once task 1.3 lands persistence.
 
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -36,10 +35,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { TIGHTBEAM_MARKER, recordSettingsPath } from './hooks_install.mjs';
 import { HOOK_CREDENTIALS_FILENAME } from './hook_credentials.mjs';
 import { tightbeamCommandName } from './package_context.mjs';
-import { codexPluginTrustPresent } from './codex_plugin_trust.mjs';
-import { activeCodexPluginHookFiles, lockedCodexPluginDirs } from './codex_plugin_cache.mjs';
+import { expectedCodexHooks, expectedCodexPluginTrust } from './codex_plugin_trust.mjs';
+import { codexHooksVerdict, hookFileTrusted } from './codex_hooks_verdict.mjs';
+import { activeCodexPluginHookFiles, lockedCodexPluginDirs, tldrCodexHookFiles } from './codex_plugin_cache.mjs';
+import { HOOKS_PLUGIN_ID } from './codex_hooks_bundle.mjs';
 import { createRuntimeRegistry } from '../runtimes/registry.mjs';
 import { pendingStateRootMigration, STATE_ROOT_MIGRATION_PENDING } from '../protocol/state_root_location.mjs';
+import { connectDaemonSocket, daemonLockPidAlive, REFUSED_RETRY_BUDGET_MS } from '../protocol/socket_connect.mjs';
 
 const SOCKET_PROBE_TIMEOUT_MS = 1500;
 
@@ -114,18 +116,17 @@ export function resolveCommandOnPath(command, pathEnv) {
  */
 function probeSocket(socketPath) {
   return new Promise((resolve) => {
-    const socket = net.connect({ path: socketPath });
     let settled = false;
-    const done = (value) => {
+    const done = (value, socket) => {
+      socket?.destroy();
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      socket.destroy();
       resolve(value);
     };
-    const timer = setTimeout(() => done('ETIMEDOUT'), SOCKET_PROBE_TIMEOUT_MS);
-    socket.once('connect', () => done(null));
-    socket.once('error', (err) => done(err.code ?? 'ECONNFAILED'));
+    // A live daemon that refuses (full accept queue) gets the client's retry budget first (ac-jfv.313).
+    const timer = setTimeout(() => done('ETIMEDOUT'), REFUSED_RETRY_BUDGET_MS + SOCKET_PROBE_TIMEOUT_MS);
+    connectDaemonSocket(socketPath).then((socket) => done(null, socket), (err) => done(err.code ?? 'ECONNFAILED'));
   });
 }
 
@@ -180,18 +181,121 @@ function findPluginHookFiles(cacheRoot, wrapperDir) {
   return found;
 }
 
-function pluginWiring(record, home) {
-  const configRoot = vendorConfigRoot(record.id, home);
-  if (!configRoot) return null;
+const DOCTOR_VERDICT_TIMEOUT_MS = 30_000;
+
+function pluginHookFiles(record, configRoot) {
   const wrapperDir = record.id === 'claude-code' ? '.claude-plugin' : '.codex-plugin';
-  const found = findPluginHookFiles(path.join(configRoot, 'plugins', 'cache'), wrapperDir);
-  const files = record.id === 'codex' ? activeCodexPluginHookFiles(found) : found;
-  if (files.length === 0) return null;
-  const file = files[0];
-  if (record.id === 'codex' && !codexPluginTrustPresent(configRoot, file)) {
-    return { status: 'trust-missing', file };
+  return configRoot ? findPluginHookFiles(path.join(configRoot, 'plugins', 'cache'), wrapperDir) : [];
+}
+
+const installedAs = (file, settingsFile) => (file === settingsFile ? 'marker' : 'plugin wiring');
+
+// Codex runs a hook only when it trusts it, so only its own hooks/list answer can pass: every expected
+// tldr hook of every installed file (the plugin's, and hooks.json when it carries the marker) is
+// trusted. Wiring on disk or no answer never passes (ac-8v19).
+function codexTrustCheck({ configRoot, files, settingsFile, verdict }) {
+  const expected = (file) => (file === settingsFile ? expectedCodexHooks(file) : expectedCodexPluginTrust(configRoot, file));
+  const distrusted = files.find((file) => !hookFileTrusted(verdict.hooks, file, expected(file)?.map((hook) => hook.key) ?? []));
+  if (distrusted) {
+    return fail(
+      'hook-marker',
+      'HOOK_PLUGIN_TRUST_MISSING',
+      `codex ${installedAs(distrusted, settingsFile)} is installed at ${distrusted}, but Codex hook trust is not approved (or was approved for a different build, so Codex refuses the hooks) (decided by Codex hooks/list)`,
+      `for tldr, rerun npm run local:update (it signs the hooks for the installed build); for other installs, open /hooks in a terminal Codex and approve the Tightbeam hooks; then rerun ${tightbeamCommandName()} doctor`,
+    );
   }
-  return { status: 'ready', file };
+  return pass('hook-marker', `codex ${files.map((file) => `${installedAs(file, settingsFile)} present in ${file}`).join(' and ')} (trust: Codex hooks/list)`);
+}
+
+const markerMissing = (record, missing) => fail('hook-marker', 'HOOK_MARKER_MISSING', missing, `${tightbeamCommandName()} hooks install --runtime ${record.id}`);
+
+// What Codex's own config says of the local tldr plugin: "enabled", "disabled", or "absent".
+function pluginState(config, id) {
+  const entry = config?.plugins?.[id];
+  if (!entry || typeof entry !== 'object') return 'absent';
+  return entry.enabled === false ? 'disabled' : 'enabled';
+}
+
+// The hook files doctor judges, from the files on disk and Codex's own plugin config.
+function codexHookFiles({ configRoot, active, settingsFile, verdict }) {
+  const states = { local: pluginState(verdict.config, 'tldr@tldr-local'), hooks: pluginState(verdict.config, HOOKS_PLUGIN_ID) };
+  const plugin = tldrCodexHookFiles(configRoot, active, states);
+  if (plugin.missing) {
+    return {
+      check: fail(
+        'hook-marker',
+        'HOOK_PLUGIN_FILES_MISSING',
+        `codex has a local tldr plugin enabled, but its active version under ${plugin.missing} has no tldr hooks`,
+        `rerun npm run local:update, then ${tightbeamCommandName()} doctor`,
+      ),
+    };
+  }
+  return { files: [...plugin.files, settingsFile].filter(Boolean) };
+}
+
+async function codexHookCheck(record, { home, pathEnv, codexVerdict }, { file, missing }) {
+  const configRoot = vendorConfigRoot(record.id, home);
+  const active = activeCodexPluginHookFiles(pluginHookFiles(record, configRoot));
+  const settingsFile = missing ? null : file;
+  const onDisk = [...active, settingsFile].filter(Boolean);
+  const verdict = await codexVerdict({ codexHome: configRoot, timeoutMs: DOCTOR_VERDICT_TIMEOUT_MS, env: { ...process.env, PATH: pathEnv } });
+  if (verdict.source !== 'codex') return unansweredCheck(record, { missing, onDisk, verdict });
+  const { check, files } = codexHookFiles({ configRoot, active, settingsFile, verdict });
+  if (check) return check;
+  return files.length === 0 ? markerMissing(record, missing) : codexTrustCheck({ configRoot, files, settingsFile, verdict });
+}
+
+// Codex gave no answer: nothing installed is a missing install; otherwise trust is unconfirmed.
+function unansweredCheck(record, { missing, onDisk, verdict }) {
+  if (onDisk.length === 0) return markerMissing(record, missing);
+  return fail(
+    'hook-marker',
+    'HOOK_PLUGIN_TRUST_UNCONFIRMED',
+    `codex did not confirm that it trusts the tldr hooks in ${onDisk.join(' and ')} (${verdict.reason ?? 'the codex command was not found'})`,
+    `check that \`codex --version\` runs, then rerun ${tightbeamCommandName()} doctor`,
+  );
+}
+
+function parseHookConfig(record, file) {
+  try {
+    return { file, value: JSON.parse(fs.readFileSync(file, 'utf8')) };
+  } catch (err) {
+    if (err.code === 'ENOENT') return { file };
+    return {
+      check: fail(
+        'hook-marker',
+        'HOOK_CONFIG_INVALID',
+        `${file} exists but is not readable JSON (${err.message})`,
+        `repair ${file} by hand; ${tightbeamCommandName()} hooks install --runtime ${record.id} rewrites only after it parses`,
+      ),
+    };
+  }
+}
+
+// { check } when the settings file is unusable; { file } when absent; { file, value } when parsed.
+function loadHookConfig(record, home) {
+  try {
+    return parseHookConfig(record, recordSettingsPath(record, home));
+  } catch (err) {
+    return { check: fail('hook-marker', 'HOOK_CONFIG_INVALID', err.message, `declare an absolute or home-relative hooksInstall.settingsPath in the "${record.id}" manifest`) };
+  }
+}
+
+// Hook-config marker scan for one registered runtime: one check per record.
+async function hookMarkerCheck(record, wiringOptions) {
+  const { check, file, value } = loadHookConfig(record, wiringOptions.home);
+  if (check) return check;
+  const marked = value !== undefined && containsHookMarker(value);
+  const absent = value === undefined ? `${record.id} has no hook config at ${file}` : `${record.id} config at ${file} carries no ${TIGHTBEAM_MARKER} marker`;
+  if (record.id === 'codex') return codexHookCheck(record, wiringOptions, { file, missing: marked ? null : absent });
+  return wiringCheck(record, wiringOptions.home, { markedFile: marked ? file : null, absent });
+}
+
+// A runtime other than Codex: a marker in its settings file, or its plugin's hook file, passes.
+function wiringCheck(record, home, { markedFile, absent }) {
+  if (markedFile) return pass('hook-marker', `${record.id} marker present in ${markedFile}`);
+  const [plugin] = pluginHookFiles(record, vendorConfigRoot(record.id, home));
+  return plugin ? pass('hook-marker', `${record.id} plugin wiring present in ${plugin}`) : markerMissing(record, absent);
 }
 
 /**
@@ -274,6 +378,7 @@ export async function runDoctorChecks({
   schemaVersion,
   manifestRecords = [],
   runtimeManifestError = null,
+  codexVerdict = codexHooksVerdict,
 }) {
   const checks = [];
 
@@ -332,67 +437,13 @@ export async function runDoctorChecks({
   // expand, absolute paths stand, relative joins home, '~user' refuses).
   // The fix token is always the canonical id: registry-derived hook install
   // accepts exactly that spelling for every runtime it holds.
-  for (const record of records) {
-    if (!record.hooksInstall?.settingsPath) continue;
-    let file;
-    try {
-      file = recordSettingsPath(record, home);
-    } catch (err) {
-      checks.push(fail('hook-marker', 'HOOK_CONFIG_INVALID', err.message, `declare an absolute or home-relative hooksInstall.settingsPath in the "${record.id}" manifest`));
-      continue;
-    }
-    let value;
-    try {
-      value = JSON.parse(fs.readFileSync(file, 'utf8'));
-    } catch (err) {
-      if (err.code === 'ENOENT') {
-        const plugin = pluginWiring(record, home);
-        if (plugin?.status === 'ready') {
-          checks.push(pass('hook-marker', `${record.id} plugin wiring present in ${plugin.file}`));
-        } else if (plugin?.status === 'trust-missing') {
-          checks.push(
-            fail(
-              'hook-marker',
-              'HOOK_PLUGIN_TRUST_MISSING',
-              `${record.id} plugin wiring is installed at ${plugin.file}, but Codex hook trust is not approved (or was approved for a different build, so Codex refuses the hooks)`,
-              `run codex, open /hooks, approve the Tightbeam plugin hooks, then rerun ${tightbeamCommandName()} doctor`,
-            ),
-          );
-        } else {
-          checks.push(fail('hook-marker', 'HOOK_MARKER_MISSING', `${record.id} has no hook config at ${file}`, `${tightbeamCommandName()} hooks install --runtime ${record.id}`));
-        }
-      } else {
-        checks.push(
-          fail(
-            'hook-marker',
-            'HOOK_CONFIG_INVALID',
-            `${file} exists but is not readable JSON (${err.message})`,
-            `repair ${file} by hand; ${tightbeamCommandName()} hooks install --runtime ${record.id} rewrites only after it parses`,
-          ),
-        );
-      }
-      continue;
-    }
-    if (containsHookMarker(value)) {
-      checks.push(pass('hook-marker', `${record.id} marker present in ${file}`));
-    } else {
-      const plugin = pluginWiring(record, home);
-      if (plugin?.status === 'ready') {
-        checks.push(pass('hook-marker', `${record.id} plugin wiring present in ${plugin.file}`));
-      } else if (plugin?.status === 'trust-missing') {
-        checks.push(
-          fail(
-            'hook-marker',
-            'HOOK_PLUGIN_TRUST_MISSING',
-            `${record.id} plugin wiring is installed at ${plugin.file}, but Codex hook trust is not approved (or was approved for a different build, so Codex refuses the hooks)`,
-            `run codex, open /hooks, approve the Tightbeam plugin hooks, then rerun ${tightbeamCommandName()} doctor`,
-          ),
-        );
-      } else {
-        checks.push(fail('hook-marker', 'HOOK_MARKER_MISSING', `${record.id} config at ${file} carries no ${TIGHTBEAM_MARKER} marker`, `${tightbeamCommandName()} hooks install --runtime ${record.id}`));
-      }
-    }
-  }
+  checks.push(
+    ...(await Promise.all(
+      records
+        .filter((record) => record.hooksInstall?.settingsPath)
+        .map((record) => hookMarkerCheck(record, { home, pathEnv, codexVerdict })),
+    )),
+  );
 
   // 5b. Codex plugin cache dirs a killed tldr install left immutable.
   if (records.some((record) => record.id === 'codex')) {
@@ -533,6 +584,8 @@ async function checkSocket(checks, { paths }) {
   const errorCode = await probeSocket(paths.socket);
   if (errorCode === null) {
     checks.push(pass('socket', `connectable at ${paths.socket}`));
+  } else if (['ECONNREFUSED', 'EAGAIN'].includes(errorCode) && daemonLockPidAlive(paths.root)) {
+    checks.push(fail('socket', 'SOCKET_UNREACHABLE', `the daemon is alive but refused connections on ${paths.socket} for ${REFUSED_RETRY_BUDGET_MS} ms (${errorCode}): it is overloaded`, `do not restart it; retry, and check event_loop_lag in ${paths.log}`));
   } else {
     checks.push(fail('socket', 'SOCKET_UNREACHABLE', `nothing accepts connections on ${paths.socket} (${errorCode}): a stale socket left by a dead daemon`, `stop any tightbeam-daemon process for this state root, remove ${paths.socket}, and start the daemon again (${tightbeamCommandName()} bootstrap)`));
   }

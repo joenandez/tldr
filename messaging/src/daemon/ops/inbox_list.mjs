@@ -43,6 +43,10 @@ export function conversationSubject(metadata) {
  * The hook must stage this before its subsequent message.read.  Keep the
  * lifecycle projection in the daemon, where message/effect ancestry and
  * custody remain canonical rather than becoming a transport decision.
+ * The root is the lineage row with no parent, read by primary key: filtering
+ * `root.parent_id IS NULL` instead drives the plan from every root obligation.
+ * When a reply's lineage holds two roots the older one wins, as it did before: the old plan walked
+ * obligations_parent_role_generation, i.e. role, generation, rowid among the parentless rows.
  */
 function rootProjection(db, messageId) {
   return (
@@ -77,7 +81,8 @@ function rootProjection(db, messageId) {
                 ) AS custody_endpoint_id
            FROM obligation_lineage lineage
            JOIN obligations root ON root.id = lineage.id
-          WHERE root.parent_id IS NULL
+          WHERE lineage.parent_id IS NULL
+          ORDER BY root.role, root.generation, root.rowid
           LIMIT 1`,
       )
       .get(messageId) ?? null
@@ -127,6 +132,27 @@ export const inboxListOp = {
 
     const unreadOnly = Boolean(payload.unread_only);
 
+    // The WHERE holds only the filters present: a `(? IS NULL OR col = ?)` term cannot be sought, so
+    // it sent the plan to every delivery in the database (ac-srg29.5). Unread means receivable by one of
+    // these endpoints: message.receive skips failed deliveries and read ones are done, so for an unread
+    // listing those rows are dropped BEFORE collapsing. Otherwise a failed or read copy on a sibling
+    // endpoint would outrank a still-pending copy and hide a message the pending endpoint can receive
+    // (re-check 8). The terms are computeDeliveryState's states read, acknowledged, failed and superseded
+    // (an empty stamp is unset, as it is for the falsy test there), so the rows are those the JS rank would keep.
+    // CROSS JOIN keeps endpoints the outer loop (SQLite never reorders it): with no endpoint filter the plan walks the
+    // endpoints for the principal's few, then seeks each one's deliveries, instead of scanning every delivery. No
+    // endpoints(principal_id) index: it flips the endpoint lineage walk, also in an older daemon after a rollback.
+    const where = ['e.principal_id = ?'];
+    const params = [principalId];
+    if (endpointId !== undefined && endpointId !== null) {
+      where.push('d.endpoint_id = ?');
+      params.push(endpointId);
+    }
+    if (since !== undefined && since !== null) {
+      where.push('m.created_at > ?');
+      params.push(since);
+    }
+    if (unreadOnly) where.push("COALESCE(d.acknowledged_at, '') = '' AND COALESCE(d.read_at, '') = '' AND d.state NOT IN ('read', 'acknowledged', 'failed', 'superseded')");
     const rows = context.db
       .prepare(
         `SELECT m.id AS message_id, m.conversation_id AS conversation_id, m.sender_principal_id AS sender_principal_id,
@@ -137,18 +163,16 @@ export const inboxListOp = {
                 origin_route.selector AS origin_channel_selector,
                 d.state AS state, d.read_at AS read_at, d.acknowledged_at AS acknowledged_at,
                 CASE WHEN d.read_at IS NULL AND d.state != 'failed' THEN ${asksNothingSql('d')} ELSE 0 END AS asks_nothing
-           FROM deliveries d
-           JOIN endpoints e ON e.id = d.endpoint_id
+           FROM endpoints e
+          CROSS JOIN deliveries d ON d.endpoint_id = e.id
       JOIN messages m ON m.id = d.message_id
       LEFT JOIN conversations c ON c.id = m.conversation_id
       LEFT JOIN principals sender ON sender.id = m.sender_principal_id
       LEFT JOIN channel_routes origin_route ON origin_route.id = m.origin_channel_route_id
-          WHERE e.principal_id = ?
-            AND (? IS NULL OR d.endpoint_id = ?)
-            AND (? IS NULL OR m.created_at > ?)
+          WHERE ${where.join(' AND ')}
           ORDER BY ${receiveOrderBy('d')}`,
       )
-      .all(principalId, endpointId ?? null, endpointId ?? null, since ?? null, since ?? null);
+      .all(...params);
 
     // Aggregate mode (no endpoint_id filter) may see the same message once
     // per one of the principal's endpoints; collapse to one entry per
@@ -156,15 +180,8 @@ export const inboxListOp = {
     const rank = { pending: 0, claimed: 1, delivered: 2, failed: 2, expired: 2, superseded: 2, read: 3, acknowledged: 4 };
     const byMessage = new Map();
     const closedUnread = new Set();
-    // Unread means receivable by one of these endpoints: message.receive skips
-    // failed deliveries and read ones are done, so for an unread listing those
-    // rows are dropped BEFORE collapsing. Otherwise a failed or read copy on a
-    // sibling endpoint would outrank a still-pending copy and hide a message
-    // the pending endpoint can receive (re-check 8).
-    const NOT_UNREAD = new Set(['read', 'acknowledged', 'failed', 'superseded']);
     for (const row of rows) {
       const state = computeDeliveryState(row);
-      if (unreadOnly && NOT_UNREAD.has(state)) continue;
       const existing = byMessage.get(row.message_id);
       if (!existing || rank[state] > rank[existing.delivery_state]) {
         const message = {
@@ -185,17 +202,6 @@ export const inboxListOp = {
         };
         if (row.origin === 'inbound' && typeof row.origin_channel_selector === 'string') {
           message.origin_channel_selector = row.origin_channel_selector;
-        }
-        const root = rootProjection(context.db, row.message_id);
-        if (root) {
-          message.root_obligation_id = root.root_obligation_id;
-          message.accountable_principal_id = root.accountable_principal_id;
-          message.custody_endpoint_id = root.custody_endpoint_id;
-          message.reply_policy = 'required';
-          message.ack_due_at = root.ack_due_at;
-          message.ack_accepted_at = root.ack_accepted_at;
-        } else {
-          message.reply_policy = 'not_required';
         }
         byMessage.set(row.message_id, message);
         if (row.asks_nothing) closedUnread.add(row.message_id);
@@ -220,6 +226,21 @@ export const inboxListOp = {
         break;
       }
       budgeted.push(message);
+    }
+
+    // Only the returned messages are projected: the root lookup costs a lineage walk per message.
+    for (const message of budgeted) {
+      const root = rootProjection(context.db, message.message_id);
+      if (root) {
+        message.root_obligation_id = root.root_obligation_id;
+        message.accountable_principal_id = root.accountable_principal_id;
+        message.custody_endpoint_id = root.custody_endpoint_id;
+        message.reply_policy = 'required';
+        message.ack_due_at = root.ack_due_at;
+        message.ack_accepted_at = root.ack_accepted_at;
+      } else {
+        message.reply_policy = 'not_required';
+      }
     }
 
     const result = { messages: budgeted };

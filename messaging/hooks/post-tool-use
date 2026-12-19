@@ -20,6 +20,60 @@ payload_field() {
   fi
 }
 
+_NEWLINE='
+'
+digits_only() {
+  case "$1" in ""|*[!0-9]*) return 1 ;; esac
+}
+
+# The two ids without a process when the payload has Claude Code's shape;
+# why this is exact, and the 64 KiB bound: pre-tool-use, ac-jfv.254.2.
+# plutil refuses a payload with a lone surrogate, which JSON.stringify writes
+# as \udXXX for an emoji cut in half; any \uD800-\uDFFF escape goes to the parser.
+fast_parseable() {
+  case "${payload}" in *'\u'[dD][89abcdefABCDEF]*) return 1 ;; esac
+}
+
+fast_session_id() {
+  fast_parseable || return 1
+  case "${payload}" in '{"session_id":"'*) ;; *) return 1 ;; esac
+  fast_rest=${payload#'{"session_id":"'}
+  fast_id=${fast_rest%%\"*}
+  case "${fast_id}" in ""|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  case "${fast_rest#"${fast_id}"}" in '",'*|'"}'*) session_id=${fast_id} ;; *) return 1 ;; esac
+}
+
+fast_tool_use_id() {
+  [ "${#payload}" -le 65536 ] && fast_parseable || return 1
+  # The key must sit in the last 128 characters, so ##* backs over no more:
+  # Codex sends tool_use_id before a long tool_response. Shorter payloads go to the parser.
+  fast_rest=${payload%????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????}
+  case "${payload}" in "${fast_rest}"*',"tool_use_id":"'*) ;; *) return 1 ;; esac
+  fast_rest=${payload##*,\"tool_use_id\":\"}
+  [ "${fast_rest}" != "${payload}" ] || return 1
+  fast_id=${fast_rest%%\"*}
+  case "${fast_id}" in ""|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  case "${fast_rest#"${fast_id}"}" in
+    '"}') ;;
+    '","duration_ms":'*'}') fast_ms=${fast_rest#"${fast_id}"'","duration_ms":'}; digits_only "${fast_ms%'}'}" || return 1 ;;
+    *) return 1 ;;
+  esac
+  action_id=${fast_id}
+}
+
+# True when current-action-id holds this call's id, compared as $(cat) read
+# it (trailing newlines dropped), in the read builtin: no cat process.
+action_is_this_call() {
+  ftext=
+  fline=
+  while IFS= read -r fline; do ftext=${ftext}${fline}${_NEWLINE}; fline=; done 2>/dev/null < "${action}" || return 1
+  ftext=${ftext}${fline}
+  while :; do
+    case "${ftext}" in *"${_NEWLINE}") ftext=${ftext%"${_NEWLINE}"} ;; *) break ;; esac
+  done
+  [ "${ftext}" = "${action_id}" ]
+}
+
 # pre-tool-use records each Codex parent Bash call in pending-bg for the Stop
 # hold; this hook removes it in shell, starting no Node. "turn_id" is a key only
 # Codex sends: a Claude call pays one string match and nothing more.
@@ -39,7 +93,7 @@ main() {
 
   session_id=""
   if [ -n "${payload}" ]; then
-    session_id=$(payload_field "${payload}" session_id)
+    fast_session_id || session_id=$(payload_field "${payload}" session_id)
   fi
   if [ -z "${session_id}" ]; then
     session_id="${CLAUDE_SESSION_ID:-${CODEX_THREAD_ID:-${HELM_AGENT_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}}}"
@@ -57,9 +111,9 @@ main() {
 
   action_id=""
   if [ -n "${payload}" ]; then
-    action_id=$(payload_field "${payload}" tool_use_id)
+    fast_tool_use_id || action_id=$(payload_field "${payload}" tool_use_id)
   fi
-  if [ -n "${action_id}" ] && [ -f "${action}" ] && [ "$(/bin/cat "${action}" 2>/dev/null || true)" = "${action_id}" ]; then
+  if [ -n "${action_id}" ] && [ -f "${action}" ] && action_is_this_call; then
     /bin/rm -f "${action}"
   fi
 

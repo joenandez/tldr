@@ -3,7 +3,7 @@
   "plugins": [
     {
       "name": "tldr",
-      "version": "0.3.0-rc.6",
+      "version": "0.3.0-rc.7",
       "source": {
         "source": "local",
         "path": "./"

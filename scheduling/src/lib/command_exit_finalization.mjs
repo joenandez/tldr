@@ -203,7 +203,7 @@ export async function finalizeCommandExit({
       metadata,
       log_paths: entry.log_paths || null,
       exit_code: terminal.exitCode,
-      handoff: true,
+      handoff: true, // observed after dispatcher return; NOT "work handed to an agent" (run_completion ignores it)
       observed_by: observedBy,
     },
   });
@@ -228,7 +228,7 @@ export async function finalizeCommandExit({
       metadata,
       log_paths: entry.log_paths || null,
       exit_code: terminal.exitCode,
-      handoff: true,
+      handoff: true, // observed after dispatcher return; NOT "work handed to an agent" (run_completion ignores it)
       observed_by: observedBy,
     },
   });

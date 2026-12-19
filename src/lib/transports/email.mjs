@@ -21,6 +21,7 @@ import {
 import { appendActivityEvent } from "../tldr_agent_diagnostics.mjs";
 import { selectInboundEmailBody } from "./email/inbound_body.mjs";
 import { renderTldrAgentEmail } from "./email/templates.mjs";
+import { PERMANENT_BROKER_CODES, helperSafeHtml } from "./email/limits.mjs";
 import { statePanelForRow } from "./email/render/panel.mjs";
 import {
   authorizeInboundEnvelope,
@@ -164,11 +165,6 @@ async function attachmentNotice({ state, messageId, threadId, invoke }) {
     logger: clientLogger,
   });
 }
-const PERMANENT_BROKER_CODES = new Set([
-  "REPLY_PARENT_UNAUTHORIZED",
-  "INVALID_REQUEST",
-  "UNAUTHORIZED",
-]);
 export const emailTransport = {
   async send(row, context = {}) {
     const scope = context.scope || null;
@@ -189,7 +185,7 @@ export const emailTransport = {
               return invoke({
                 operation: "reply_owner_thread",
                 body: envelope.text,
-                html: envelope.html,
+                html: helperSafeHtml(envelope, row, context),
                 idempotencyKey: row.idempotency_key,
                 parentMessageId: parent.external_id,
                 threadId: parent.external_thread_id,
@@ -199,7 +195,7 @@ export const emailTransport = {
           : await invoke({
               operation: "send_owner_message",
               body: envelope.text,
-              html: envelope.html,
+              html: helperSafeHtml(envelope, row, context),
               subject: envelope.subject || "(no subject)",
               idempotencyKey: row.idempotency_key,
               logger: clientLogger,

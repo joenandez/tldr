@@ -21,6 +21,7 @@
 // reconciler's launch fence, so it stands on any tree that has the .165 hold.
 // A launch that no longer speaks for the endpoint (r31) makes no write here.
 
+import { heldRule } from "./held_rule.mjs";
 import { launchFenceStale } from "./custody_reconciler.mjs";
 import { launchIdentity } from "./resume_children.mjs";
 import { withTransaction } from "./db.mjs";
@@ -41,12 +42,12 @@ export const limitKey = (nodeId, requestId) =>
   `${LIMIT_KEY_PREFIX}${nodeId}:${requestId}`;
 
 const noteBody = (rootId) =>
-  `A provider usage limit cut your session off while you held request ${rootId}. The limit has reset, so you are being resumed. Pick up where you stopped: answer, or say what you're doing and when you'll report back; \`reply\` keeps the request open; only \`complete\` closes it; \`delegate --at\` parks it.`;
+  `A provider usage limit cut your session off while you held request ${rootId}. The limit has reset, so you are being resumed. Pick up where you stopped. ${heldRule(rootId)}`;
 
 // The open work this endpoint holds that a limit leaves unattended: not handed
 // on (no open child), not parked (no unfired wake), under a root that is open
 // with no staged resolution. Each with its root and the message that opened it.
-function heldWork(db, endpointId) {
+export function heldWork(db, endpointId) {
   const nodes = db
     .prepare(
       `SELECT o.* FROM obligations o
@@ -87,21 +88,19 @@ function heldWork(db, endpointId) {
   });
 }
 
-// Inside the transaction: the note for one held node, delivered to the holder
-// only, and its resume request claimed and held until the limit should be over.
-function holdNote(context, work, args) {
+// Inside the transaction: one note for one held node, delivered to the holder
+// only (its pending resume request wakes the holder). Hold and recover differ in
+// the key, the body and what happens to that request next.
+function writeNote(context, work, { endpointId, key, body, notice }) {
   const { db } = context;
-  const { endpointId, requestId, limit, firstAt, resetsAtMs, now } = args;
-  const { node, root, opening } = work;
-  const key = limitKey(node.id, requestId);
-  const body = noteBody(root.id);
+  const { root, opening } = work;
   const messageId = insertMessage(db, {
     conversationId: root.conversation_id,
     appId: opening.app_id,
     senderPrincipalId: opening.sender_principal_id,
     kind: "commit",
     body,
-    metadata: { notice: "holder_limit" },
+    metadata: { notice },
     idempotencyKey: key,
     hash: payloadHash({ key, body }),
     origin: "agent",
@@ -118,6 +117,21 @@ function holdNote(context, work, args) {
     routeReasonEndpointIds: new Set([endpointId]),
     stateRoot: context.stateRoot,
     logger: context.logger,
+  });
+  return { messageId, sent, key, conversationId: root.conversation_id };
+}
+
+// Inside the transaction: the note for one held node, and its resume request
+// claimed and held until the limit should be over.
+function holdNote(context, work, args) {
+  const { db } = context;
+  const { endpointId, requestId, limit, firstAt, resetsAtMs, now } = args;
+  const key = limitKey(work.node.id, requestId);
+  const { messageId, sent } = writeNote(context, work, {
+    endpointId,
+    key,
+    body: noteBody(work.root.id),
+    notice: "holder_limit",
   });
   const request = db
     .prepare(
@@ -146,8 +160,46 @@ function holdNote(context, work, args) {
     sent,
     key,
     requestId: request.id,
-    conversationId: root.conversation_id,
+    conversationId: work.root.conversation_id,
   };
+}
+
+export const RECOVER_KEY_PREFIX = "limit-recover:";
+export const recoverKey = (nodeId, stopId) =>
+  `${RECOVER_KEY_PREFIX}${nodeId}:${stopId}`;
+
+const recoverBody = (rootId) =>
+  `A provider usage limit cut your session off mid-turn while you held request ${rootId}. The limit is cleared, so you are being resumed. Pick up where you stopped. ${heldRule(rootId)}`;
+
+/**
+ * Inside the transaction: the note that resumes a session a limit cut off mid-turn, for one held node.
+ * No claim and no hold: the limit is over (the user switched accounts), so its pending resume request
+ * launches at once. The key is the node and the stop, so a rerun replays: null, no second message.
+ */
+export function recoverNote(context, work, { endpointId, stopId }) {
+  const key = recoverKey(work.node.id, stopId);
+  const taken = context.db
+    .prepare("SELECT 1 FROM messages WHERE app_id = ? AND idempotency_key = ?")
+    .get(work.opening.app_id, key);
+  if (taken) return null;
+  return writeNote(context, work, {
+    endpointId,
+    key,
+    body: recoverBody(work.root.id),
+    notice: "limit_recover",
+  });
+}
+
+/** After the transaction: the live events and presentations of notes written by a note writer. */
+export function announceNotes(context, notes) {
+  for (const { sent, conversationId } of notes) {
+    pushLiveDeliveryEvents(context, {
+      conversationId,
+      liveDeliveries: sent.liveDeliveries ?? [],
+    });
+    for (const presentation of sent.presentations ?? [])
+      publishPresentation(context, presentation);
+  }
 }
 
 // The completed claim of the launch that took its message under `token`.
@@ -228,14 +280,7 @@ function holdIfSpeaking(context, args) {
 }
 
 function announce(context, request, held) {
-  for (const { sent, conversationId } of held.notes) {
-    pushLiveDeliveryEvents(context, {
-      conversationId,
-      liveDeliveries: sent.liveDeliveries ?? [],
-    });
-    for (const presentation of sent.presentations ?? [])
-      publishPresentation(context, presentation);
-  }
+  announceNotes(context, held.notes);
   context.logger?.info?.({
     event: "resume.limit_note_held",
     params: {

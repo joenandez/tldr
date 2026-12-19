@@ -17,8 +17,9 @@
 import fs from 'node:fs';
 import { execFileSync as runFile } from 'node:child_process';
 
-// The runtime's own binary: `codex` or a platform-suffixed Codex build.
-export const CODEX_COMMAND = /^codex(-(aarch64|x86_64|arm64)-[a-z0-9_-]+)?$/i;
+import { CODEX_COMMAND } from '../runtimes/owner_capture_spec.mjs';
+
+export { CODEX_COMMAND };
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LSOF_MAX_BUFFER = 64 * 1024 * 1024;
@@ -31,12 +32,30 @@ export function psEnvironment() {
   return { ...process.env, LC_ALL: 'C', LANG: 'C' };
 }
 
+// ps by absolute path: a bare name makes libuv try one spawn per PATH entry, and a woken
+// run's 130-entry PATH turned each ps call into 0.15-0.5 s under load (ac-pm0ny).
+// /usr/bin/ps covers Linux layouts without /bin/ps; PATH lookup only when neither exists.
+export const psCommand = (exists = fs.existsSync) => ['/bin/ps', '/usr/bin/ps'].find((file) => exists(file)) ?? 'ps';
+export const PS_COMMAND = psCommand();
+
+// Node 24 names its main thread "MainThread", and on Linux the main thread's
+// name is the process's comm, so `ps -o comm=` shows every node process as
+// MainThread. There the executable names it instead.
+export function processName(pid, comm, readlink = fs.readlinkSync) {
+  if (comm !== 'MainThread') return comm;
+  try {
+    return readlink(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, '');
+  } catch {
+    return comm;
+  }
+}
+
 const PROCESS_ROW = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d{1,2}:\d{2}:\d{2}\s+\d{4})\s+(.+?)\s*$/;
 
-export function observeProcessRow(pid, execFileSync = runFile) {
+export function observeProcessRow(pid, execFileSync = runFile, command = PS_COMMAND) {
   // `pgid`, never `pgrp`: macOS ps rejects `pgrp` ("keyword not found")
   // and exits 1, which is why no owner was ever recorded before 42 C.
-  const raw = execFileSync('ps', ['-o', 'pid=', '-o', 'ppid=', '-o', 'pgid=', '-o', 'lstart=', '-o', 'comm=', '-p', String(pid)], {
+  const raw = execFileSync(command, ['-o', 'pid=', '-o', 'ppid=', '-o', 'pgid=', '-o', 'lstart=', '-o', 'comm=', '-p', String(pid)], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
     env: psEnvironment(),
@@ -48,7 +67,7 @@ export function observeProcessRow(pid, execFileSync = runFile) {
     ppid: Number(match[2]),
     processGroupId: Number(match[3]),
     startIdentity: match[4].trim().replace(/\s+/g, ' '),
-    command: match[5].trim(),
+    command: processName(Number(match[1]), match[5].trim()),
   };
   if (row.pid !== pid || !Number.isSafeInteger(row.ppid) || !Number.isSafeInteger(row.processGroupId) || row.processGroupId < 1 || row.startIdentity.length === 0) return null;
   return row;
@@ -62,7 +81,7 @@ export function commandBaseName(command) {
 /** The process's full argument line, or null when ps cannot print it. */
 export function readProcessArgs(pid, execFileSync = runFile) {
   try {
-    const raw = execFileSync('ps', ['-ww', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: psEnvironment() });
+    const raw = execFileSync(PS_COMMAND, ['-ww', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: psEnvironment() });
     const line = String(raw).split('\n').find((text) => text.trim().length > 0);
     return line === undefined ? null : line.trim();
   } catch {

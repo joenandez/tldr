@@ -13,6 +13,8 @@ export function xmlEscape(value) {
 export const daemonStderrPath = (home) =>
   join(home, "logs", "daemon.stderr.log");
 
+// Unset ProcessType means launchd throttles CPU and I/O; Interactive is the only
+// unthrottled value (ac-jfv.121).
 export function renderTldrAgentProductionPlist({
   schedulerScriptPath,
   home,
@@ -29,6 +31,7 @@ export function renderTldrAgentProductionPlist({
 <key>ProgramArguments</key><array>
 <string>${xmlEscape(nodePath)}</string><string>${xmlEscape(daemonScript)}</string>
 </array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>ProcessType</key><string>Interactive</string>
 <key>EnvironmentVariables</key><dict>
 <key>TLDR_AGENT_HOME</key><string>${xmlEscape(home)}</string>
 <key>HELM_HOME</key><string>${xmlEscape(home)}</string>

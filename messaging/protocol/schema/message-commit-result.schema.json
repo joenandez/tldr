@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:message-commit-result",
+  "title": "message.commit result",
+  "description": "The result object of a successful message.commit. Further members may be present: the ids an effect created are flattened into the result (root_id and attempt_id for open; delegation_id and watch_id for handoff.offer).",
+  "type": "object",
+  "required": ["message_id", "conversation_id", "effect", "idempotent_replay"],
+  "properties": {
+    "message_id": { "type": "string", "pattern": "^msg_[0-9a-f]{32}$" },
+    "conversation_id": { "type": "string", "pattern": "^cnv_[0-9a-f]{32}$" },
+    "effect": {
+      "type": "object",
+      "required": ["type", "obligation_id", "generation"],
+      "properties": {
+        "type": {
+          "enum": [
+            "open",
+            "update",
+            "handoff.offer",
+            "handoff.accept",
+            "handoff.decline",
+            "close.fulfilled",
+            "close.cancelled",
+            "none"
+          ]
+        },
+        "obligation_id": {
+          "type": ["string", "null"],
+          "pattern": "^obl_[0-9a-f]{32}$"
+        },
+        "generation": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "root_id": { "type": "string", "pattern": "^obl_[0-9a-f]{32}$" },
+    "attempt_id": { "type": "string", "pattern": "^obl_[0-9a-f]{32}$" },
+    "delegation_id": { "type": "string", "pattern": "^obl_[0-9a-f]{32}$" },
+    "watch_id": { "type": "string", "pattern": "^hw_[0-9a-f]{32}$" },
+    "routed_endpoint_id": { "type": "string", "pattern": "^end_[0-9a-f]{32}$" },
+    "idempotent_replay": {
+      "description": "True when this call replayed an earlier commit with the same idempotency key and payload; nothing new was written.",
+      "type": "boolean"
+    }
+  }
+}

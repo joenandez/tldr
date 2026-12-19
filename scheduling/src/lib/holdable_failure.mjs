@@ -172,8 +172,15 @@ export function classifyHoldableFailure(
   lines,
   { provider, now = Date.now() } = {},
 ) {
-  if (provider !== "claude" && provider !== "codex") return NOT_HOLDABLE;
   const parsed = parseLines(lines);
+  // The run never reached a runtime, so this holds under any provider reading (tldr-40).
+  if (parsed.some((e) => e.type === "helm.academy_directory_unavailable"))
+    return hold(
+      "academy_directory_unavailable",
+      null,
+      "helm.academy_directory_unavailable",
+    );
+  if (provider !== "claude" && provider !== "codex") return NOT_HOLDABLE;
   let events = sinceRecovery(
     provider === "codex" ? parsed.map(codexExecEvent) : parsed,
     provider,

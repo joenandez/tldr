@@ -265,6 +265,14 @@ export function availabilityTakeoverReplay(
     );
 }
 
+// ac-jfv.318: a launch whose SessionStart register was lost asks only to adopt a pending takeover
+// (takeover_only). Over an idle or busy row whose recorded owner is already proven exited there is no live
+// owner to steal from, so that launch takes custody (the ordinary owner restamp) when it brings its own
+// owner process: its exit is then watched, and a busy row it leaves returns to idle like any owner's.
+export function lostRegisterOverExitedOwner(existing, ownerProcess) {
+  return ownerProcess !== null && existing.owner_process_exited_at !== null && (existing.state === "idle" || existing.state === "busy");
+}
+
 // A takeover relaunch registers with the decided token, which the replay above
 // answers without the different-owner restamp. When the recorded owner is
 // already known gone (a killed earlier relaunch), the row would keep that dead

@@ -35,11 +35,6 @@ const CODEX_MODELS = Object.freeze([
   "gpt-5.6-terra",
   "gpt-5.6-luna",
 ]);
-export const COPILOT_PERMISSION_MODES = Object.freeze([
-  "approve-all",
-  "approve-reads",
-  "deny-all",
-]);
 const MODEL_FLAG = (suggested, defaultValue) =>
   freeForm(suggested, defaultValue, (value) => ["--model", value]);
 
@@ -69,7 +64,7 @@ export const PROVIDER_SPECS = Object.freeze({
     ),
   },
   // Config overrides, the one form both `codex app-server` (the hosted
-  // adapter, never-wait 5.2) and `codex exec` (Academy's Codex variant) accept.
+  // adapter, never-wait 5.2) and `codex exec` (a delegating provider's Codex variant) accept.
   codex: {
     model: freeForm(CODEX_MODELS, "gpt-6.1-sol", (value) => [
       "-c",
@@ -97,23 +92,4 @@ export const PROVIDER_SPECS = Object.freeze({
   droid: {},
   gemini: {},
   hermes: {},
-});
-
-export const ACADEMY_RUNTIME_SPECS = Object.freeze({
-  copilot: {
-    permission_mode: enumerated(COPILOT_PERMISSION_MODES, (value) => [
-      "--permission-mode",
-      value,
-    ]),
-  },
-});
-
-// Academy wraps a runtime, so its applicable options are that runtime's. The
-// runtime list mirrors the runtimes the academy adapter can actually launch.
-export const DELEGATING_PROVIDERS = Object.freeze({
-  academy: {
-    config_key: "academy_runtime",
-    default: "claude",
-    runtimes: ["claude", "codex", "copilot"],
-  },
 });

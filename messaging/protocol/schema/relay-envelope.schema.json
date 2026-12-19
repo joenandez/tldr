@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:relay-envelope",
+  "title": "Relay envelope",
+  "description": "A message forwarded between hosts through a relay (the env member of a push or mail frame). Unknown members are refused. Rules that a schema cannot state (body at most 262144 UTF-8 bytes; close effects and replying updates need root true) are in SPEC.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "id",
+    "thread",
+    "from",
+    "to",
+    "effect",
+    "in_reply_to",
+    "body",
+    "sent_at",
+    "root"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "id": {
+      "description": "Global id of the message. Its host part is the sending host.",
+      "type": "string",
+      "pattern": "^hst_[0-9a-f]{32}/msg_[0-9a-f]{24,32}$"
+    },
+    "thread": {
+      "type": "string",
+      "pattern": "^hst_[0-9a-f]{32}/cnv_[0-9a-f]{24,32}$"
+    },
+    "from": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "address"],
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/hostId"
+        },
+        "address": {
+          "$ref": "#/$defs/address"
+        },
+        "display": {
+          "type": "string"
+        }
+      }
+    },
+    "to": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "address"],
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/hostId"
+        },
+        "address": {
+          "$ref": "#/$defs/address"
+        }
+      }
+    },
+    "effect": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/open"
+        },
+        {
+          "$ref": "#/$defs/update"
+        },
+        {
+          "$ref": "#/$defs/closeFulfilled"
+        },
+        {
+          "$ref": "#/$defs/closeCancelled"
+        },
+        {
+          "$ref": "#/$defs/none"
+        }
+      ]
+    },
+    "in_reply_to": {
+      "type": ["string", "null"],
+      "pattern": "^hst_[0-9a-f]{32}/msg_[0-9a-f]{24,32}$"
+    },
+    "subject": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "body": {
+      "type": "string"
+    },
+    "metadata": {
+      "description": "Optional. reply_expected true marks a none-effect message as asking for a reply.",
+      "type": "object"
+    },
+    "sent_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "root": {
+      "description": "True when the effect applies to the thread's root obligation.",
+      "type": "boolean"
+    }
+  },
+  "$defs": {
+    "hostId": {
+      "type": "string",
+      "pattern": "^hst_[0-9a-f]{32}$"
+    },
+    "address": {
+      "description": "session:<session id> or agent:<runtime>:<working directory>. The host is a separate member, never part of the address.",
+      "type": "string",
+      "pattern": "^(?:session:[^\\s@]{1,512}|agent:[a-z][a-z0-9_-]{0,31}:[^\\u0000]{1,4096})$"
+    },
+    "open": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "completion_mode"],
+      "properties": {
+        "type": {
+          "const": "open"
+        },
+        "completion_mode": {
+          "const": "message_committed"
+        }
+      }
+    },
+    "update": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "const": "update"
+        }
+      }
+    },
+    "closeFulfilled": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "outcome"],
+      "properties": {
+        "type": {
+          "const": "close.fulfilled"
+        },
+        "outcome": {
+          "enum": ["success", "failure", "blocked"]
+        }
+      }
+    },
+    "closeCancelled": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "reason"],
+      "properties": {
+        "type": {
+          "const": "close.cancelled"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": "string"
+        }
+      }
+    },
+    "none": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "const": "none"
+        }
+      }
+    }
+  }
+}

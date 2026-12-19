@@ -8,6 +8,17 @@ import { withTransaction } from '../db.mjs';
 import { buildLifecycleView } from './lifecycle_view.mjs';
 import { holderNoteVisibleSql } from './reserved_notice.mjs';
 
+// The failure_reason of a replacement admitted because the agent's home changed runtime (tldr-40): no failure, no root.
+export const RUNTIME_SWITCHED = 'runtime_switched';
+
+// A switch leaves the moved reply waits and bindings sessionless (the new endpoint had no session yet). Adoption gives the
+// endpoint its session and generation; stamping them here is what makes the readers match the waits to this session.
+export function restampMovedExpectations(db, endpointId) {
+  const session = db.prepare('SELECT provider_session_id AS id, process_generation AS generation FROM endpoints WHERE id = ?').get(endpointId);
+  db.prepare("UPDATE reply_waits SET provider_session_id = ?, process_generation = ? WHERE endpoint_id = ? AND provider_session_id IS NULL AND state IN ('pending_delivery', 'eligible')").run(session.id, session.generation, endpointId);
+  db.prepare("UPDATE reply_bindings SET source_provider_session_id = ?, source_process_generation = ? WHERE target_endpoint_id = ? AND source_provider_session_id IS NULL AND state = 'active'").run(session.id, session.generation, endpointId);
+}
+
 function requestFields(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw new TightbeamError('malformed_request', 'request is required and must be an object');
@@ -118,6 +129,14 @@ export function validateRecoveryContextState(db, appId, row, { allowUnboundRepla
   return root.id;
 }
 
+function conversationSubject(db, conversationId) {
+  try {
+    return JSON.parse(db.prepare('SELECT metadata FROM conversations WHERE id = ?').get(conversationId)?.metadata ?? '{}').subject || '(no subject)';
+  } catch {
+    return '(no subject)';
+  }
+}
+
 function messagesForRecovery(db, conversationId, endpointIds) {
   return db
     .prepare(
@@ -151,9 +170,11 @@ export const recoveryContextOp = {
     return withTransaction(context.db, () => {
       const request = requestFields(payload);
       const lineage = linkedReplacement(context.db, connection.appId, request);
-      const rootId = validateRecoveryContextState(context.db, connection.appId, lineage);
-      const chain = buildLifecycleView(context.db, connection.appId, { root_obligation_id: rootId }).chains[0];
-      if (!chain) refuse();
+      // A runtime switch has no failed work to recover, so a thread without a root still gets its conversation.
+      const rootless = lineage.failure_reason === RUNTIME_SWITCHED;
+      const chain = rootless ? null : buildLifecycleView(context.db, connection.appId, { root_obligation_id: validateRecoveryContextState(context.db, connection.appId, lineage) }).chains[0];
+      if (!rootless && !chain) refuse();
+      const subject = rootless ? conversationSubject(context.db, lineage.conversation_id) : chain.subject;
       const participants = context.db
       .prepare(
         `SELECT p.id AS principal_id, p.display_name AS display_name
@@ -164,13 +185,13 @@ export const recoveryContextOp = {
       )
       .all(lineage.conversation_id)
       .map((row) => ({ principal_id: row.principal_id, display_name: row.display_name ?? null }));
-      if (participants.length === 0 || chain.subject === null) {
+      if (participants.length === 0 || subject === null) {
         throw new TightbeamError('obligation_conflict', 'replacement recovery context is incomplete; re-read operator recovery evidence');
       }
       return {
         result: {
         conversation_id: lineage.conversation_id,
-        subject: chain.subject,
+        subject,
         participants,
         messages: messagesForRecovery(context.db, lineage.conversation_id, [lineage.original_endpoint_id, lineage.replacement_endpoint_id]),
         unread: { message_ids: unreadForRecovery(context.db, request.endpoint_id).map((row) => row.message_id) },

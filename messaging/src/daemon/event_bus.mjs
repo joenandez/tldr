@@ -7,6 +7,26 @@
 // contract (adapted from Helm's inbox.mjs degradable-pump pattern,
 // the behavior inventory §3).
 
+import { listedAuthorities } from './ops/endpoint_list.mjs';
+import { createConversationRegistry } from './conversation_subscribers.mjs';
+
+const sameList = (a, b) => a.length === b.length && a.every((name, i) => name === b[i]);
+
+// null drops the subscriber; the record's own array means unchanged.
+function nextAuthorities(record, grant) {
+  if (!grant) return null;
+  const authorities = listedAuthorities(grant, record.authorityName ?? null);
+  return sameList(authorities, record.authorities) ? record.authorities : authorities;
+}
+
+function logGrantChange(logger, { appId, reason, authorities }) {
+  logger?.info?.({
+    event: 'endpoint_subscriber_grant_changed',
+    app_id: appId,
+    params: { reason, dropped: authorities === null, authority_count: authorities?.length ?? 0 },
+  });
+}
+
 export function createEventBus() {
   const subscribersByPrincipal = new Map();
   // listener.v1 is intentionally a different registry from inbox.subscribe:
@@ -15,6 +35,12 @@ export function createEventBus() {
   const disconnectedListeners = new Map();
   // Session hosts (session_hosts.v1): one live connection set per host app id.
   const hostConnectionsByApp = new Map();
+
+  // Endpoint subscribers (endpoint.subscribe): one record per connection.
+  const endpointRecords = new Map();
+
+  // Conversation subscribers (conversation.events.subscribe).
+  const conversations = createConversationRegistry();
 
   const listenerKey = (listenerId, listenerGeneration) => `${listenerId}\u0000${listenerGeneration}`;
 
@@ -60,7 +86,51 @@ export function createEventBus() {
       return delivered;
     },
 
-    unsubscribeConnection(connection) {
+    subscribeEndpoints(record) {
+      record.lastSent ??= new Map();
+      endpointRecords.set(record.connection, record);
+    },
+
+    hasEndpointSubscribers() {
+      return endpointRecords.size > 0;
+    },
+
+    endpointSubscribers() {
+      return [...endpointRecords.values()];
+    },
+
+    /**
+     * Re-applies `appId`'s current register_endpoints grant to its endpoint
+     * subscribers so a push never shows more than endpoint.list would; a null
+     * grant (removed, or the credential was replaced) drops them.
+     */
+    refreshEndpointSubscribersForApp(appId, { grant, logger, reason }) {
+      for (const [connection, record] of endpointRecords) {
+        if (record.appId !== appId) continue;
+        const authorities = nextAuthorities(record, grant);
+        if (authorities === record.authorities) continue;
+        if (authorities) record.authorities = authorities;
+        else endpointRecords.delete(connection);
+        logGrantChange(logger, { appId, reason, authorities });
+      }
+    },
+
+    dropEndpointSubscriber(record) {
+      if (endpointRecords.get(record.connection) === record) endpointRecords.delete(record.connection);
+    },
+
+    subscribeConversation: (record) => conversations.add(record),
+    unsubscribeConversation: (connection, conversationId) => conversations.remove(connection, conversationId),
+    conversationSubscribers: (conversationId) => conversations.list(conversationId),
+    dropConversationSubscriber: (record) => conversations.drop(record),
+
+    unsubscribeConnection(connection, logger) {
+      conversations.removeConnection(connection);
+      const endpointRecord = endpointRecords.get(connection);
+      if (endpointRecord) {
+        endpointRecords.delete(connection);
+        logger?.info?.({ event: 'endpoint_unsubscribe', app_id: endpointRecord.appId });
+      }
       for (const subscribers of subscribersByPrincipal.values()) subscribers.delete(connection);
       for (const connections of hostConnectionsByApp.values()) connections.delete(connection);
       for (const [key, attached] of listenerConnections) {

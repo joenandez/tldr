@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:error",
+  "title": "Error",
+  "description": "The error object carried by a failed response envelope. Consumers branch on code, never on message.",
+  "type": "object",
+  "required": ["code", "message"],
+  "properties": {
+    "code": {
+      "description": "Stable machine-readable code. The set is open: a consumer must tolerate a code it does not know.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "message": {
+      "description": "Human-readable diagnostic. Not stable.",
+      "type": "string"
+    },
+    "details": {
+      "description": "Optional structural hints, for example {\"field\": \"op\"}. Never a secret.",
+      "type": "object"
+    }
+  }
+}

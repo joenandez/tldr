@@ -11,6 +11,7 @@ import {
 } from "../../messaging/src/cli/agent_commands.mjs";
 import { readHookCredentials } from "../../messaging/src/cli/hook_credentials.mjs";
 import { connect } from "../../messaging/src/client/client.mjs";
+import { REFUSED_RETRY_BUDGET_MS } from "../../messaging/src/protocol/socket_connect.mjs";
 import { resolveStateRoot } from "../../messaging/src/protocol/state_root_location.mjs";
 
 export const DRAFT_SEND_REASON =
@@ -47,7 +48,10 @@ export async function openHookClient(stateRoot) {
       },
     );
   }
-  const client = await connect(stateRoot);
+  // Explicit budget: this runs in a long-lived process, so not the per-process retry pool (ac-jfv.313).
+  const client = await connect(stateRoot, {
+    retryBudgetMs: REFUSED_RETRY_BUDGET_MS,
+  });
   try {
     await client.handshake({
       appId: credentials.app_id,
@@ -64,7 +68,8 @@ function sendOutcome(result) {
   return {
     message_id: result.message_id,
     conversation_id: result.conversation_id,
-    outcome: result.outcome,
+    outcome:
+      result.outcome === "already_sent" ? "already_committed" : result.outcome, // the drafts contract
     channel_deliveries: (result.channel_deliveries ?? []).map(
       ({ selector, state }) => ({
         selector,

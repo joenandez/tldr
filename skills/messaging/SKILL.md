@@ -63,24 +63,62 @@ safe to retry by the same owner:
 <absolute installed plugin root>/bin/tldr-agents messaging agent receive --message <message-id>
 ```
 
-This posts your reply on the original conversation and channel, and the same
-message to every other available channel (email, Subspace, Slack). Answer, or say
-what you're doing and when you'll report back; `reply` keeps the request open;
-only `complete` closes it; `delegate --at` parks it. Tightbeam and Ariadne
-track the user-response obligation automatically; it stays open until you
-`complete` it. While the 120 s
-acknowledgement is pending, the first reply counts as the ack.
+This posts on the original conversation and channel, and the same message to
+every other available channel (email, Subspace, Slack). Each message is an extra
+email, so a user request has a budget: one ack, then one result. Tightbeam
+enforces it.
+
+| State               | Reached by                               | What the user sees                                                               |
+| ------------------- | ---------------------------------------- | -------------------------------------------------------------------------------- |
+| received            | the user's message                       | a working indicator                                                              |
+| working             | `ack --eta` (the first message)          | the ack, once                                                                    |
+| waiting on the user | `ask --kind clarify\|blocker`            | the question; no wakes until they answer, and their answer returns it to working |
+| parked              | `park --until <time>`                    | nothing (after the ack)                                                          |
+| done                | `complete`, `reply`, `decline`, `cancel` | the result, once                                                                 |
+
+The verbs, each sending at most one message:
+
+- `ack --work <id> --body "<what you will do>" --eta <time or size>`: the first
+  message. `--eta` takes a size (XS, S, M, L, XL, XXL), a duration (`90m`,
+  `+2h`) or an ISO time; tldr wakes you at it.
+- `reply --message <id> --body "<answer>"`: the answer. On an open request it
+  completes it, so use it for a one-shot answer or as the final result. While
+  work you delegated on it is still open, complete it when the result is in.
+- `complete --work <id> --body "<result>"`: the result. With no `--body` it
+  closes the request silently, only when the result already reached the user
+  (an ack is not a result).
+- `ask --work <id> --kind clarify|blocker --body "<question>"`: a question or
+  a blocker. As the first message it is also the ack.
+- `update --work <id> --kind slip --eta <new time> --body "<why>"`: your time
+  will slip. `--kind milestone` is allowed only 30 minutes after your last
+  message and past half your eta. An `update` with no `--kind` is a quiet status
+  stored in the thread; the user is not notified, unless they wrote since your
+  last message: then it is your answer to them.
+- `park --work <id> --until <time>`: wait on something (CI, a deploy) silently.
+  `delegate --at` is the same. As the first message the park body is the ack.
+- `decline --work <id> --body "<why>"`: you cannot do it; this is the result.
+
+So a normal request is two messages: `ack --eta`, then `complete` (or
+`reply`). A scope change from the user mid-flight gets a new ack. Never send
+"building now", "workers started" or "still working": tldr refuses or silences
+them, and a handoff to another session needs no message of its own.
+
+```sh
+<absolute installed plugin root>/bin/tldr-agents messaging agent ack --work <work-id> --body "Building the prototype; the link comes here." --eta 2h
+<absolute installed plugin root>/bin/tldr-agents messaging agent complete --work <work-id> --body "<final result>"
+```
 
 For a message from the user, the notification has a `Why reply fast` line: the
-user sees only a working indicator until you reply. If the full answer will take
-more than about 2 minutes, send a short first reply with `agent reply` before
-other tool calls, in your own words. The notification sets no reply text; you
-decide what to send. If you will park the request (`delegate --at`), park as
-your first reply, within the 120 s and before other tool calls: the park message
-is the acknowledgement, so send nothing before it. After 120 s the tool gate
-admits only `ack`, so you would ack and then park, which is two messages. A session that
-holds an open request cannot stop until it completes or delegates `--at`.
-Acknowledgement remains an instruction, not an automatic tool lock or mandatory next action.
+user sees only a working indicator until you answer. Ack (or answer with
+`reply`) within 120 s and before other tool calls. The notification sets no
+reply text; you decide what to send. An ack never ends your turn: a session
+holding a user request can stop only once it is completed, parked, waiting on
+the user (`ask`), or handed on with child work still open (`delegate --to`, or
+`request --parent-work <work-id>`), since the delegate's report wakes you.
+While child work is open, a `reply` is the ack, not the result, and tldr
+refuses a result: wait for the delegate's report, or `cancel` a request you
+opened with `--parent-work` first. When the eta passes, tldr wakes you to
+deliver, send one slip, or park again.
 
 Stop on `Delivery confirmed`. This confirms channel delivery, not that the user
 has read the reply. If the bounded wait expires, the reply is already committed:
@@ -91,56 +129,25 @@ On `Delivery partial`, the delivered channels have the reply: do not resend. If 
 An unavailable check is not evidence of failed delivery.
 
 A refused tool call that quotes a user message means that message is waiting
-for your first reply: read it if asked, then reply, ack, or park before other work.
+for your first message: read it if asked, then ack, ask, park or answer before
+other work.
 
-Send the user two messages per request: one first reply and one final answer.
-Send nothing in between, such as "workers started" or "still working", unless
-the user asks, you need a decision, you are blocked, or a time you gave will
-slip. Each message reaches every channel, so each extra one is an extra email.
-
-If work continues, acknowledge without completing the request:
-
-```sh
-<absolute installed plugin root>/bin/tldr-agents messaging agent ack --work <work-id> --body "I am investigating this now."
-```
-
-While a user message waits for your first reply, the tool gate refuses every
-tool call except the commands that answer it (`reply`, `ack`, `update`,
-`complete`, `cancel`, `decline`, park with `delegate --at`, and the low-level
+While a user message waits for your first message, the tool gate refuses every
+tool call except the commands that answer it (`reply`, `ack`, `ask`, `update`,
+`park`, `complete`, `cancel`, `decline`, `delegate --at`, and the low-level
 `ack` a receive result shows) and those that read it (`receive`, `inbox`) or
 take an offer (`accept`, which does not answer it). Write them as this skill
 shows: the resolved launcher path (no variable), nothing chained, and no `$`
 or backtick outside single quotes (write `\$` for a literal dollar in double
 quotes). A multiline body is safest as `--body "$(cat <<'EOF'` ... `EOF` `)"`
 or `--body-file <path>`. Everything else (`send`, `delegate --to`, `drafts`,
-...) waits until you have answered. For example, these pass:
+...) waits until you have answered. Only a waiting user message gates tools: for a message from another agent, acknowledgement remains an instruction, not an automatic tool lock or mandatory next action. For example, these pass:
 
 ```text
-<absolute installed plugin root>/bin/tldr-agents messaging agent ack --work <work-id> --body "I am investigating this now."
+<absolute installed plugin root>/bin/tldr-agents messaging agent ack --work <work-id> --body "I am investigating this now." --eta 30m
+<absolute installed plugin root>/bin/tldr-agents messaging agent ask --work <work-id> --kind clarify --body "Email or Slack first?"
+<absolute installed plugin root>/bin/tldr-agents messaging agent park --work <work-id> --until 1h --body "Waiting on CI; the result comes within the hour."
 <absolute installed plugin root>/bin/tldr-agents messaging agent inbox --unread
-```
-
-`update` and `reply` send a message without closing the request; after the
-first reply, use them only for the in-between cases above. Close it with `complete`, which sends the final
-result. A simple test acknowledgement
-can itself be completed.
-
-```sh
-<absolute installed plugin root>/bin/tldr-agents messaging agent complete --work <work-id> --body "<final result>"
-```
-
-To park the request and report later, run `delegate --at` with the time and a
-body such as "Running the migration; I will report back in an hour". `--at`
-takes a duration (`2m`, `+2m`, `1h`) or an ISO-8601 time with a timezone, and
-never `--to`. The body goes to the requester; while the acknowledgement is
-pending it is the acknowledgement. tldr wakes this same session at that time,
-still holding the request. Every park sends a message, so set `--at` to when
-you expect the answer, not to a check-in. A wake before the answer is ready
-costs another message: you must park again or complete, and a session that
-stays silent past its time gets a "has not reported back" notice to the user.
-
-```sh
-<absolute installed plugin root>/bin/tldr-agents messaging agent delegate --work <work-id> --at 1h --body "Running the migration; I will report back in an hour"
 ```
 
 After the request is closed, `reply --message <message-id>` and
@@ -149,7 +156,19 @@ No answer is required and no new request opens.
 
 ## Communicate with another agent
 
-Address another agent by its exact session, `session:<id>`: the full id from
+A new topic starts a new thread. For an Academy agent that is
+`--to academy:<name>` (take names from `academy list`); for any other folder it
+is `--to new:<runtime>:<cwd>`. Do not send a new topic to a session you found
+by looking: it is busy or stopped on something else, and the message lands in
+that work. Use `session:<id>` only for a thread you are already in. Sending
+`request` or `send` to a session in an Academy agent's home that shares no
+thread with you is refused (`unrelated_session`); its next action is the
+`academy:<name>` command. In any other folder it is sent with
+`unrelated_session_warning`. `--no-reply` does not exempt a send. To report back
+to a session that asked you, reply on the thread (`send --thread <handle>`).
+`delegate` and `transfer` are not checked.
+
+Address a session you share a thread with by its exact id, `session:<id>`: the full id from
 `agent sessions`, or a unique prefix of at least 4 characters. A stopped
 session is resumed to receive the message. The confirmation names the runtime,
 short id, folder, and state the address resolved to, plus the thread.
@@ -159,8 +178,9 @@ is `claude-code` or `codex` (for example `agent:codex:/work/acme`), also works w
 session runs in that workspace. When several sessions match it, or an id
 prefix matches several sessions (Codex ids that started close together share
 long prefixes), nothing is sent: the refusal is `session_ambiguous` and lists
-one ready `--to session:<id>` command per candidate. An unknown address gives
-`session_not_found`; an ended session gives `session_ended`.
+one ready `--to session:<id>` command per candidate. In an Academy home that
+refusal, and `session_list_truncated`, list `--to academy:<name>` first. An
+unknown address gives `session_not_found`; an ended session gives `session_ended`.
 `new:<runtime>:<cwd>` starts a new headless `claude-code` or `codex` session in
 an existing absolute folder (`~/` is expanded) and makes your message its first
 input. Nothing is written when the folder is missing (`cwd_not_found`) or the
@@ -193,6 +213,26 @@ once the turn ends, even if background work is still running:
 <absolute installed plugin root>/bin/tldr-agents messaging agent sessions
 <absolute installed plugin root>/bin/tldr-agents messaging agent sessions --here
 <absolute installed plugin root>/bin/tldr-agents messaging agent sessions --runtime codex --state idle
+```
+
+Before you message a live session of an Academy agent, see what each one is
+working on with `agent sessions --agent <name>`. It lists that agent's live
+(busy or idle) sessions only; `--all` lists every one. Each row gives the short
+id, state, time since its last activity, and the open request it holds (its
+Beads id, then the subject), or `(no open request)`. When the agent's memory
+has an observation for that session, `Now:` says what it is doing and `Note:`
+its latest result. `--json` carries the same fields (`request`, `memory`).
+Send to a live session only when its request or `Now:` line matches your ask
+and you already share a thread with it, or are its sibling under one parent
+request (otherwise the send is refused `unrelated_session`); else use `--to academy:<name>` for a new session.
+`(request unknown)` means tldr could not say (an older daemon, or a row past
+the first 50). `memory unknown (slow)` in the header means memory was not read in time (a
+loaded host), `(failed)` that the read failed: no `Now:` line then says nothing
+about that session. Continuing a
+thread you are already in with `send --thread <handle>` still applies:
+
+```sh
+<absolute installed plugin root>/bin/tldr-agents messaging agent sessions --agent l7
 ```
 
 When an agent needs to respond or do something, use `request`:
@@ -411,6 +451,12 @@ To start a new external user message, use the registered channel routes:
 
 `--wait-delivery 30s` waits on that one committed message's delivery (60s at
 most; use `Ns` or `Nms`); a timeout never resends, so check it later with `agent status --message <id>`.
+An agent command other than `request` (which replays only by `--action-id`)
+repeated exactly within 15 minutes (same verb, recipient, subject, and body;
+nothing new in its thread since) commits once: the repeat
+prints `Already sent · <message-id>` and posts nothing. When a send's output is
+unclear (killed, timed out, or unparsed), check `agent status --message <id>`
+or `agent threads` instead of resending; a different body always sends.
 Omitting `--channel` uses every available send-capable route. Use explicit
 selectors to narrow delivery, or `--channel all` to make the fanout explicit.
 If no active send-capable route is available, Tightbeam refuses before writing

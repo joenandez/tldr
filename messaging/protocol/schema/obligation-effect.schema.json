@@ -1,0 +1,296 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:obligation-effect",
+  "title": "Obligation effect declaration",
+  "description": "The obligation_effect member of a message.commit payload. Exactly one effect per message, chosen by type. A field that belongs to another effect is a malformed request.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/open"
+    },
+    {
+      "$ref": "#/$defs/update"
+    },
+    {
+      "$ref": "#/$defs/handoff.offer"
+    },
+    {
+      "$ref": "#/$defs/handoff.accept"
+    },
+    {
+      "$ref": "#/$defs/handoff.decline"
+    },
+    {
+      "$ref": "#/$defs/close.fulfilled"
+    },
+    {
+      "$ref": "#/$defs/close.cancelled"
+    },
+    {
+      "$ref": "#/$defs/none"
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "open": {
+      "description": "Opens a root obligation plus one attempt held by the named endpoint. An agent-authored open carries the full sender fence.",
+      "type": "object",
+      "required": [
+        "type",
+        "target_principal_id",
+        "target_endpoint_id",
+        "completion_mode",
+        "sender_endpoint_id",
+        "process_generation"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "open"
+        },
+        "target_principal_id": {
+          "$ref": "#/$defs/id"
+        },
+        "target_endpoint_id": {
+          "$ref": "#/$defs/id"
+        },
+        "completion_mode": {
+          "enum": ["message_committed", "delivery_confirmed"]
+        },
+        "sender_endpoint_id": {
+          "$ref": "#/$defs/id"
+        },
+        "process_generation": {
+          "$ref": "#/$defs/generation"
+        }
+      }
+    },
+    "update": {
+      "description": "Progress on open work, from its current holder.",
+      "type": "object",
+      "required": [
+        "type",
+        "obligation_id",
+        "generation",
+        "sender_endpoint_id",
+        "process_generation"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "update"
+        },
+        "obligation_id": {
+          "$ref": "#/$defs/id"
+        },
+        "generation": {
+          "$ref": "#/$defs/generation"
+        },
+        "sender_endpoint_id": {
+          "$ref": "#/$defs/id"
+        },
+        "process_generation": {
+          "$ref": "#/$defs/generation"
+        },
+        "acknowledgement": {
+          "const": true
+        },
+        "wake_at": {
+          "description": "Optional. ISO-8601 UTC timestamp, exactly as produced by Date.toISOString().",
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        }
+      }
+    },
+    "handoff.offer": {
+      "description": "Offers delegated work to another principal.",
+      "type": "object",
+      "required": [
+        "type",
+        "obligation_id",
+        "generation",
+        "sender_endpoint_id",
+        "process_generation",
+        "target_principal_id",
+        "registration_key",
+        "acceptance_deadline_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "handoff.offer"
+        },
+        "obligation_id": {
+          "$ref": "#/$defs/id"
+        },
+        "generation": {
+          "$ref": "#/$defs/generation"
+        },
+        "sender_endpoint_id": {
+          "$ref": "#/$defs/id"
+        },
+        "process_generation": {
+          "$ref": "#/$defs/generation"
+        },
+        "target_principal_id": {
+          "$ref": "#/$defs/id"
+        },
+        "registration_key": {
+          "$ref": "#/$defs/id"
+        },
+        "acceptance_deadline_at": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "handoff.accept": {
+      "type": "object",
+      "required": [
+        "type",
+        "obligation_id",
+        "generation",
+        "sender_endpoint_id",
+        "process_generation"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "handoff.accept"
+        },
+        "obligation_id": {
+          "$ref": "#/$defs/id"
+        },
+        "generation": {
+          "$ref": "#/$defs/generation"
+        },
+        "sender_endpoint_id": {
+          "$ref": "#/$defs/id"
+        },
+        "process_generation": {
+          "$ref": "#/$defs/generation"
+        }
+      }
+    },
+    "handoff.decline": {
+      "type": "object",
+      "required": [
+        "type",
+        "obligation_id",
+        "generation",
+        "sender_endpoint_id",
+        "process_generation"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "handoff.decline"
+        },
+        "obligation_id": {
+          "$ref": "#/$defs/id"
+        },
+        "generation": {
+          "$ref": "#/$defs/generation"
+        },
+        "sender_endpoint_id": {
+          "$ref": "#/$defs/id"
+        },
+        "process_generation": {
+          "$ref": "#/$defs/generation"
+        }
+      }
+    },
+    "close.fulfilled": {
+      "description": "Terminal report from the current holder. A failure or blocked outcome is still a fulfilled close.",
+      "type": "object",
+      "required": [
+        "type",
+        "obligation_id",
+        "generation",
+        "sender_endpoint_id",
+        "process_generation",
+        "outcome"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "close.fulfilled"
+        },
+        "obligation_id": {
+          "$ref": "#/$defs/id"
+        },
+        "generation": {
+          "$ref": "#/$defs/generation"
+        },
+        "sender_endpoint_id": {
+          "$ref": "#/$defs/id"
+        },
+        "process_generation": {
+          "$ref": "#/$defs/generation"
+        },
+        "outcome": {
+          "enum": ["success", "failure", "blocked"]
+        }
+      }
+    },
+    "close.cancelled": {
+      "type": "object",
+      "required": [
+        "type",
+        "obligation_id",
+        "generation",
+        "reason",
+        "source",
+        "sender_endpoint_id",
+        "process_generation"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "close.cancelled"
+        },
+        "obligation_id": {
+          "$ref": "#/$defs/id"
+        },
+        "generation": {
+          "$ref": "#/$defs/generation"
+        },
+        "reason": {
+          "$ref": "#/$defs/id"
+        },
+        "source": {
+          "$ref": "#/$defs/id"
+        },
+        "sender_endpoint_id": {
+          "$ref": "#/$defs/id"
+        },
+        "process_generation": {
+          "$ref": "#/$defs/generation"
+        }
+      }
+    },
+    "none": {
+      "description": "An ordinary message that opens and closes nothing.",
+      "type": "object",
+      "required": ["type", "sender_endpoint_id", "process_generation"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "none"
+        },
+        "sender_endpoint_id": {
+          "$ref": "#/$defs/id"
+        },
+        "process_generation": {
+          "$ref": "#/$defs/generation"
+        }
+      }
+    }
+  }
+}

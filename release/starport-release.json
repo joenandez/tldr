@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "phase": "source",
-  "release": "0.3.0-rc.6",
+  "release": "0.3.0-rc.7",
   "source_commit": null,
   "npm": {
     "package": "@joenandez/tldr",
-    "version": "0.3.0-rc.6",
+    "version": "0.3.0-rc.7",
     "publication": {
       "status": "pending",
       "dist_integrity": null,
@@ -41,7 +41,9 @@
     "protocol_version": 2,
     "setup_schema_version": 2,
     "minimum_macos": "13.0",
-    "architectures": ["arm64"],
+    "architectures": [
+      "arm64"
+    ],
     "source_commit": null
   },
   "tightbeam": {

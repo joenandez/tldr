@@ -8,8 +8,8 @@ import {
 import { retryWakeInMs } from "./daemon_retry_wake.mjs";
 import {
   createWatermarkWakeLane,
-  mtimeOf,
   urgentWatermarkPath,
+  watermarkKeyOf,
 } from "./daemon_urgent_wake.mjs";
 import { pumpNotices } from "./notice_pump.mjs";
 import { outboundLogger } from "./slack_outbound_diagnostics.mjs";
@@ -84,7 +84,7 @@ export async function runSlackNoticeOnce({
     runOne,
     limit,
     stopped: () => signal?.aborted,
-    stamp: () => mtimeOf(watermarkPath),
+    stamp: () => watermarkKeyOf(watermarkPath),
     watchMs,
     deadlineAt,
     onLate: (result) => carry.push(result),

@@ -1,0 +1,7 @@
+#!/usr/bin/env node
+import { main } from "../src/cli.mjs";
+
+main(process.argv.slice(2)).catch((e) => {
+  process.stderr.write(`${JSON.stringify({ event: "relay_cli_error", error: e.message, code: e.code, stack: e.stack })}\n`);
+  process.exit(e.exitCode ?? 1);
+});

@@ -17,7 +17,9 @@ export function renderRecoveryContext(context, adoptionLines = []) {
   const root = context.root ?? {};
   return [
     "<tightbeam_recovery_context>",
-    "You are the freshly started replacement session for this existing work. Continue from canonical context; do not recreate or infer a sibling transcript.",
+    context.lineage?.failure_reason === "runtime_switched"
+      ? "You are a freshly started session on this agent's current runtime, continuing an existing thread. Continue from the messages below; do not recreate or infer a sibling transcript."
+      : "You are the freshly started replacement session for this existing work. Continue from canonical context; do not recreate or infer a sibling transcript.",
     `Subject: ${context.subject ?? "(subject unavailable)"}`,
     `Participants: ${participantNames}`,
     `Root: ${root.root_obligation_id ?? "unavailable"}`,

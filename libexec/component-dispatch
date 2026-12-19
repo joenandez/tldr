@@ -21,7 +21,7 @@
 set -eu
 
 fail() {
-  printf 'tldr-agent runtime: %s: %s\n' "$2" "$3" >&2
+  printf 'tldr-agent runtime: %s: %s\n' "$2" "$3" >&2 || :
   exit "$1"
 }
 
@@ -51,6 +51,10 @@ case "$component" in
   tldr-slack-setup) entrypoint=src/lib/slack_setup_entry.mjs ;;
   # Slack per-agent channels (`slack channels add`).
   tldr-slack-channels) entrypoint=src/lib/slack_channels_entry.mjs ;;
+  # `messaging agent show --operator --json` plus the user's Slack/email thread links.
+  tldr-operator-show) entrypoint=src/lib/operator_show_links_entry.mjs ;;
+  # Cross-host relay connector (one per state root): carries Tightbeam mail between the local daemon and the relay.
+  tldr-relay-connector) entrypoint=src/lib/relay_connector.mjs ;;
   *) fail 64 RUNTIME_COMPONENT_UNKNOWN "unknown component: $component" ;;
 esac
 
@@ -315,10 +319,7 @@ discard_untrusted_runtime() {
 # into place, so an interrupted extraction is never found under
 # runtimes/<sha256>/.
 extract_runtime() {
-  prepare_runtimes
-  trap discard_stage EXIT
-  trap 'discard_stage; exit 130' HUP INT TERM
-  stage=$(/usr/bin/mktemp -d "${runtimes}/.extract.XXXXXX") || \
+  stage=$(/usr/bin/mktemp -d "${runtimes}/.extract.${actual_sha}.XXXXXX") || \
     fail 70 RUNTIME_CACHE_UNAVAILABLE "cannot stage under ${runtimes}"
   /usr/bin/tar -xzf "$archive" --strip-components=1 -C "$stage" || \
     fail 69 RUNTIME_EXTRACT_FAILED "cannot extract ${relative_path}"
@@ -341,11 +342,137 @@ extract_runtime() {
   fi
   discard_stage
   stage=""
-  trap - EXIT HUP INT TERM
   runtime_is_trusted || \
     fail 69 RUNTIME_EXTRACT_FAILED "${runtime} is incomplete after extraction"
 }
 
-runtime_is_trusted || extract_runtime
+# One extraction per runtime, whoever calls first (ac-3i7h7). Clients run a
+# cold first call under a deadline and kill it (SIGKILL included) on a loaded
+# host. So each caller hands the work to a background child in its own process
+# group that ignores HUP, INT and TERM (tar inherits that) and writes to the
+# caller's own log, not its pipes: neither a kill of the caller nor of its
+# process group stops an extraction mid-way. The children take turns on a
+# kernel lock (flock(2) on runtimes/.lock.<sha>), which the kernel releases
+# when its holder exits, however it dies: there is no stale lock to detect or
+# take over. Each child re-checks the runtime once it holds the lock, so only
+# the first one extracts.
+
+# The inode of the file a path resolves to, from `ls -Ldi` (the same on macOS
+# and Linux; /dev/fd/N resolves to the open file).
+inode_of() {
+  inode=$(/bin/ls -Ldi "$1" 2>/dev/null) || return 1
+  inode=${inode#"${inode%%[! ]*}"}
+  printf '%s\n' "${inode%% *}"
+}
+
+# fd 9 is open on $unpack_lock. Waits for the kernel lock on it with
+# /usr/bin/flock (util-linux) when installed, else /usr/bin/perl (shipped on
+# every supported macOS); absolute paths, like every tool here. Neither is an
+# error, never an unlocked extraction. 0 when held, 75 when the path no longer
+# names the locked file (replaced while waiting: retry). Nothing else removes
+# a lock file; one removed while held would let a second extractor in.
+lock_runtime() {
+  if [ -x /usr/bin/flock ]; then
+    lock_tool=flock
+    /usr/bin/flock 9 || \
+      fail 70 RUNTIME_CACHE_UNAVAILABLE "flock(1) cannot lock ${unpack_lock}"
+  elif [ -x /usr/bin/perl ]; then
+    lock_tool=perl
+    PERL5OPT='' PERL5LIB='' /usr/bin/perl -MFcntl=:flock -e \
+      'open(my $fd, ">&=", 9) or exit 70; flock($fd, LOCK_EX) or exit 70' || \
+      fail 70 RUNTIME_CACHE_UNAVAILABLE "perl cannot lock ${unpack_lock}"
+  else
+    fail 70 RUNTIME_LOCK_UNAVAILABLE \
+      "neither /usr/bin/flock nor /usr/bin/perl can lock ${unpack_lock}"
+  fi
+  held=$(inode_of /dev/fd/9) || held=""
+  current=$(inode_of "$unpack_lock") || current=""
+  [ -n "$held" ] && [ "$held" = "$current" ] || return 75
+  printf 'tldr-agent runtime: event=runtime_unpack_lock tool=%s\n' "$lock_tool" >&2
+}
+
+# Runs in the background child; $$ is still the caller. It runs under `||`,
+# so errexit is off here: every command checks its own status.
+unpack_child() {
+  trap '' HUP INT TERM
+  # With the caller gone, nobody reads its log.
+  trap 'discard_stage || :
+    kill -0 $$ 2>/dev/null || /bin/rm -f "$unpack_log" || :' EXIT
+  lock_tries=0
+  while :; do
+    # `command` keeps a failed open from exiting the shell. (bash 3.2 then
+    # clears "$@"; this child never reads it.)
+    command exec 9>>"$unpack_lock" || \
+      fail 70 RUNTIME_CACHE_UNAVAILABLE "cannot open ${unpack_lock}"
+    lock_status=0
+    lock_runtime || lock_status=$?
+    [ "$lock_status" = 75 ] || break
+    lock_tries=$((lock_tries + 1))
+    [ "$lock_tries" -lt 3 ] || \
+      fail 70 RUNTIME_CACHE_UNAVAILABLE "${unpack_lock} keeps being replaced"
+  done
+  # Logs of callers that died are leftovers.
+  for old_log in "${unpack_lock}.log."*; do
+    [ -f "$old_log" ] && [ "$old_log" != "$unpack_log" ] || continue
+    kill -0 "${old_log##*.}" 2>/dev/null || /bin/rm -f "$old_log" || :
+  done
+  runtime_is_trusted && exit 0
+  # Holding the lock, no extractor of this sha runs: its stages are leftovers
+  # of one that died (reboot, SIGKILL). A stage of a launcher from before this
+  # lock is reclaimed after an hour.
+  /bin/rm -rf "${runtimes}/.extract.${actual_sha}."* || :
+  /usr/bin/find "$runtimes" -maxdepth 1 -name '.extract.??????' -mmin +60 \
+    -exec /bin/rm -rf {} + 2>/dev/null || :
+  extract_runtime
+}
+
+unpack_runtime() {
+  prepare_runtimes
+  unpack_lock="${runtimes}/.lock.${actual_sha}"
+  unpack_log="${unpack_lock}.log.$$"
+  : > "$unpack_log" || \
+    fail 70 RUNTIME_CACHE_UNAVAILABLE "cannot create ${unpack_log}"
+  unpack_status=0
+  unpack_err=""
+  # fd 8 reads the log back even if the cache is removed meanwhile. A brace
+  # group, not exec: a failed open must not exit the shell, and bash 3.2's
+  # `command exec` clears "$@".
+  # (Under `||`, errexit is off inside: each command checks its own status.)
+  {
+    # Job control gives the child its own process group.
+    set -m
+    # Only fds 0-2 and the lock reach it: a client's extra pipe must not stay
+    # open for the whole extraction.
+    ( unpack_child ) </dev/null >/dev/null 2>>"$unpack_log" \
+      3>&- 4>&- 5>&- 6>&- 7>&- 8<&- &
+    unpack_child_pid=$!
+    set +m
+    # Quiet: bash reports a child killed by a signal on stderr.
+    wait "$unpack_child_pid" 2>/dev/null || unpack_status=$?
+    unpack_err=$(/bin/cat <&8) || unpack_err=""
+  } 8<"$unpack_log" || \
+    fail 70 RUNTIME_CACHE_UNAVAILABLE "cannot read ${unpack_log}"
+  /bin/rm -f "$unpack_log" || :
+  unpack_named=0
+  if [ -n "$unpack_err" ]; then
+    printf '%s\n' "$unpack_err" >&2 || :
+    ! printf '%s\n' "$unpack_err" | /usr/bin/grep -q '^tldr-agent runtime: [A-Z_]*: ' || \
+      unpack_named=1
+  fi
+  if [ "$unpack_status" != 0 ]; then
+    # The child already named its failure; only an unnamed one (a lost log on
+    # a full disk, a signal) gets a name here, from its code.
+    [ "$unpack_named" = 1 ] && exit "$unpack_status"
+    case "$unpack_status" in
+      70) fail 70 RUNTIME_CACHE_UNAVAILABLE "the runtime extraction exited 70" ;;
+      *) fail "$unpack_status" RUNTIME_EXTRACT_FAILED "the runtime extraction exited ${unpack_status}" ;;
+    esac
+  fi
+  runtime_is_trusted || \
+    fail 69 RUNTIME_EXTRACT_FAILED "${runtime} is incomplete after extraction"
+}
+
+unpack_lock=""
+runtime_is_trusted || unpack_runtime
 remember_verified_payload
 launch "$@"

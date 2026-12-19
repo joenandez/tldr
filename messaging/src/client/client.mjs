@@ -6,7 +6,6 @@
 // rule: src/client/ never imports from src/daemon/).
 
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
@@ -21,6 +20,7 @@ import {
   PROTOCOL_VERSION,
   TightbeamError,
 } from '../protocol/envelope.mjs';
+import { connectDaemonSocket } from '../protocol/socket_connect.mjs';
 
 function socketPathFor(stateRoot) {
   return path.join(stateRoot, 'tightbeam.sock');
@@ -57,6 +57,10 @@ class TightbeamClient {
     this.capabilities = null;
     this._closed = false;
     this._closeError = null;
+    // Resolves once the socket closes, for a long-lived subscriber that must notice a daemon restart.
+    this.whenClosed = new Promise((resolve) => {
+      this._resolveClosed = resolve;
+    });
     // Unsolicited event frames (docs/protocol.md "Live notification and
     // event frames"): request_id null paired with an `event` field. No
     // durable state kept here beyond this single callback reference —
@@ -100,6 +104,7 @@ class TightbeamClient {
 
   _onSocketClosed() {
     this._closed = true;
+    this._resolveClosed();
     // A coded error, like a socket error's, so the CLI prints one line instead of a stack.
     this._failAllPending(this._closeError ?? Object.assign(new Error('the Tightbeam daemon closed the connection before answering; it may be restarting'), { code: 'connection_closed' }));
   }
@@ -308,6 +313,16 @@ class TightbeamClient {
     return this.request('inbox.subscribe', payload);
   }
 
+  /** `conversation.events.append` — resolves with `{ event }`. */
+  conversationEventsAppend(payload) {
+    return this.request('conversation.events.append', payload);
+  }
+
+  /** `conversation.events.subscribe` — resolves with `{ conversation_id, head_seq, events, more, subscribed }`; later events arrive as `conversation.event` via on('event'). */
+  conversationEventsSubscribe(payload) {
+    return this.request('conversation.events.subscribe', payload);
+  }
+
   /** `host.subscribe` — resolves with `{ subscribed }`; `host.wake_requested` events arrive via on('event'). */
   hostSubscribe() {
     return this.request('host.subscribe', {});
@@ -355,21 +370,11 @@ class TightbeamClient {
 
 /**
  * Connects to the daemon's Unix domain socket at <stateRoot>/tightbeam.sock.
- * Does not perform the handshake — call client.handshake(...) next.
+ * A refused connect is retried while the daemon pid lives, for at most
+ * `retryBudgetMs` (protocol/socket_connect.mjs). Does not perform the
+ * handshake — call client.handshake(...) next.
  */
-export function connect(stateRoot, { protocolVersion = PROTOCOL_VERSION, onEvent } = {}) {
-  const socketPath = socketPathFor(stateRoot);
-  return new Promise((resolve, reject) => {
-    const socket = net.connect({ path: socketPath });
-    const onError = (err) => {
-      socket.removeListener('connect', onConnect);
-      reject(err);
-    };
-    const onConnect = () => {
-      socket.removeListener('error', onError);
-      resolve(new TightbeamClient(socket, { protocolVersion, onEvent }));
-    };
-    socket.once('error', onError);
-    socket.once('connect', onConnect);
-  });
+export async function connect(stateRoot, { protocolVersion = PROTOCOL_VERSION, onEvent, retryBudgetMs } = {}) {
+  const socket = await connectDaemonSocket(socketPathFor(stateRoot), { stateRoot, budgetMs: retryBudgetMs });
+  return new TightbeamClient(socket, { protocolVersion, onEvent });
 }

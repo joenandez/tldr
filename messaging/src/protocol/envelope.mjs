@@ -3,7 +3,7 @@
 // src/client/ (the architecture contract §5 import boundary rule). This module
 // imports from neither.
 
-export const PROTOCOL_VERSION = '1.0';
+export const PROTOCOL_VERSION = '1.1';
 
 // Tightbeam's own version, reported on the wire and by `--version`. It is
 // independent of the tldr package version (as are PROTOCOL_VERSION and the
@@ -47,6 +47,8 @@ export const SESSION_HOSTS_V1 = 'session_hosts.v1';
 // host.message.lookup: a host reads its sessions' messages by id, read-only.
 export const SESSION_HOSTS_MESSAGE_LOOKUP_V1 = 'session_hosts.message_lookup.v1';
 export const SESSION_HOSTS_MESSAGE_LOOKUP_SESSIONS_V1 = 'session_hosts.message_lookup.sessions.v1';
+// host.held_work.list: a host reads the work its sessions hold (subject, latest update), read-only.
+export const SESSION_HOSTS_HELD_WORK_V1 = 'session_hosts.held_work.v1';
 export const RESUME_ASSERT_ACTIVE_V1 = 'resume.assert-active.v1';
 // The daemon captures a package-bound Copilot owner with its Academy permission
 // mode and wakes an exited owner only by exact managed resume under that mode.
@@ -58,6 +60,18 @@ export const MESSAGING_SENDER_CWD = 'messaging.sender-cwd';
 export const MESSAGING_OPERATOR_V1 = 'messaging.operator.v1';
 // `agent request --action-id <text>` keys idempotency on (app, requester namespace, action id).
 export const MESSAGING_REQUEST_ACTION_ID_V1 = 'messaging.request-action-id.v1';
+// delivery.claim's message projection carries `effect` and `conversation_reason` (protocol 1.1).
+export const DELIVERY_CLAIM_EFFECT_V1 = 'delivery.claim-effect.v1';
+// The CLI accepts `@host` addresses and `tightbeam relay enroll` exists; docs/cross-host.md.
+export const MESSAGING_CROSS_HOST_V1 = 'messaging.cross-host.v1';
+// `agent request --parent-work <work>` (the holder of a work may open child work under it) and the sibling rule: sessions holding work under one parent message each other; `work.sibling_check`.
+export const MESSAGING_PARENT_WORK_V1 = 'messaging.parent-work.v1';
+// `agent supersede --work <old> --by <new> --operator` (`lifecycle.supersede`) and the follow-up that resolves a superseded thread to the new holder.
+export const MESSAGING_SUPERSEDE_V1 = 'messaging.supersede.v1';
+// `agent nudge --work <w> --operator --body <text>` (`lifecycle.operator_nudge`): a daemon note to the work's current holder.
+export const MESSAGING_OPERATOR_NUDGE_V1 = 'messaging.operator-nudge.v1';
+// `conversation.events.append` and `conversation.events.subscribe`: a per-conversation event stream pushed as `conversation.event` frames.
+export const CONVERSATION_EVENTS_V1 = 'conversation.events.v1';
 
 // Stable names for the narrow operations introduced by those capabilities.
 // Keeping them at the protocol boundary prevents adapters from rebuilding
@@ -68,7 +82,7 @@ export const LISTENER_HEARTBEAT_OPERATION = 'listener.heartbeat';
 export const LISTENER_ACK_OPERATION = 'listener.ack';
 export const LISTENER_END_OPERATION = 'listener.end';
 
-// Baseline capability set for protocol 1.0, docs/protocol.md "Handshake".
+// Baseline capability set for protocol 1.x, docs/protocol.md "Handshake".
 // messaging.events.v1 (ws-9): the inbox.subscribe / event-frame protocol
 // amendment, docs/protocol.md "Live notification and event frames".
 export const BASELINE_CAPABILITIES = Object.freeze([
@@ -88,11 +102,18 @@ export const BASELINE_CAPABILITIES = Object.freeze([
   SESSION_HOSTS_V1,
   SESSION_HOSTS_MESSAGE_LOOKUP_V1,
   SESSION_HOSTS_MESSAGE_LOOKUP_SESSIONS_V1,
+  SESSION_HOSTS_HELD_WORK_V1,
   RESUME_ASSERT_ACTIVE_V1,
   RESUME_COPILOT_WAKE_V1,
   MESSAGING_SENDER_CWD,
   MESSAGING_OPERATOR_V1,
   MESSAGING_REQUEST_ACTION_ID_V1,
+  DELIVERY_CLAIM_EFFECT_V1,
+  MESSAGING_CROSS_HOST_V1,
+  MESSAGING_PARENT_WORK_V1,
+  MESSAGING_SUPERSEDE_V1,
+  MESSAGING_OPERATOR_NUDGE_V1,
+  CONVERSATION_EVENTS_V1,
 ]);
 
 export class TightbeamError extends Error {

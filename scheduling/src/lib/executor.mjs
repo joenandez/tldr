@@ -6,9 +6,8 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { createAdapterRegistry } from "./adapters/registry.mjs";
+import { dirname, isAbsolute, join } from "node:path";
+import { getRegistry, resolveAdapter } from "./adapters/builtin_registry.mjs";
 import {
   buildHelmContextBlock,
   buildHelmContextEnv,
@@ -31,6 +30,7 @@ import { writeAgentRunSession } from "./agent_run_session.mjs";
 import { completionDeadlineAt } from "./run_deadline.mjs";
 import { effectiveCompletionDelivery } from "./assignment_completion_delivery.mjs";
 import { hostedLaunch, sessionBoundaryLaunch } from "./run_session_outcome.mjs";
+import { resolveAcademyRuntimeAtRun } from "./academy_runtime_at_run.mjs";
 import { exitBeforeSessionResult } from "./provider_skip_event.mjs";
 import {
   deriveMemoryAfterRun,
@@ -43,6 +43,7 @@ import {
 } from "./executor_start_confirm.mjs";
 import { launchManagedAgentUntilStartedWithFallback } from "./executor_agent_start_fallback.mjs";
 import { truncateKeepingTail } from "./fallback_never_launched.mjs";
+import { delegatedRuntime, delegationFor } from "./provider_delegation.mjs";
 import {
   makeStdinFd,
   safeCloseFd,
@@ -60,28 +61,8 @@ import {
 } from "./identity_state.mjs";
 import { resolveRunSessionFromTightbeam } from "./tightbeam_sessions.mjs";
 
-const BUILTIN_ADAPTERS_DIR = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  "..",
-  "adapters",
-);
-
 const DEFAULT_CAPTURE_BYTES = 64 * 1024;
 const TRUNCATION_MARKER = "\n[... helm output truncated ...]\n";
-
-let cachedRegistry = null;
-let cachedRegistryKey = null;
-
-function getRegistry() {
-  const override = process.env.HELM_ADAPTERS_DIR || "";
-  const key = `${BUILTIN_ADAPTERS_DIR}::${override}`;
-  if (cachedRegistry && cachedRegistryKey === key) return cachedRegistry;
-  const dirs = [BUILTIN_ADAPTERS_DIR];
-  if (override) dirs.push(override);
-  cachedRegistry = createAdapterRegistry({ dirs });
-  cachedRegistryKey = key;
-  return cachedRegistry;
-}
 
 function snapshotSidecarIds(sidecarSpec, cwd = undefined) {
   if (!sidecarSpec?.snapshot) return [];
@@ -1327,17 +1308,10 @@ async function runDirectAgentCommandWithFallback({
   };
 }
 
-function resolveAdapter(job) {
-  const provider = job.execution_hints?.provider;
-  if (!provider) return null;
-  const adapter = getRegistry().get(provider);
-  return adapter || null;
-}
-
 function selectedAdapterRuntime(adapter, job) {
-  if (adapter?.name !== "academy") return adapter?.name || null;
-  const runtime = job?.execution_hints?.provider_config?.academy_runtime;
-  return ["claude", "codex", "copilot"].includes(runtime) ? runtime : "claude";
+  const delegation = delegationFor(adapter?.name);
+  if (!delegation) return adapter?.name || null;
+  return delegatedRuntime(delegation, job?.execution_hints?.provider_config);
 }
 
 async function runPreparedAdapter({
@@ -1604,7 +1578,10 @@ function enrichWithAdapter({
   };
 }
 
-export async function executeJob(job, opts) {
+export async function executeJob(storedJob, opts) {
+  // tldr-40: an Academy job that is not an explicit pin runs on its home's runtime now; a failed lookup launches nothing.
+  const { job, failure } = await resolveAcademyRuntimeAtRun(storedJob, opts);
+  if (failure) return failure;
   const adapter = resolveAdapter(job);
   const memoryRequest = resolveMemoryRequest({
     requestedMode: opts?.memoryMode ?? null,

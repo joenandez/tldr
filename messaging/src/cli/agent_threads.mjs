@@ -7,6 +7,7 @@
 // is reported as partial, never as the whole set.
 
 import { AgentCommandError } from './agent_commands.mjs';
+import { proxyDisplay } from './remote_address.mjs';
 import { offerActionCommands, tightbeamRecipeCommand, workActionCommands, workActionLines } from './package_context.mjs';
 import { uniqueShortIds } from '../protocol/ids.mjs';
 
@@ -32,9 +33,8 @@ const shortId = (id) => String(id ?? '').slice(0, 8);
 // sessions (`short_id`, at least 8 characters). A session with no provider id
 // is a `new:` placeholder that never started, not a resumable session.
 const neverStarted = (participant) => participant.kind === 'session' && !participant.provider_session_id;
-const handleOf = (participant) => participant.short_id ?? shortId(participant.provider_session_id ?? participant.endpoint_id);
-const runtimeOf = (participant) => participant.runtime ?? 'agent';
-const sessionLabel = (participant) => (neverStarted(participant) ? `${runtimeOf(participant)} (never started)` : `${runtimeOf(participant)} ${handleOf(participant)}`);
+const handleOf = (participant) => participant.short_id ?? shortId(participant.provider_session_id ?? participant.endpoint_id), runtimeOf = (participant) => participant.runtime ?? 'agent';
+const sessionLabel = (participant) => (neverStarted(participant) ? `${runtimeOf(participant)} (never started)` : proxyDisplay(participant.provider_session_id) ?? `${runtimeOf(participant)} ${handleOf(participant)}`);
 
 // F19: the delegate's own answer to a pending offer. `indent` nests the lines
 // under a thread row.

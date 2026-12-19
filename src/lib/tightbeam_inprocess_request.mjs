@@ -9,9 +9,13 @@ import { daemonNotRunning } from "./tightbeam_channel_runtime.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
+// A live daemon that refused through the whole retry is busy, not stopped (ac-jfv.313).
 const isConnectError = (error) =>
-  ["ENOENT", "ECONNREFUSED"].includes(error?.code) &&
-  error?.syscall === "connect";
+  ["ENOENT", "ECONNREFUSED", "EAGAIN"].includes(error?.code) &&
+  error?.syscall === "connect" &&
+  !error?.daemon_alive;
+// The connect retry ends this long before the request deadline, so the two never race.
+const CONNECT_RETRY_MARGIN_MS = 1_000;
 
 function envelopeOf(error) {
   if (isConnectError(error)) return daemonNotRunning();
@@ -47,7 +51,9 @@ export async function requestAsApp({
   let timer;
   let expired = false;
   const call = (async () => {
-    client = await connectImpl(stateRoot);
+    client = await connectImpl(stateRoot, {
+      retryBudgetMs: Math.max(0, timeoutMs - CONNECT_RETRY_MARGIN_MS),
+    }); // a refused connect retries inside this deadline (ac-jfv.313)
     if (expired) throw timeoutError(op, timeoutMs); // connected after the deadline: start nothing
     await client.handshake({
       appId: identity.app_id,
@@ -80,3 +86,8 @@ export async function requestAsApp({
     clearTimeout(timer);
   }
 }
+
+// The `request` a channel takes (identity, op, payload, options): `options.timeoutMs` bounds the
+// call (the CLI path's kill); killGroup has no meaning here. Slack and email share it (ac-jfv.266).
+export const inProcessRequest = (...[identity, op, payload, options]) =>
+  requestAsApp({ identity, op, payload, timeoutMs: options?.timeoutMs });

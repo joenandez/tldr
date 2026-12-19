@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:message",
+  "title": "Message",
+  "description": "A committed message as a consumer receives it: the message member of a delivery.claim result, and an entry of inbox.list and message.read (which add delivery_state, conversation_subject and similar read-side members). Consumers ignore members they do not know.",
+  "type": "object",
+  "required": [
+    "message_id",
+    "conversation_id",
+    "sender_principal_id",
+    "origin",
+    "body",
+    "metadata",
+    "created_at"
+  ],
+  "properties": {
+    "message_id": { "type": "string", "pattern": "^msg_[0-9a-f]{32}$" },
+    "conversation_id": { "type": "string", "pattern": "^cnv_[0-9a-f]{32}$" },
+    "sender_principal_id": {
+      "type": "string",
+      "pattern": "^prn_[0-9a-f]{32}$"
+    },
+    "in_reply_to_message_id": {
+      "type": ["string", "null"],
+      "pattern": "^msg_[0-9a-f]{32}$"
+    },
+    "origin": {
+      "description": "agent for a message authored by an agent application; inbound for one published by an external-channel bridge.",
+      "enum": ["agent", "inbound"]
+    },
+    "sender_display_name": { "type": ["string", "null"] },
+    "body": { "type": "string" },
+    "metadata": { "type": "object" },
+    "created_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    },
+    "conversation_subject": { "type": ["string", "null"] },
+    "conversation_reason": { "type": "string" },
+    "effect": {
+      "description": "Optional. The effect the message declared. obligation_id is null for a none effect.",
+      "type": "object",
+      "required": ["type", "obligation_id"],
+      "properties": {
+        "type": { "type": "string", "minLength": 1 },
+        "obligation_id": {
+          "type": ["string", "null"],
+          "pattern": "^obl_[0-9a-f]{32}$"
+        },
+        "outcome": { "type": "string" },
+        "completion_mode": { "type": "string" },
+        "reason": { "type": "string" },
+        "source": { "type": "string" }
+      }
+    },
+    "sender_endpoint_id": { "type": "string", "pattern": "^end_[0-9a-f]{32}$" },
+    "sender_session_id": { "type": "string" },
+    "sender_runtime": { "type": "string" },
+    "sender_cwd": { "type": "string" },
+    "delivery_state": {
+      "description": "Present on inbox.list entries.",
+      "enum": [
+        "pending",
+        "claimed",
+        "delivered",
+        "failed",
+        "expired",
+        "superseded",
+        "read",
+        "acknowledged"
+      ]
+    }
+  }
+}

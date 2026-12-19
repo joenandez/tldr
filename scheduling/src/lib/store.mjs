@@ -536,15 +536,11 @@ export function loadActiveRunsReadOnly(scope, { parseSampleSink } = {}) {
     callerClass: "active_runs",
     sink: parseSampleSink,
   });
-  if (
-    !parsed ||
-    typeof parsed !== "object" ||
-    typeof parsed.runs !== "object" ||
-    Array.isArray(parsed.runs)
-  ) {
+  const runs = parsed?.runs; // a missing, null, non-object or array map reads as empty
+  if (!runs || typeof runs !== "object" || Array.isArray(runs)) {
     return { version: "1.0", runs: {} };
   }
-  return { version: parsed.version || "1.0", runs: parsed.runs };
+  return { version: parsed.version || "1.0", runs };
 }
 
 export function saveActiveRuns(scope, runs) {

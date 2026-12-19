@@ -11,12 +11,14 @@
 // either grant admits).
 
 import { commitMessageWithEffect } from '../lifecycle_transition.mjs';
+import { requireParentWorkHolder } from '../parent_work.mjs';
 
 export const messageCommitOp = {
   name: 'message.commit',
   allowedScopes: ['agent'],
   permission: null, // send_as_principal OR publish_inbound_messages; checked in the engine.
   handler(context, payload, connection) {
+    requireParentWorkHolder(context, connection, payload);
     const { result } = commitMessageWithEffect(context, connection, payload);
     return { result };
   },

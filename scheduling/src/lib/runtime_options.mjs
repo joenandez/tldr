@@ -2,7 +2,7 @@
 //
 // A job's provider decides which runtime knobs exist: Claude takes a permission
 // mode and an --effort level, Codex takes a reasoning effort and a sandbox
-// mode, and Academy delegates to whichever runtime it wraps. Callers
+// mode, and a delegating provider uses whichever runtime it wraps. Callers
 // cannot know that mapping, so Helm owns it here: one table
 // (runtime_option_catalog.mjs) drives validation,
 // the published capability surface (`runtime-options`), and the argv rendered
@@ -19,12 +19,12 @@
 // it because that is Helm's canonical model field.
 
 import { ASSIGNMENTS_COMMAND } from "./helm_context.mjs";
+import { PROVIDER_SPECS } from "./runtime_option_catalog.mjs";
 import {
-  ACADEMY_RUNTIME_SPECS,
-  COPILOT_PERMISSION_MODES,
-  DELEGATING_PROVIDERS,
-  PROVIDER_SPECS,
-} from "./runtime_option_catalog.mjs";
+  delegationOf,
+  delegatingProviders,
+  delegationFor,
+} from "./provider_delegation.mjs";
 
 export const RUNTIME_OPTION_FIELDS = Object.freeze([
   "model",
@@ -32,7 +32,7 @@ export const RUNTIME_OPTION_FIELDS = Object.freeze([
   "permission_mode",
 ]);
 
-export const ASSIGNMENTS_CONTRACT_VERSION = "1.5";
+export const ASSIGNMENTS_CONTRACT_VERSION = "1.8";
 export const ASSIGNMENTS_CAPABILITIES = Object.freeze([
   "assignments.list.all-scopes",
   "assignments.runs.all-scopes",
@@ -48,6 +48,9 @@ export const ASSIGNMENTS_CAPABILITIES = Object.freeze([
   "assignments.runtime-catalog.v2",
   "sessions.origin.read",
   "messaging.sender-cwd",
+  "assignments.list.tags",
+  "assignments.list.metadata",
+  "helm.next-work-check.v1",
 ]);
 
 export const RUNTIME_OPTION_FLAGS = Object.freeze({
@@ -57,7 +60,7 @@ export const RUNTIME_OPTION_FLAGS = Object.freeze({
 });
 
 export function resolveOptionTarget(provider, providerConfig = null) {
-  const delegate = DELEGATING_PROVIDERS[provider];
+  const delegate = delegationFor(provider);
   if (!delegate) {
     return { provider, runtime: null, spec: PROVIDER_SPECS[provider] || null };
   }
@@ -66,7 +69,7 @@ export function resolveOptionTarget(provider, providerConfig = null) {
     provider,
     runtime,
     spec: delegate.runtimes.includes(runtime)
-      ? ACADEMY_RUNTIME_SPECS[runtime] || PROVIDER_SPECS[runtime] || null
+      ? delegate.specs[runtime] || PROVIDER_SPECS[runtime] || null
       : null,
   };
 }
@@ -99,13 +102,13 @@ export function runtimeOptionCapabilities() {
     runtime: null,
     options: describeOptions(PROVIDER_SPECS[provider]),
   }));
-  for (const [provider, delegate] of Object.entries(DELEGATING_PROVIDERS)) {
+  for (const delegate of delegatingProviders()) {
     for (const runtime of delegate.runtimes) {
       entries.push({
-        provider,
+        provider: delegate.provider,
         runtime,
         options: describeOptions(
-          ACADEMY_RUNTIME_SPECS[runtime] || PROVIDER_SPECS[runtime],
+          delegate.specs[runtime] || PROVIDER_SPECS[runtime],
         ),
         delegates_via: delegate.config_key,
       });
@@ -124,7 +127,7 @@ export function runtimeOptionCapabilities() {
 }
 
 // Reads the three flags. `null` (the string) clears a stored value, matching the
-// existing --academy-agent/--academy-runtime convention on this CLI.
+// existing convention on this CLI's provider flags.
 export function readRuntimeOptionFlags(flags = {}, permissionRequired = false) {
   const permission = flags[RUNTIME_OPTION_FLAGS.permission_mode];
   if (
@@ -193,8 +196,7 @@ export function validateRuntimeOptions({
     return {
       error: {
         code: "runtime_options_require_provider",
-        message:
-          `runtime options need a provider; pass --provider (accepted values: ${ASSIGNMENTS_COMMAND} runtime-options)`,
+        message: `runtime options need a provider; pass --provider (accepted values: ${ASSIGNMENTS_COMMAND} runtime-options)`,
         details: { options: fields },
       },
     };
@@ -210,7 +212,12 @@ export function validateRuntimeOptions({
         error: {
           code: "runtime_option_invalid_value",
           message: `--${RUNTIME_OPTION_FLAGS[field]}=${value} is not a well-formed id; suggested values: ${option.values.join(", ")}`,
-          details: { option: field, value, provider: target.provider, runtime: target.runtime },
+          details: {
+            option: field,
+            value,
+            provider: target.provider,
+            runtime: target.runtime,
+          },
         },
       };
     }
@@ -245,31 +252,60 @@ export function storedRuntimeOptions(providerConfig) {
   return stored;
 }
 
-export function academyCopilotOptionErrors(job) {
-  const hints = job?.execution_hints;
-  if (
-    hints?.provider !== "academy" ||
-    hints?.provider_config?.academy_runtime !== "copilot"
-  ) {
-    return [];
-  }
-  const options = hints.provider_config.runtime_options;
-  const permission = options?.permission_mode;
+// Problems with the declared options: a missing required value, or one outside the manifest's values.
+function declaredOptionErrors({ prefix, rules, specs, options }) {
   const errors = [];
-  if (hints.model !== undefined && hints.model !== null) {
-    errors.push("execution_hints_academy_copilot_model_unsupported");
-  }
-  if (permission === undefined || permission === null) {
-    errors.push("execution_hints_academy_copilot_permission_required");
-  } else if (!COPILOT_PERMISSION_MODES.includes(permission)) {
-    errors.push("execution_hints_academy_copilot_permission_invalid");
-  }
-  for (const field of ["model", "reasoning_effort"]) {
-    if (options?.[field] !== undefined) {
-      errors.push(`execution_hints_academy_copilot_${field}_unsupported`);
+  for (const [field, rule] of Object.entries(rules)) {
+    const value = options?.[field];
+    if (value === undefined || value === null) {
+      if (rule.required) errors.push(`${prefix}_${rule.slug}_required`);
+    } else if (!specs[field].values.includes(value)) {
+      errors.push(`${prefix}_${rule.slug}_invalid`);
     }
   }
   return errors;
+}
+
+// Errors for a delegating provider's runtime that declares its own strict option
+// specs in the manifest. Codes keep the stored `execution_hints_<provider>_<runtime>_<option>_<problem>` shape.
+// `manifest` is the adapter's parsed manifest when the caller already holds it.
+export function delegatedRuntimeOptionErrors(job, manifest = null) {
+  const hints = job?.execution_hints;
+  const delegate = manifest
+    ? delegationOf(manifest)
+    : delegationFor(hints?.provider);
+  const runtime = hints?.provider_config?.[delegate?.config_key];
+  const rules = delegate && delegate.rules[runtime];
+  if (!rules || hints.provider !== delegate.provider) return [];
+  const prefix = `execution_hints_${delegate.provider}_${runtime}`;
+  const options = hints.provider_config.runtime_options;
+  const errors = [];
+  if (!rules.model && hints.model !== undefined && hints.model !== null) {
+    errors.push(`${prefix}_model_unsupported`);
+  }
+  errors.push(
+    ...declaredOptionErrors({
+      prefix,
+      rules,
+      specs: delegate.specs[runtime],
+      options,
+    }),
+  );
+  for (const field of RUNTIME_OPTION_FIELDS) {
+    if (!rules[field] && options?.[field] !== undefined) {
+      errors.push(`${prefix}_${field}_unsupported`);
+    }
+  }
+  return errors;
+}
+
+export function assertDelegatedRuntimeOptions(job, manifest) {
+  const errors = delegatedRuntimeOptionErrors(job, manifest);
+  if (errors.length > 0) {
+    throw new Error(
+      `manifest: invalid ${manifest.name} runtime options: ${errors.join(", ")}`,
+    );
+  }
 }
 
 // Published shape: every field always present, null when unset.

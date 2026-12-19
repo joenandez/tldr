@@ -42,7 +42,7 @@ import { CANCEL_NOTICE_ROUTE_REASON, DELEGATION_NOTICE_ROUTE_REASON, REPLACEMENT
 import { CUSTODY_LOST_ROUTE_REASON } from '../custody_reconciler.mjs';
 import { OFFER_EXPIRED_ROUTE_REASON } from '../watch_reconciler.mjs';
 import { sessionHandles } from './lifecycle_view.mjs';
-import { offerRecipientEndpointIds } from './message_shared.mjs';
+import { offerAnswerableBy } from './message_shared.mjs';
 import { heldWork, participationLinks, predecessorEndpointIds } from './thread_list.mjs';
 
 const REPLY_REQUIRED_EFFECTS = new Set(['open', 'handoff.offer']);
@@ -56,11 +56,24 @@ function parseJson(text) {
   }
 }
 
+// sessionHandles reads every endpoint row (12.7k on the live host, ~13 ms each call); the resumer tick builds a
+// context per unread delivery. One handle table per synchronous turn: the microtask drops it when the tick returns.
+const handlesByDb = new WeakMap();
+function handlesFor(db) {
+  let handle = handlesByDb.get(db);
+  if (!handle) {
+    handle = sessionHandles(db);
+    handlesByDb.set(db, handle);
+    queueMicrotask(() => handlesByDb.delete(db));
+  }
+  return handle;
+}
+
 function sessionOf(db, endpointId) {
   if (typeof endpointId !== 'string') return null;
   const endpoint = db.prepare('SELECT id, runtime, provider_session_id, authority_reference FROM endpoints WHERE id = ?').get(endpointId);
   if (!endpoint) return null;
-  const id8 = sessionHandles(db)(endpoint);
+  const id8 = handlesFor(db)(endpoint);
   return { id8, label: `${endpoint.runtime} ${id8}`, cwd: endpoint.authority_reference };
 }
 
@@ -253,8 +266,7 @@ export function pendingOfferDelegationId(db, messageId, endpointId, { logger } =
     )
     .get(endpointId, delegationId);
   if (!pending) return null;
-  const answerers = offerRecipientEndpointIds(db, delegationId);
-  if (answerers !== null && !answerers.includes(endpointId)) {
+  if (!offerAnswerableBy(db, delegationId, endpointId)) {
     logger?.debug?.({
       event: 'offer_line_withheld',
       params: { message_id: messageId, delegation_id: delegationId, endpoint_id: endpointId },

@@ -31,6 +31,8 @@ import {
   sameOwnerProcessTuple,
 } from './owner_process_contract.mjs';
 import { activityCandidatePids, observeOwnerActivity, withArgv } from './owner_activity.mjs';
+import { returnRevivedIdleToDead } from './revived_idle.mjs';
+import { ANY_EXITED_OWNER, clearFalseExits, confirmAbsence, confirmedLiveness, confirmOwnerAbsence, recentExitCutoff, secondLook } from './owner_absence.mjs';
 import { liveEntry, processTableFor, SNAPSHOT_MAX_AGE_MS, snapshotAnswer } from './process_table.mjs';
 import { acquireClaim, releaseClaim, verifyClaimToken } from './ops/claims_shared.mjs';
 import { busyOverExitedOwnerRows, settleBusyOverExitedOwner } from './busy_over_exited_owner.mjs';
@@ -64,6 +66,7 @@ function defaultProcesses(context) {
     },
     snapshot: answer,
     argv: (pids) => table.argvFor(pids),
+    confirm: (pids) => confirmOwnerAbsence(pids, { targetedRows: table.targetedRows }),
   };
 }
 
@@ -169,7 +172,7 @@ async function executeOne(context, id, { processes, claimFn, clock }) {
   // while the claim still holds: a claim older than its lease when the answer
   // lands belongs to nobody, and a pending answer decides nothing.
   const observed = await processes.inspect(check.row.owner_process_pid, check.row, { afterMs: clock() });
-  const liveness = ownerProcessLiveness(check.row, observed);
+  const liveness = await secondLook(processes, check.row, ownerProcessLiveness(check.row, observed));
   if (liveness === 'pending' || clock() >= Date.parse(claim.leaseExpiresAt)) {
     logRetirementDecision(context.logger, check.row, 'skipped', { reason: liveness === 'pending' ? 'owner_observation_pending' : 'claim_lease_elapsed' });
     return 'skipped';
@@ -238,48 +241,6 @@ export const WATCHED_ENDPOINTS = `
      AND owner_process_exited_at IS NULL
      AND owner_process_generation = process_generation`;
 
-// F34: an interactive or unknown-mode endpoint that is idle while its
-// recorded owner is already known gone was revived without an owner. A
-// managed Codex app-server runs the next turn of a hosted thread (a queued
-// message) after its TUI exited; that turn's own hooks mark the session busy
-// and, at its Stop, idle. Nothing watches an owner that has already exited,
-// so without this the session would sit `idle` forever, never resumable
-// again: routing only enqueues for an idle interactive session. Back to
-// `dead`, exactly where the exit left it, so the next message wakes it. A
-// turn in progress (`busy`) is never touched, and neither is a headless
-// session (`non_interactive` idle is already resumable on its own branch).
-export const REVIVED_IDLE_ENDPOINTS = `
-  SELECT id, runtime, launch_mode, process_generation, owner_process_pid
-    FROM endpoints
-   WHERE state = 'idle'
-     AND launch_mode IS NOT 'non_interactive'
-     AND provider_session_id IS NOT NULL
-     AND owner_process_pid IS NOT NULL
-     AND owner_process_exited_at IS NOT NULL
-     AND owner_process_generation = process_generation`;
-
-function returnRevivedIdleToDead(context, summary) {
-  const db = context.db;
-  for (const row of db.prepare(REVIVED_IDLE_ENDPOINTS).all()) {
-    const changed = withTransaction(db, () => db.prepare(
-      `UPDATE endpoints SET state = 'dead'
-        WHERE id = ? AND state = 'idle' AND process_generation = ? AND launch_mode IS ?
-          AND owner_process_exited_at IS NOT NULL AND owner_process_generation = process_generation`,
-    ).run(row.id, row.process_generation, row.launch_mode).changes === 1);
-    if (!changed) continue;
-    summary.died += 1;
-    context.logger?.info?.({
-      event: 'owner_process_exit_reconciled',
-      params: {
-        endpoint_id: row.id, runtime: row.runtime, launch_mode: row.launch_mode, process_generation: row.process_generation,
-        owner_process_pid: row.owner_process_pid, from_state: 'idle',
-      },
-      result: { to_state: 'dead', path: 'interactive_revived_idle_returns_dead' },
-      status: 'ok',
-    });
-  }
-}
-
 /**
  * One reconciliation pass. For every watched endpoint whose recorded owner
  * is gone, one CAS transaction (same state, generation, and owner tuple)
@@ -301,8 +262,7 @@ function returnRevivedIdleToDead(context, summary) {
 export async function runOwnerProcessReconciliation(context, { now = new Date(), processes = defaultProcesses(context), clock = Date.now } = {}) {
   const startedAt = Date.now();
   const db = context.db;
-  const summary = { watched: 0, exited: 0, idled: 0, died: 0, proven: 0, alive: 0, fenced: 0, unavailable: false };
-  returnRevivedIdleToDead(context, summary);
+  const summary = { watched: 0, exited: 0, idled: 0, died: 0, proven: 0, alive: 0, fenced: 0, unconfirmed: 0, cleared: 0, unavailable: false };
   const watched = db.prepare(WATCHED_ENDPOINTS).all()
     .filter((row) => ownerProcessTupleIssue(row, { runtime: row.runtime, processGeneration: row.process_generation }) === null);
   const settleRows = busyOverExitedOwnerRows(context, now); // ac-jfv.161: read before the snapshot too
@@ -311,8 +271,10 @@ export async function runOwnerProcessReconciliation(context, { now = new Date(),
   const readAtMs = Date.now();
   summary.watched = watched.length;
   const ownerActivity = new Map(); // ac-jfv.116: owners seen alive, and what busy ones do; rebuilt each pass
-  if (watched.length === 0 && settleRows.length === 0) {
+  // ac-jfv.204: a recently recorded exit also needs the snapshot, to be cleared if its owner is seen alive.
+  if (watched.length === 0 && settleRows.length === 0 && !db.prepare(ANY_EXITED_OWNER).get(recentExitCutoff(now))) {
     context.ownerActivity = ownerActivity;
+    await returnRevivedIdleToDead(context, summary, processes);
     return summary;
   }
 
@@ -330,6 +292,7 @@ export async function runOwnerProcessReconciliation(context, { now = new Date(),
     // Unavailable: ps ran and could not answer. Neither is an exited owner.
     // Stale: the answer is too old to move custody; the next pass takes a fresh one.
     context.ownerActivity = ownerActivity;
+    await returnRevivedIdleToDead(context, summary, processes);
     if (snapshot.pending) summary.pending = watched.length;
     else if (snapshot.unavailable) summary.unavailable = true;
     if (snapshot.pending || snapshot.unavailable) context.logger?.warn?.({ event: 'owner_process_reconcile_unavailable', params: { watched: watched.length, pending: Boolean(snapshot.pending) }, status: 'skipped', latency_ms: Date.now() - startedAt });
@@ -345,31 +308,47 @@ export async function runOwnerProcessReconciliation(context, { now = new Date(),
     if (isStale()) stale('argv');
   }
   context.ownerActivity = ownerActivity;
+  if (!summary.stale) clearFalseExits(context, { snapshot, isStale, summary });
+  // After the clear: an interactive row healed above must not first be sent back to dead (F34).
+  await returnRevivedIdleToDead(context, summary, processes);
+  // The second look runs even when the snapshot has aged: under sustained load the queued look is what ages it.
+  // Its stamp is taken on return, so an ESRCH verdict may be one queued `ps -p` older than the stamp. What keeps the
+  // write safe is the CAS on the owner tuple below (a gone pid + start identity stays gone), not confirmFresh.
+  const confirmed = await confirmAbsence(context, { processes, snapshot, watched });
+  if (!summary.stale && isStale()) stale('confirm'); // alive verdicts and activity below need the snapshot fresh
+  const confirmedAtMs = clock();
+  const confirmFresh = () => clock() - confirmedAtMs <= SNAPSHOT_MAX_AGE_MS;
 
   const exitedAt = now.toISOString();
-  // Freshness is rechecked inside each custody transaction: this loop's own database work ages the snapshot too.
-  for (const row of summary.stale ? [] : watched) {
+  // Freshness is rechecked inside each custody transaction: this loop's own database work ages the verdicts too.
+  for (const row of watched) {
     const liveness = ownerProcessLiveness(row, liveEntry(snapshot, row.owner_process_pid));
     if (liveness !== 'gone') {
+      if (summary.stale) continue; // an aged snapshot's alive verdict and activity count for nothing
       summary.alive += 1;
       if (liveness === 'alive' && (activityKnown || row.state !== 'busy')) ownerActivity.set(row.id, observeOwnerActivity(snapshot, row, exitedAt));
+      continue;
+    }
+    if (confirmedLiveness(row, confirmed) !== 'gone') {
+      summary.unconfirmed += 1;
       continue;
     }
     const nonInteractive = row.launch_mode === 'non_interactive';
     const alreadyDead = row.state === 'dead';
     const nextState = alreadyDead ? 'dead' : nonInteractive ? 'idle' : 'dead';
-    const changed = withTransaction(db, () => !isStale() && db.prepare(
+    const changed = withTransaction(db, () => confirmFresh() && db.prepare(
       `UPDATE endpoints
           SET state = ?, owner_process_exited_at = ?
         WHERE id = ? AND state = ? AND process_generation = ? AND launch_mode IS ?
           AND owner_process_pid = ? AND owner_process_start_identity = ? AND owner_process_group_id = ?
           AND owner_process_capture_source = ? AND owner_process_generation = process_generation
-          AND owner_process_exited_at IS NULL`,
+          AND owner_launch_token IS ? AND owner_process_exited_at IS NULL`,
     ).run(
       nextState, exitedAt, row.id, row.state, row.process_generation, row.launch_mode,
       row.owner_process_pid, row.owner_process_start_identity, row.owner_process_group_id, row.owner_process_capture_source,
+      row.owner_launch_token,
     ).changes === 1);
-    if (!changed && isStale()) { stale('row'); break; }
+    if (!changed && !confirmFresh()) { stale('row'); break; }
     if (!changed) {
       summary.fenced += 1;
       continue;
@@ -401,7 +380,7 @@ export async function runOwnerProcessReconciliation(context, { now = new Date(),
     });
   }
   await settleBusyOverExitedOwner(context, { rows: settleRows, snapshot, processes, now, summary, isStale }); // after the watched owners: its argv read never ages their pass
-  if (summary.exited > 0 || summary.fenced > 0) {
+  if (summary.exited > 0 || summary.fenced > 0 || summary.unconfirmed > 0 || summary.cleared > 0) {
     context.logger?.info?.({ event: 'owner_process_reconcile_pass', params: { watched: summary.watched }, result: summary, status: 'ok', latency_ms: Date.now() - startedAt });
   }
   return summary;

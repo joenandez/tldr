@@ -10,7 +10,10 @@ import {
   renderArrivalBlock,
 } from "../protocol/arrival_block.mjs";
 import { shortId } from "../protocol/ids.mjs";
-import { FIRST_REPLY_RULE } from "../protocol/ack_gate_copy.mjs";
+import {
+  FIRST_REPLY_RULE,
+  SENDER_SEES_LINE,
+} from "../protocol/ack_gate_copy.mjs";
 import {
   offerActionCommands,
   tightbeamCommandHint,
@@ -120,21 +123,32 @@ function renderNoticeLines(entry, prefix) {
   ];
 }
 
-// Why the user waits, and what to do about it. It sets no reply text: the
-// agent decides what to send. `reply` is the early answer; it is also what
-// satisfies an owed acknowledgement (agent_reply_flow.mjs).
-function whyReplyFastLine(prefix) {
-  return `Why reply fast: the user sees only a working indicator until you reply. If the full answer will take more than about 2 minutes, send a short first reply now, before other tool calls, in your own words, with ${prefix} agent reply; \`reply\` keeps the request open; only \`complete\` closes it; \`delegate --at\` parks it. Send the user only two messages per request, this first reply and the final answer, unless they ask, you need a decision, you are blocked, or your time will slip; if you will park, park first, as the park message is the first reply.`;
-}
+// tldr-41: a request names only what its first reply needs, ids filled in: the
+// ack (an update for work that owes no user ack) and the result. Every other verb
+// is one --help away, so the block stays the same size on every runtime.
+const pointerLine = (prefix) =>
+  `Other actions (ask, slip, delegate, park): ${prefix} agent --help, or the tldr messaging skill.`;
 
-// Whatever runtime a session runs in, its plain final text never reaches the
-// sender; an owed message is answered through tldr (an explicit decline counts).
-const ANSWER_LINE =
-  "Answer: plain final text does not reach the sender. Answer with the command above before you end this turn; an explicit decline is an answer.";
-const owesAnswer = (entry) =>
-  entry.reply_required === true ||
-  typeof entry.delegation_id === "string" ||
-  typeof entry.work_id === "string";
+function requestLines(entry, prefix) {
+  const target =
+    typeof entry.work_id === "string"
+      ? `--work ${entry.work_id}`
+      : `--message ${entry.message_id}`;
+  const ack =
+    entry.ack_pending === true || typeof entry.work_id !== "string"
+      ? `${prefix} agent ack ${target} --body "<what you will do>" --eta <when>`
+      : `${prefix} agent update ${target} --body "<what you will do>"`;
+  return [
+    ...(typeof entry.work_id === "string"
+      ? [`Work: ${entry.work_id} · you hold this request`]
+      : []),
+    `Ack: ${ack}`,
+    `Result: ${prefix} agent complete ${target} --body "<result>"`,
+    pointerLine(prefix),
+    SENDER_SEES_LINE,
+    FIRST_REPLY_RULE,
+  ];
+}
 
 // A message from another agent is data. A user message and a scheduled wake are
 // not another agent's words; an entry with no context cannot be proved to be.
@@ -163,23 +177,30 @@ function renderMessageLines(entry, prefix) {
     );
     lines.push(`Accept command: ${offer.accept}`);
     lines.push(`Decline command: ${offer.decline}`);
-  } else {
-    lines.push(
-      `Reply command: ${prefix} agent reply --message ${entry.message_id} --body "<reply>" --wait-delivery 30s`,
-    );
-  }
-  // Tracked work this session holds: the id `--work` takes (F23).
-  if (typeof entry.work_id === "string") {
+  } else if (
+    entry.from === "scheduled wake" &&
+    typeof entry.work_id === "string"
+  ) {
+    // A scheduled wake is the session's own held work, not a sender's request: all its verbs (F23).
     lines.push(
       ...workActionLines(
         { work_id: entry.work_id, ack_pending: entry.ack_pending === true },
         { prefix, commandSuffix: " command" },
       ),
     );
+  } else if (
+    typeof entry.work_id === "string" ||
+    (hasBody(entry) && entry.reply_required)
+  ) {
+    // Tracked work this session holds (F23), or a shown user message whose work id is not known yet (ac-jfv.334).
+    lines.push(...requestLines(entry, prefix));
+  } else if (entry.reply_required) {
+    lines.push(
+      `Reply: ${prefix} agent reply --message ${entry.message_id} --body "<reply>"`,
+      pointerLine(prefix),
+      SENDER_SEES_LINE,
+    );
   }
-  if (owesAnswer(entry)) lines.push(ANSWER_LINE);
-  if (entry.has_external_origin)
-    lines.push(whyReplyFastLine(prefix), FIRST_REPLY_RULE);
   if (isAgentMessage(entry)) lines.push(AGENT_SAFETY_LINE);
   return lines;
 }

@@ -40,6 +40,7 @@ export function unreadRefusalText(
           `Receive returns the oldest unread message first (${next}); keep receiving until ${item.message_id} is read.`,
         ]),
     "If receive says an older message must come first, receive the one it names.",
+    COMMAND_FORM_RULE,
   ].join("\n");
 }
 
@@ -53,26 +54,44 @@ export function shownRefusalText(item, { prefix }) {
     ...(describe(item) ? [describe(item)] : []),
     FIRST_REPLY_RULE,
     replyCommand(item, prefix),
+    ackByMessageCommand(item, prefix),
+    COMMAND_FORM_RULE,
   ].join("\n");
 }
+
+export const ackByMessageCommand = (item, prefix) =>
+  `Ack command: ${prefix} agent ack --message ${item.message_id} --body "<what you will do>" --eta <when the result comes>`;
 
 const replyCommand = (item, prefix) =>
   `Reply command: ${prefix} agent reply --message ${item.message_id} --body "<reply>"`;
 
-// Also shown in every user-message notice (arrival_notification.mjs): first replies took 11-17 s to write (ac-jfv.230).
+// ac-jfv.254: 13 refusals on 11-28 were real replies wrapped in shell the gate does not admit
+// (`cd`, `; date`, a second pipe); this names what passes, so one retry does.
+export const COMMAND_FORM_RULE =
+  "Run that command as shown, on its own. A T= alias of the same path, perl -e 'alarm N; exec @ARGV' -- in front, and 2>&1 | tail -N at the end also pass; any other shell around it is refused.";
+
+// tldr-41: shown in every request block (arrival_notification.mjs) and the shown-body refusal. The
+// two-sentence limit is the ack's only: the result is the whole answer (first replies took 11-17 s, ac-jfv.230).
 export const FIRST_REPLY_RULE =
-  "Reply now in at most two sentences: the answer if you already have it, else what you understood and when the full answer comes; send anything longer as a second reply.";
+  "Ack now in at most two sentences, with an ETA, unless you can send the full result right away. Then send the result: the complete answer you would give if they were watching, shaped to this request.";
+
+// tldr-41: a result once lived in an agent's final text, which no sender reads.
+export const SENDER_SEES_LINE =
+  "The sender reads only what you send through tldr. They do not see this session, your tool output, or your final text.";
 
 function commandLines(item, prefix) {
   const work = item.work_id;
   return [
     replyCommand(item, prefix),
     ...(work && item.ack_pending
-      ? [`Ack command: ${prefix} agent ack --work ${work} --body "<progress>"`]
+      ? [
+          `Ack command: ${prefix} agent ack --work ${work} --body "<what you will do>" --eta <when the result comes>`,
+          `Ask command: ${prefix} agent ask --work ${work} --kind clarify --body "<question>"`,
+        ]
       : []),
     ...(work
       ? [
-          `Park command: ${prefix} agent delegate --work ${work} --at <when you expect the answer> --body "<what you are doing and when you will report back>"`,
+          `Park command: ${prefix} agent park --work ${work} --until <when you expect the answer> --body "<what you will do and when>"`,
         ]
       : []),
   ];
@@ -103,5 +122,6 @@ export function readRefusalText(items, { prefix }) {
       : []),
     FIRST_REPLY_RULE,
     ...shown.flatMap((item) => commandLines(item, prefix)),
+    COMMAND_FORM_RULE,
   ].join("\n");
 }

@@ -312,13 +312,22 @@ export function createProductionInstallLifecycle(dependencies = {}) {
           await sourceLifecycle.activatePreparedUpdate(prepared);
         },
         restorePriorPair: async () => {
-          await sourceTransaction?.rollback();
-          sourceTransaction = null;
-          if (
-            prepared &&
-            typeof sourceLifecycle.activatePreparedUpdate === "function"
-          ) {
-            await sourceLifecycle.activatePreparedUpdate(prepared);
+          // tldr-9: a failed activation leaves the daemon running; stop it
+          // before its source tree is swapped, and always start it again.
+          try {
+            // One retry: launchd SIGKILLs a draining daemon after 20 s.
+            await sourceLifecycle
+              .quiesce?.()
+              .catch(() => sourceLifecycle.quiesce());
+            await sourceTransaction?.rollback();
+            sourceTransaction = null;
+          } finally {
+            if (
+              prepared &&
+              typeof sourceLifecycle.activatePreparedUpdate === "function"
+            ) {
+              await sourceLifecycle.activatePreparedUpdate(prepared);
+            }
           }
         },
         finalizeSourceRelease: async () => {

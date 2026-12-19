@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "release": "0.3.0-rc.6",
+  "release": "0.3.0-rc.7",
   "product": "tldr-agents",
   "plugin_manifest": {
     "path": ".claude-plugin/plugin.json",
-    "bytes": 680,
-    "sha256": "6529a8871e5c42d2bef36c7510aeab5314db48635dc0aa54c0ada932dc7167ce"
+    "bytes": 715,
+    "sha256": "5b456bfd1a04c9d15e13f8eea8016b2b284c634f94438e36f5043f042b041a16"
   },
   "node_license": {
     "path": "release/licenses/node-LICENSE",
@@ -21,13 +21,13 @@
       },
       "tldr_agent": {
         "path": "release/payloads/arm64/tldr-agent.tar.gz",
-        "bytes": 1946745,
-        "sha256": "e2e8d27ac7c8f3e7ac6d54cdbd97194680234ed31b96a8aa581e50846414bcaa"
+        "bytes": 2329311,
+        "sha256": "c255e1e93fa96c3f89d984fb33b399601b6acca7911cbb20ccb202a8b3763f51"
       },
       "aegis": {
         "path": "release/payloads/arm64/TldrAgentAegis.pkg",
-        "bytes": 318021,
-        "sha256": "8b5dd3b053f9915eb6116a1823296b2631cc6fdcf29c4140e4b4c2e0ca08653c"
+        "bytes": 318148,
+        "sha256": "199ef9cb9facad4e420cf27ba7612f0bddf0a5d560884f8ec32abe4a3968c46e"
       }
     }
   }

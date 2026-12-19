@@ -193,7 +193,7 @@ function findCloser(source, from, ch, width) {
   return -1;
 }
 
-function readLink(source, at) {
+export function readLink(source, at) {
   if (source[at] !== "[") return null;
   let depth = 0;
   let close = -1;

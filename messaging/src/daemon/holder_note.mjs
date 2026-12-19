@@ -4,9 +4,10 @@
 import { limitKey } from "./limit_note.mjs";
 import { MAX_HOLDER_RETRIES, retryKey } from "./holder_failed_notice.mjs";
 import { deliverWake } from "./scheduled_wake_pass.mjs";
+import { heldRule } from "./held_rule.mjs";
 
 const retryBody = (rootId) =>
-  `You were cut off mid-work: your session ended before it finished request ${rootId}, which you still hold. tldr resumed you to continue it. Pick up where you stopped: answer, or say what you're doing and when you'll report back; \`reply\` keeps the request open; only \`complete\` closes it; \`delegate --at\` parks it.`;
+  `You were cut off mid-work: your session ended before it finished request ${rootId}, which you still hold. tldr resumed you to continue it. Pick up where you stopped. ${heldRule(rootId)}`;
 
 // A daemon-launched owner found gone by the owner pass with no supervised child to classify it (it outlived
 // a daemon restart): its exit may have been a usage limit, which only a launch THIS daemon supervises can tell

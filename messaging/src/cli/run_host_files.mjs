@@ -3,6 +3,7 @@
 // synchronous spawn guard), and run_host.log, the host's own log. The host
 // never logs to its stderr: that is the daemon's pipe, gone after a restart.
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -55,10 +56,11 @@ function ensureSessionDir(dir) {
 }
 
 // Written whole, then renamed, so the guard never reads half a record.
-function writeInputPid(file, ino) {
+// `id` names this bind: Linux reuses a freed inode at once, so `ino` alone cannot tell a new socket from the old.
+function writeInputPid(file, ino, id) {
   const temp = `${file}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, ino }), {
+    fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, ino, id }), {
       mode: 0o600,
     });
     fs.renameSync(temp, file);
@@ -79,16 +81,23 @@ export async function bindInputSocket(stateRoot, session, onConnection) {
     const staleIno = inodeOf(inputSocket);
     if (error.code !== "EADDRINUSE" || (await accepts(inputSocket)))
       throw error;
-    // Only the file probed: one bound since then has another inode.
+    // Only the file probed, by inode. shortcut: Linux may give a socket bound since the probe the
+    // same freed inode, so two hosts replacing one stale socket at once can unlink each other's;
+    // move to an O_EXCL lock file if two hosts for one session are ever seen racing.
     if (inodeOf(inputSocket) === staleIno)
       fs.rmSync(inputSocket, { force: true });
     await listen(server, inputSocket);
   }
-  const bound = { server, socketPath: inputSocket, pidPath: inputPid };
+  const bound = {
+    server,
+    socketPath: inputSocket,
+    pidPath: inputPid,
+    id: randomUUID(),
+  };
   try {
     bound.ino = fs.lstatSync(inputSocket).ino;
     fs.chmodSync(inputSocket, 0o600);
-    writeInputPid(inputPid, bound.ino);
+    writeInputPid(inputPid, bound.ino, bound.id);
   } catch (error) {
     // A listening server must not outlive a failed bind: the host would stay up without its socket.
     releaseInputSocket(bound);
@@ -102,7 +111,7 @@ export function releaseInputSocket(bound) {
   bound.server.close();
   if (inodeOf(bound.socketPath) === bound.ino)
     fs.rmSync(bound.socketPath, { force: true });
-  if (readInputPid(bound.pidPath)?.ino === bound.ino)
+  if (readInputPid(bound.pidPath)?.id === bound.id)
     fs.rmSync(bound.pidPath, { force: true });
 }
 

@@ -1,4 +1,7 @@
-import { COPILOT_OWNER_CAPTURE_SOURCE } from '../runtimes/copilot_wake_contract.mjs';
+import {
+  isOwnerCaptureSourceFor,
+  ownerCaptureSpec,
+} from "../runtimes/owner_capture_spec.mjs";
 
 // The one ownership-fact contract shared by registration and portable state.
 // A tuple is either absent in full (no liveness evidence) or a complete
@@ -7,37 +10,28 @@ import { COPILOT_OWNER_CAPTURE_SOURCE } from '../runtimes/copilot_wake_contract.
 // Item 42 C (2026-09-29): the tuple is LIVENESS evidence only. Nothing in
 // Tightbeam signals an owner process any more — a live interactive owner
 // keeps its session and only gets work enqueued; a gone owner is the proof
-// that lets the daemon resume the session headlessly. Both built-in
-// runtimes capture it from their installed hook (the hook's first
+// that lets the daemon resume the session headlessly. Every runtime with a
+// capture spec records it from its installed hook (the hook's first
 // non-shell ancestor is the runtime process that owns the transcript).
 
 export const OWNER_PROCESS_FIELDS = Object.freeze([
-  'owner_process_pid',
-  'owner_process_start_identity',
-  'owner_process_group_id',
-  'owner_process_capture_source',
-  'owner_process_generation',
+  "owner_process_pid",
+  "owner_process_start_identity",
+  "owner_process_group_id",
+  "owner_process_capture_source",
+  "owner_process_generation",
 ]);
 
 export const MAX_OWNER_START_IDENTITY_LENGTH = 256;
 export const MAX_PROCESS_ID = 2_147_483_647;
-export const CODEX_OWNER_CAPTURE_SOURCE = 'codex-hook';
-export const CLAUDE_OWNER_CAPTURE_SOURCE = 'claude-hook';
 
-// The capture source each stored runtime spelling may carry. 'claude' is
-// the legacy stored alias of 'claude-code' (runtimes/builtins.mjs).
-export const OWNER_CAPTURE_SOURCE_BY_RUNTIME = Object.freeze({
-  codex: CODEX_OWNER_CAPTURE_SOURCE,
-  'claude-code': CLAUDE_OWNER_CAPTURE_SOURCE,
-  claude: CLAUDE_OWNER_CAPTURE_SOURCE,
-});
-
-// `copilotWake` is the registry's proof that `runtime` is the package-bound
-// Copilot record (endpoint.register has the registry; stored rows do not, so
-// ownerProcessTupleIssue below only checks that such a row is not a builtin's).
-export function ownerCaptureSourceForRuntime(runtime, copilotWake = false) {
-  if (copilotWake) return COPILOT_OWNER_CAPTURE_SOURCE;
-  return Object.hasOwn(OWNER_CAPTURE_SOURCE_BY_RUNTIME, runtime) ? OWNER_CAPTURE_SOURCE_BY_RUNTIME[runtime] : null;
+// The capture source a runtime's hook stamps and registration accepts: its
+// spec's (runtimes/owner_capture_spec.mjs). `record` is the registry's record
+// for `runtime`: capture and registration are exact. Stored rows are read
+// registry-free (ownerProcessTupleIssue below), so every reader judges one row
+// alike; the source on a stored row is a label, not authority.
+export function ownerCaptureSourceForRuntime(runtime, record = null) {
+  return ownerCaptureSpec(runtime, record)?.source ?? null;
 }
 
 /**
@@ -47,7 +41,7 @@ export function ownerCaptureSourceForRuntime(runtime, copilotWake = false) {
  * padding, and a byte difference there must never read as a new process.
  */
 export function normalizeStartIdentity(value) {
-  return typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : '';
+  return typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
 }
 
 /**
@@ -60,12 +54,18 @@ export function normalizeStartIdentity(value) {
  */
 export function ownerProcessLiveness(row, observed) {
   // `pending`: no process snapshot fresh enough yet (process_table.mjs); neither alive nor gone.
-  const undecided = observed?.unavailable ? 'unavailable' : observed?.pending ? 'pending' : null;
+  const undecided = observed?.unavailable
+    ? "unavailable"
+    : observed?.pending
+      ? "pending"
+      : null;
   if (undecided) return undecided;
-  if (!observed) return 'gone';
-  return observed.pid === row.owner_process_pid && normalizeStartIdentity(observed.startIdentity) === normalizeStartIdentity(row.owner_process_start_identity)
-    ? 'alive'
-    : 'gone';
+  if (!observed) return "gone";
+  return observed.pid === row.owner_process_pid &&
+    normalizeStartIdentity(observed.startIdentity) ===
+      normalizeStartIdentity(row.owner_process_start_identity)
+    ? "alive"
+    : "gone";
 }
 
 function nullable(value) {
@@ -82,20 +82,30 @@ export function ownerProcessTupleIsComplete(row) {
 
 export function ownerProcessTupleIssue(row, { runtime, processGeneration }) {
   if (ownerProcessTupleIsAbsent(row)) return null;
-  if (!ownerProcessTupleIsComplete(row)) return 'owner process tuple must be all-null or complete';
-  const expectedSource = ownerCaptureSourceForRuntime(runtime) ?? (row.owner_process_capture_source === COPILOT_OWNER_CAPTURE_SOURCE ? COPILOT_OWNER_CAPTURE_SOURCE : null);
-  if (expectedSource === null || row.owner_process_capture_source !== expectedSource) {
-    return 'owner process tuple is not a supported runtime hook observation';
+  if (!ownerProcessTupleIsComplete(row))
+    return "owner process tuple must be all-null or complete";
+  if (!isOwnerCaptureSourceFor(runtime, row.owner_process_capture_source)) {
+    return "owner process tuple is not a supported runtime hook observation";
   }
   if (
-    !Number.isInteger(row.owner_process_pid) || row.owner_process_pid < 1 || row.owner_process_pid > MAX_PROCESS_ID ||
-    !Number.isInteger(row.owner_process_group_id) || row.owner_process_group_id < 1 || row.owner_process_group_id > MAX_PROCESS_ID ||
-    typeof row.owner_process_start_identity !== 'string' || row.owner_process_start_identity.trim().length === 0 || row.owner_process_start_identity.length > MAX_OWNER_START_IDENTITY_LENGTH
+    !Number.isInteger(row.owner_process_pid) ||
+    row.owner_process_pid < 1 ||
+    row.owner_process_pid > MAX_PROCESS_ID ||
+    !Number.isInteger(row.owner_process_group_id) ||
+    row.owner_process_group_id < 1 ||
+    row.owner_process_group_id > MAX_PROCESS_ID ||
+    typeof row.owner_process_start_identity !== "string" ||
+    row.owner_process_start_identity.trim().length === 0 ||
+    row.owner_process_start_identity.length > MAX_OWNER_START_IDENTITY_LENGTH
   ) {
-    return 'owner process tuple contains unsupported facts';
+    return "owner process tuple contains unsupported facts";
   }
-  if (!Number.isInteger(row.owner_process_generation) || row.owner_process_generation < 1 || row.owner_process_generation !== processGeneration) {
-    return 'owner_process_generation does not match process_generation';
+  if (
+    !Number.isInteger(row.owner_process_generation) ||
+    row.owner_process_generation < 1 ||
+    row.owner_process_generation !== processGeneration
+  ) {
+    return "owner_process_generation does not match process_generation";
   }
   return null;
 }

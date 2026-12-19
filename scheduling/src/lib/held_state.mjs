@@ -91,7 +91,10 @@ export function gaveUpMessage(held, refusal = null, terminal = null) {
   if (refusal || terminal?.terminal_source === "lost")
     return refusalMessage(terminal);
   const what =
-    held.reason === "provider_outage" ? "provider outage" : "usage limit";
+    {
+      provider_outage: "provider outage",
+      academy_directory_unavailable: "Academy directory unavailable",
+    }[held.reason] ?? "usage limit";
   // Only a usage limit has a reset time; an outage hold has just backoff retries.
   return knownReset(held)
     ? `gave up: ${what} until ${hhmm(held.until)}`

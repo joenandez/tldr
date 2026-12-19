@@ -9,7 +9,7 @@ import { resolveStateRoot } from "../../messaging/src/protocol/state_root_locati
 // "unknown", which keeps the status and never asserts non-receipt.
 
 // {ok, endpoint}: endpoint is the row, or null when no such endpoint exists.
-async function hookLookup(endpointId, { env = process.env } = {}) {
+export async function hookLookup(endpointId, { env = process.env } = {}) {
   const client = await openHookClient(resolveStateRoot({ env }));
   try {
     const listed = await client.request("endpoint.list", {

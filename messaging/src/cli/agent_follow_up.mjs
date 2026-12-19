@@ -10,11 +10,13 @@
 // refusal happens before the commit, so it writes nothing.
 
 import { AgentCommandError, commitKey } from './agent_commands.mjs';
+import { alreadySentFlag } from './send_once.mjs';
 import { deriveSessionState, SESSION_LIST_LIMIT, sessionHandlesFor } from './agent_sessions.mjs';
 import { confirmationWarning, routedRecipient } from './agent_address.mjs';
 import { ambiguousThread, handleHex, MIN_HANDLE_LENGTH } from './agent_threads.mjs';
 import { tightbeamRecipeCommand } from './package_context.mjs';
 import { sendClosedFollowUp } from './agent_reply_flow.mjs';
+import { followUpTarget, threadParts } from './agent_follow_up_moved.mjs';
 
 const shortId = (id) => String(id ?? '').replace(/^cnv_/, '').slice(0, 8);
 
@@ -116,7 +118,7 @@ function followUpConfirmation(owed, thread, resolved, handleFor) {
     : `${owed.runtime ?? 'agent'} ${handleOf(owed)}`;
   const parts = ['Sent', `follow-up to ${recipient}`];
   if (typeof thread.subject === 'string' && thread.subject.trim().length > 0) parts.push(thread.subject);
-  parts.push(shortId(thread.conversation_id));
+  parts.push(...threadParts(thread, owed));
   if (owed.delegated_to) parts.push(`delegated to ${handleOf(owed.delegated_to)}`);
   return parts.join(' · ');
 }
@@ -155,6 +157,7 @@ async function commitFollowUp(client, session, command, thread, owed, log) {
   const confirmation = followUpConfirmation(owed, thread, resolved, handleFor);
   return {
     outcome: 'committed',
+    ...alreadySentFlag(result),
     message_id: result.message_id,
     conversation_id: result.conversation_id,
     reply_policy: 'no reply required',
@@ -192,8 +195,9 @@ export async function sendFollowUp(client, session, command, { log = debugLog } 
       return sent;
     }
     owedKind = owed.replaced_endpoint_id ? 'replacement' : 'custodian';
-    const sent = await commitFollowUp(client, session, command, thread, owed, log);
-    log({ event: 'agent_follow_up', params, result: { owed_by: owedKind, delegated: Boolean(owed.delegated_to), recipient: shortId(owed.endpoint_id), outcome: 'committed' }, status: 'ok', latency_ms: Date.now() - started });
+    const target = await followUpTarget({ thread, owed, headerOf: (id) => threadHeader(client, session, id) });
+    const sent = await commitFollowUp(client, session, command, target.thread, target.owed, log);
+    log({ event: 'agent_follow_up', params, result: { owed_by: owedKind, delegated: Boolean(owed.delegated_to), recipient: shortId(owed.endpoint_id), outcome: 'committed', moved_from: target.owed.moved_from }, status: 'ok', latency_ms: Date.now() - started });
     return sent;
   } catch (error) {
     log({ event: 'agent_follow_up', params, result: { owed_by: owedKind, code: error?.code ?? 'error' }, status: 'refused', latency_ms: Date.now() - started });

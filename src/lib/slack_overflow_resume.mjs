@@ -1,4 +1,4 @@
-import { messageText, timed } from "./slack_delivery_claim.mjs";
+import { slackText, timed } from "./slack_delivery_claim.mjs";
 import {
   noteAt,
   priorOutboundAttempt,
@@ -19,7 +19,7 @@ export async function resumeParts(base, claim, receipt) {
   const { message } = claim;
   // The first try's text: a recreated channel's note went before it, and moved the cut points.
   const note = noteAt(prior, { channelId, threadTs });
-  const text = note + (threadTs ? message.body : messageText(message));
+  const text = note + slackText(message, threadTs);
   const resume = { ts: receipt.ts, sent: receipt.sent };
   return withThreadLock({ home, channelId, threadTs }, async () => {
     try {

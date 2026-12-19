@@ -21,6 +21,8 @@ import { SCHEMA_VERSION } from '../src/daemon/schema_version.mjs';
 import { runDoctorChecks } from '../src/cli/doctor_checks.mjs';
 import { listAgentSessions, refreshRuntime } from '../src/cli/agent_sessions.mjs';
 import { runOperatorVerb, withDeadline } from '../src/cli/agent_operator.mjs';
+import { runEventsVerb } from '../src/cli/agent_events.mjs';
+import { rememberStateRoot } from '../src/cli/remote_address.mjs';
 import { AgentCommandError, loadAgentSession, parseAgentCommand, resolveAgentSessionIdentity, runAgentCommand } from '../src/cli/agent_commands.mjs';
 import { agentWaitHandshakeError, cacheAgentWaitStartup, prepareAgentWaitStartup } from '../src/cli/agent_wait_startup.mjs';
 import { recordLowLevelAck } from '../src/cli/agent_wait_notice.mjs';
@@ -33,6 +35,9 @@ import { parseRuntimeManifest } from '../src/runtimes/registry.mjs';
 import { packageBoundCopilotRuntimeIds } from '../src/runtimes/copilot_wake_contract.mjs';
 import { BASELINE_CAPABILITIES, DAEMON_VERSION, PROTOCOL_VERSION, TightbeamError } from '../src/protocol/envelope.mjs';
 import { writeCopilotOutput } from '../src/cli/copilot_hook.mjs';
+import { renderLimitEnded } from '../src/cli/limit_ended_render.mjs';
+import { applyInBatches } from '../src/cli/limit_ended_batches.mjs';
+import { observeUntilResolved } from '../src/cli/limit_observe_wait.mjs';
 
 class UsageError extends Error {}
 
@@ -379,6 +384,27 @@ async function listSessionsWithoutCaller(command, globalFlags, log) {
   }
 }
 
+// An operator verb outside any session. `events follow --operator` streams and owns its connections; the rest run once.
+function runOperatorCommand(command, globalFlags) {
+  if (command.command === 'events') return runEventsVerb(command, { openClient: (onEvent) => buildClient({ ...globalFlags, onEvent }) });
+  return runOperatorVerb(command, () => buildClient(globalFlags), (fields) => process.env.TIGHTBEAM_HOOK_DEBUG && process.stderr.write(`${JSON.stringify({ component: 'tightbeam-agent', ...fields })}\n`));
+}
+
+// One agent verb as the current session: `events` streams over its own connections, the rest run over one client.
+async function runSessionCommand(command, { session, globalFlags, refreshSession }) {
+  if (command.command === 'events') return runEventsVerb(command, { session, openClient: (onEvent) => buildClient({ ...globalFlags, onEvent }) });
+  const startup = prepareAgentWaitStartup(session, command);
+  const client = await buildClient({ ...globalFlags, agentWaitContext: startup.agentWaitContext });
+  try {
+    cacheAgentWaitStartup(session, startup.command, client.handshakeResult);
+    // A wait outlives a daemon restart over a plain new connection: its wait context (pending reply guard) was captured at start.
+    client.reconnect = () => buildClient(globalFlags);
+    return await runAgentCommand(client, session, startup.command, { refreshSession });
+  } finally {
+    await client.close();
+  }
+}
+
 const COMMANDS = {
   status: {
     op: 'daemon.status',
@@ -390,12 +416,13 @@ const COMMANDS = {
     local: true,
     async run(args, globalFlags) {
       if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) return { help: true };
-      const command = parseAgentCommand(args);
+      rememberStateRoot(globalFlags.stateRoot);
+      const command = parseAgentCommand(args, { stateRoot: globalFlags.stateRoot });
       if (command.help) return { help: true, command: command.command };
       // --timeout bounds the whole verb; the re-entry parses again and runs unbounded inside the deadline.
       if (command.deadlineMs && !globalFlags.inDeadline) return withDeadline(command, () => COMMANDS.agent.run(args, { ...globalFlags, inDeadline: true }));
       // --operator needs no session and no identity: the same user, over the local socket (like a caller-less agent sessions).
-      if (command.operator) return runOperatorVerb(command, () => buildClient(globalFlags), (fields) => process.env.TIGHTBEAM_HOOK_DEBUG && process.stderr.write(`${JSON.stringify({ component: 'tightbeam-agent', ...fields })}\n`));
+      if (command.operator) return runOperatorCommand(command, globalFlags);
       // Agent commands deliberately share the SessionStart registration path
       // rather than implementing a second cache repair protocol. The cache is
       // a hint; registration is idempotent and refreshes missing/incomplete
@@ -440,18 +467,11 @@ const COMMANDS = {
       };
       const policy = agentSessionPolicy({ registry, identity, refreshSession, log: identityLog });
       const session = { ...policy.bind(await loadOrRecoverSession(globalFlags.stateRoot, { identity, command, policy })), runtime_registry: registry };
-      const startup = prepareAgentWaitStartup(session, command);
-      const client = await buildClient({ ...globalFlags, agentWaitContext: startup.agentWaitContext });
-      try {
-        cacheAgentWaitStartup(session, startup.command, client.handshakeResult);
-        return await runAgentCommand(client, session, startup.command, { refreshSession: policy.refreshSession });
-      } finally {
-        await client.close();
-      }
+      return runSessionCommand(command, { session, globalFlags, refreshSession: policy.refreshSession });
     },
     print(result, globalFlags) {
-      if (result.help) {
-        process.stderr.write(agentUsage(result.command) + '\n');
+      if (result.help || result.streamed) { // streamed: events append|follow printed as they went
+        if (result.help) process.stderr.write(agentUsage(result.command) + '\n');
         return;
       }
       if (typeof result.rendered === 'string') {
@@ -906,6 +926,27 @@ const COMMANDS = {
     },
   },
 
+  // After a limit or an account switch: re-fire limit wakes and resume sessions a limit cut off mid-turn (tldr-7).
+  'recovery limit-ended': {
+    admin: true,
+    op: 'recovery.limit_ended',
+    pages: applyInBatches, // the apply is asked in slices until the daemon's cursor ends
+    settle: observeUntilResolved, // --wait: poll recovery.limit_observed until the notes are taken or the wait ends
+    build(args) {
+      const dryRun = extractFlag(args, 'dry-run', { boolean: true }) === true;
+      extractFlag(args, 'wait', { boolean: true }); // read from argv by main(): it is no field of the op
+      const payload = { dry_run: dryRun };
+      const runtime = extractFlag(args, 'runtime');
+      if (runtime !== undefined) {
+        if (!['claude-code', 'codex'].includes(runtime)) throw new UsageError('--runtime must be claude-code or codex');
+        payload.runtime = runtime;
+      }
+      if (args.length > 0) throw new UsageError(`unknown argument: ${args.join(' ')}`);
+      return payload;
+    },
+    print: (result, flags) => (flags.json ? printJson({ ok: true, result }) : process.stdout.write(`${renderLimitEnded(result)}\n`)),
+  },
+
   // The forward derived projection (plan «Technical Approach 6»): labels
   // derive at read time from canonical records; the CLI only narrows the
   // read with optional filters and never stores or infers a status.
@@ -1177,6 +1218,35 @@ const COMMANDS = {
     },
   },
 
+  // Cross-host identity (acad-33): local verbs, the daemon work happens inside runRelayEnroll.
+  'relay enroll': {
+    local: true,
+    async run(args, globalFlags) {
+      const relay = extractFlag(args, 'relay');
+      const tokenFile = extractFlag(args, 'token-file');
+      const label = extractFlag(args, 'label');
+      const force = Boolean(extractFlag(args, 'force', { boolean: true }) ?? false);
+      if (args.length > 0) throw new UsageError(`unknown relay enroll argument: ${args.join(' ')}`);
+      return (await import('../src/cli/relay_enroll.mjs')).runRelayEnroll({ stateRoot: globalFlags.stateRoot, socketPath: statePaths(globalFlags.stateRoot).socket, relay, tokenFile, label, force });
+    },
+    print(result, globalFlags) {
+      if (globalFlags.json) return printJson({ ok: true, result });
+      process.stdout.write(`${result.status}: ${result.host_id} (${result.label}) via ${result.relay_url}; grants ${result.grants}\n`);
+    },
+  },
+  'relay status': {
+    local: true,
+    async run(args, globalFlags) {
+      if (args.length > 0) throw new UsageError(`unknown relay status argument: ${args.join(' ')}`);
+      return (await import('../src/cli/relay_enroll.mjs')).relayStatus(globalFlags.stateRoot);
+    },
+    print(result, globalFlags) {
+      if (globalFlags.json) return printJson({ ok: true, result });
+      if (!result.enrolled) return process.stdout.write('not enrolled\n');
+      process.stdout.write(`host_id: ${result.host_id}\nlabel: ${result.label}\nrelay: ${result.relay_url}\npeers: ${result.peers.map((p) => `${p.label} (${p.host_id})`).join(', ') || 'none'}\n`);
+    },
+  },
+
   // Bootstrap owns its own connections (it starts a daemon, then performs
   // an admin handshake), so it runs as a local verb rather than through
   // the single-op path every other daemon-backed command uses.
@@ -1291,7 +1361,7 @@ const COMMANDS = {
   },
 };
 
-const GROUP_COMMANDS = new Set(['app', 'authority', 'principal', 'endpoint', 'conversation', 'lifecycle', 'obligation', 'delivery', 'resume', 'runtime', 'message', 'recovery', 'channel', 'agent']);
+const GROUP_COMMANDS = new Set(['app', 'authority', 'principal', 'endpoint', 'conversation', 'lifecycle', 'obligation', 'delivery', 'resume', 'runtime', 'message', 'recovery', 'channel', 'agent', 'relay']);
 
 function resolveCommand(rest) {
   const first = rest[0];
@@ -1620,14 +1690,17 @@ async function main() {
     return;
   }
 
+  const wantsWait = resolved.args.includes('--wait');
   const payload = def.build(resolved.args, globalFlags);
 
   const client = await buildClient({ ...globalFlags, admin: globalFlags.admin || Boolean(def.admin) });
   try {
-    const result = await client.request(def.op, payload);
+    const applied = def.pages ? await def.pages(client, def.op, payload) : await client.request(def.op, payload);
+    const result = def.settle && wantsWait ? await def.settle(client, applied) : applied;
     // The low-level ack answers the user: it opens this session's ACK gate like `agent ack`.
     if (resolved.key === 'ack') recordLowLevelAck(() => loadAgentSession(globalFlags.stateRoot, { registry: hookRegistryOrBuiltins(globalFlags.stateRoot) }), payload);
-    printResult(globalFlags.json, result);
+    if (def.print) def.print(result, globalFlags);
+    else printResult(globalFlags.json, result);
   } finally {
     await client.close();
   }
@@ -1666,26 +1739,36 @@ function agentUsage(command) {
     '  agent send --to session:<id>|agent:<runtime>:<cwd>|new:<runtime>:<cwd> --subject <text> --reason <text> (--body <text> | --body-file <path>) [--no-reply]',
     '  agent send --to user --subject <text> --reason <text> (--body <text> | --body-file <path>) [--channel <selector>|all] [--no-reply] [--wait-delivery <duration>]',
     '  agent send --thread <handle> (--body <text> | --body-file <path>)',
-    '  agent request --to self|session:<id>|agent:<runtime>:<cwd>|new:<runtime>:<cwd> --subject <text> --reason <text> (--body <text> | --body-file <path>) --completion-mode <message_committed|delivery_confirmed> [--notify user] [--channel <selector>] [--action-id <text>]',
+    '  agent request --to self|session:<id>|agent:<runtime>:<cwd>|new:<runtime>:<cwd> --subject <text> --reason <text> (--body <text> | --body-file <path>) --completion-mode <message_committed|delivery_confirmed> [--notify user] [--channel <selector>] [--action-id <text>] [--parent-work <work_id>]',
     '  agent reply --message <message_id> (--body <text> | --body-file <path>) [--channel <selector>] [--no-reply] [--wait-delivery <duration>]',
-    '  agent ack --work <work_id> (--body <text> | --body-file <path>)',
-    '  agent update --work <work_id> (--body <text> | --body-file <path>)',
+    '  agent ack (--work <work_id> | --message <message_id>) (--body <text> | --body-file <path>) [--eta <XS..XXL|2m|+1h|ISO-8601 time>]',
+    '  agent ask --work <work_id> --kind clarify|blocker (--body <text> | --body-file <path>)',
+    '  agent update --work <work_id> (--body <text> | --body-file <path>) [--kind milestone|slip] [--eta <XS..XXL|2m|+1h|ISO-8601 time>]',
+    '  agent park --work <work_id> --until <2m|+1h|ISO-8601 time> [--body <text> | --body-file <path>]',
     '  agent delegate --work <work_id> --to session:<id>|agent:<runtime>:<cwd>|new:<runtime>:<cwd> (--body <text> | --body-file <path>)',
     '  agent delegate --work <work_id> --at <2m|+1h|ISO-8601 time> (--body <text> | --body-file <path>)',
     '  agent transfer --work <work_id> --to session:<id> [--body <text>]',
     '  agent accept --work <delegation_id> (--body <text> | --body-file <path>)',
-    '  agent decline --work <delegation_id> (--body <text> | --body-file <path>)',
-    '  agent complete --work <work_id> (--body <text> | --body-file <path>) [--notify user] [--wait-delivery <duration>]',
+    '  agent decline --work <delegation_id|work_id> (--body <text> | --body-file <path>)',
+    '  agent complete --work <work_id> [--body <text> | --body-file <path>] [--notify user] [--wait-delivery <duration>]',
     '  agent cancel --work <work_id> --reason <text> [--timeout <ms>]',
     '  agent cancel --work <work_id> --reason <text> --operator [--timeout <ms>]',
+    '  agent nudge --work <work_id> --body <text> [--key <key>] --operator [--timeout <ms>]',
+    '  agent supersede --work <old_work_id> --by <new_work_id> --operator [--timeout <ms>]',
+    '  agent events append --thread <id>   (NDJSON {type,payload} on stdin; one {seq} or {error} line out per line)',
+    '  agent events follow --thread <id> [--after <seq>] [--operator]   (NDJSON events: replay, then live; reconnects)',
+    '  agent interrupt --thread <id> --operator [--timeout <ms>]',
     '  agent inbox [--unread]',
     '  agent receive --message <message_id>',
+    '  agent show --message <message_id> --operator [--timeout <ms>]',
     '  agent wait [--timeout <duration>] [--json]',
     '  agent status (--work <work_id>|--message <message_id>) [--wait-delivery <duration>] [--timeout <ms>]',
     '  agent status --work <work_id> --operator [--timeout <ms>]',
-    '  agent sessions [--here | --cwd <path>] [--runtime <runtime>] [--state <busy|idle|stopped|ended|unknown>] [--all]',
+    '  agent sessions [--agent <name> | --here | --cwd <path>] [--runtime <runtime>] [--state <busy|idle|stopped|ended|unknown>] [--all]',
     '  agent threads [--all] [--waiting-on me|them]',
     '  agent thread --thread <handle> [--limit <n>] [--since <time>]',
+    '  (agent send and agent reply also take [--message-key <key>], else TLDR_MESSAGE_KEY from the environment; see agent send --help)',
+    '  (after `relay enroll`, send and request also take session:<full id>@<host> and agent:<runtime>:<cwd>@<host>, <host> a peer label or hst_ id; message_committed only)',
     '',
     'advanced protocol (only when maintaining an existing integration):',
     ...COMMIT_USAGE,
@@ -1707,18 +1790,31 @@ function agentUsage(command) {
     USAGE_HEADER,
     ...lines.filter((line) => line.startsWith(`  agent ${command} `)),
     '',
-    ...(['reply', 'complete'].includes(command) ? ['reply sends the final user response.'] : []),
-    ...(command === 'ack' ? ['ack acknowledges a user (email) message you are working on, so the user knows it arrived and the final response is still coming; it applies only to work that arrived as a user message, not work another agent asked of you; report that with update and finish it with complete.'] : []),
+    // tldr-41: the wake names only ack and result; this help is where an agent with no other context finds the rest.
+    ...(command === 'reply' ? ['reply sends your answer to the sender and closes the request.'] : []),
+    ...(command === 'complete' ? ['complete --body sends your result to the sender on the request\'s own channels and closes the request: put the whole answer in it, since the sender sees nothing else. Without --body it closes silently, and only once a result already reached the user.'] : []),
+    ...(['ack', 'update', 'complete', 'ask', 'park', 'delegate'].includes(command) ? [`--message <message_id> works in place of --work when the notice shows only a message ID${command === 'ack' ? '; the ack returns the work_id for later commands' : ''}.`] : []),
+    ...(command === 'ack' ? ['ack tells the user their message arrived and when the result comes: one ack per request. It applies only to work that arrived as a user message; for work another agent asked of you, report with update and finish with complete.'] : []),
+    ...(['ack', 'update'].includes(command) ? ['--eta takes a size (XS 30m, S 2h, M 6h, L 24h, XL 72h, XXL 168h), a duration up to 16h (2m, +1h), or an ISO-8601 time with a zone (2026-10-28T15:00:00Z). Sizes and durations count from now, on a slip too; for any other span, such as 2 days, give the ISO time.'] : []),
+    ...(command === 'update' ? ['Without --kind an update is a quiet status the user does not see. --kind slip --eta <new time> moves the promised time and tells the user; --kind milestone tells them of a rare milestone.'] : []),
+    ...(command === 'ask' ? ['ask sends the user a question (--kind clarify) or a blocker (--kind blocker); the request waits on them, and their answer arrives as a new message in this thread.'] : []),
+    ...(command === 'park' ? ['park is silent: the request wakes you again at --until (a duration up to 16h, or an ISO-8601 time with a zone). If it is your first message to the user it is the ack, so it then needs a --body.'] : []),
     ...(['update', 'complete', 'delegate', 'transfer'].includes(command) ? ['--work is the work id of the request you hold: it is in the request notification (also the first input of a resumed or new session), the receive output (work_id), agent threads, and agent thread; it is not the thread handle. work_not_found means the value is not work you can see; agent threads --waiting-on me lists the work waiting on you.'] : []),
     ...(['accept', 'decline'].includes(command) ? [`${command} answers a delegation offer made to you. --work is the delegation id the offer names: it is in the offer notification, the receive output, agent threads, agent thread, and agent status. handoff_unavailable means no offer awaits your answer; agent threads --waiting-on me lists any that do.`] : []),
     ...(command === 'status' ? ['status --message uses the outbound message_id returned by reply/complete.', 'status --work shows the work state (cancelled is never shown as done), its holder, who it is waiting on, and the delivery step.', 'status --work <id> --operator --json reads from outside any session (same user, local socket) and adds updated_at, last_progress_at, held_until, wakes {since_progress, next_at, last_reason}, attention, and holder.owner_alive and holder.activity. Read-only.', '--timeout <ms> fails with a timeout error instead of waiting longer.'] : []),
+    ...(command === 'show' ? ['show --message <id> --operator --json reads one message from outside any session (same user, local socket): message_id, origin (agent or inbound), created_at, body, conversation_id. Read-only: it never marks the message received, claims it, or wakes anyone. An id this user cannot see gives message_not_found.'] : []),
+    ...(['send', 'reply'].includes(command) ? ['--message-key <key> (1 to 128 characters; else TLDR_MESSAGE_KEY from the environment) is stored as metadata.message_key; when the message lands, the thread\'s message_delta events with that key are deleted.'] : []),
+    ...(command === 'events' ? ['events append reads one JSON object per stdin line, {"type": <event type>, "payload": {...}}, and appends it as this session; it prints {"seq": n} or {"error": {"code", "message"}} per line and exits 0 when stdin closes. A bad line prints an error line and the next line still runs. If the daemon restarts it reconnects and retries the event once; a retry never stores the event twice.', 'events follow prints every event of the thread as one JSON line: the stored ones after --after (default 0), then live ones, in seq order, each seq once. It reconnects with backoff after a daemon restart and resumes after the last seq it printed; it ends with an error if this session may no longer read the thread. --operator follows with no session (same user, local socket). It runs until SIGINT or SIGTERM, then exits 0.', '--thread is a full cnv_ id or a unique hex handle of 8 or more characters. Types: turn_started, turn_settled, error, step, message_delta (and interrupt_requested from the operator).'] : []),
+    ...(command === 'interrupt' ? ['interrupt --thread <id> --operator appends an interrupt_requested event from outside any session (same user, local socket); a runtime following the thread sees it. --json prints the event.', '--timeout <ms> fails with a timeout error instead of waiting longer.'] : []),
     ...(command === 'send' ? ['send --thread follows up with the agent that owes you in that thread (still the delegator after a delegation; the replacement if it was replaced). It creates no new work; closed work gives work_closed.'] : []),
-    ...(command === 'request' ? ['--action-id <text> names this request: the same requester repeating the same request with the same id gets the original back (idempotent_replay: true) and sends no second one. It overrides the runtime\'s own action id.'] : []),
+    ...(command === 'request' ? ['--action-id <text> names this request: the same requester repeating the same request with the same id gets the original back (idempotent_replay: true) and sends no second one. It overrides the runtime\'s own action id.', '--parent-work <work_id> opens this request as part of work you hold (its work id: the holder of its open attempt or accepted delegation, or the session that replaced the holder). Sessions that hold work under one parent may message each other. Anyone else, and unknown or closed work, gets not_work_holder and nothing is sent. agent status --work shows the parent_work_id.'] : []),
     ...(['send', 'request', 'delegate'].includes(command) ? ['new:<runtime>:<cwd> starts a headless claude-code or codex session in that existing folder and waits up to 20 s for its session id; if it is still starting, agent threads shows it.'] : []),
     ...(command === 'sessions' ? ['sessions lists sessions that are live or were active in the last 24 hours, this folder first; --all lists the 200 most recently active, ended ones included. A cut-off list says more exist. Address one with --to session:<id>.'] : []),
     ...(command === 'threads' ? ['threads lists the threads you started or take part in: open ones plus anything waiting on you; --all adds closed ones. Read one with agent thread --thread <handle>.'] : []),
     ...(command === 'thread' ? ['thread shows one thread\'s messages and work events, oldest first. The handle is the thread id or at least 8 characters of it. Reading never marks anything read.'] : []),
     ...(command === 'transfer' ? ['transfer moves work you hold, and its reply debt, to another session. Only the session that holds the work can transfer it, and not while a delegation under it is open.'] : []),
+    ...(command === 'nudge' ? ['nudge --work <id> --body <text> --operator writes a note to the work\'s current holder in the work\'s thread, from outside any session (same user, local socket). The daemon delivers it like any message: an idle or dead holder is resumed. No custody moves and the work stays open. Closed work is refused work_closed, unknown work work_not_found. --key <key> makes a retry the same note.', '--timeout <ms> fails with a timeout error instead of waiting longer.'] : []),
+    ...(command === 'supersede' ? ['supersede --work <old> --by <new> --operator links closed work to the open work that replaces it, from outside any session (same user, local socket). The old requester joins the new thread and its send --thread <old thread> reaches the new holder; no custody moves. Refused supersede_not_allowed with reason old_open, target_mismatch (the new work is another agent\'s), requester_mismatch (another agent asked for it), new_closed, has_successor or cycle. The same pair again is idempotent.', '--timeout <ms> fails with a timeout error instead of waiting longer.'] : []),
     ...(command === 'cancel' ? ['cancel works for the session that requested the work (even after it was delegated) or the session holding it; every downstream holder is told. Any other session gets not_requester.', '--operator cancels held work from outside any session (same user, local socket): it closes the work as cancelled, records the operator and --reason, stops its wakes, and notifies no holder. Terminal work is refused with work_closed.', '--timeout <ms> fails with a timeout error instead of waiting longer; a timed-out cancel may still have been applied.'] : []),
     ...(['send', 'reply', 'complete', 'status'].includes(command) ? ['--wait-delivery 30s waits up to the duration (1ms–60s); timeout never resends.'] : []),
     ...(['reply', 'inbox'].includes(command) ? ['Runtime notifications already contain the reply target; inbox is for recovery.'] : []),
@@ -1735,6 +1831,8 @@ function fullUsage() {
       '  status',
       '  capabilities',
       '  bootstrap [--app-name <name>] [--authority <name>] [--force]',
+      '  relay enroll --relay <url> --token-file <path> [--label <name>] [--force]',
+      '  relay status',
       '  app register <name>',
       '  app reregister <name>',
     ]
@@ -1770,6 +1868,7 @@ const FULL_USAGE_AFTER_COMMIT = [
       '  recovery switch --root <obligation_id> --generation <n> --target-endpoint <id> --target-process-generation <n> --key <k>',
       '  recovery mirror-replies [--dry-run]',
       '  recovery rewake [--dry-run] [--since <iso>] [--until <iso>]',
+      '  recovery limit-ended [--runtime claude-code|codex] [--dry-run] [--wait]',
       '  lifecycle view [--root <obligation_id>] [--conversation <id>]   (derived labels, read-time only)',
       '  (send/reply/obligations/obligation create/obligation resolve are disabled by the forward lifecycle cutover)',
       '  inbox <principal_id> [--unread]',

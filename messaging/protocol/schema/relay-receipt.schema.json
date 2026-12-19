@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tldr:protocol:schema:relay-receipt",
+  "title": "Relay receipt",
+  "description": "A host-to-host notice that a forwarded message was rejected or held. Never wakes a receiving host. The id is deterministic: <own host>/rcp_<first 24 hex of sha256 of the global id of the message answered>, so a retried rejection yields the same receipt. That derivation and the rule that to.host is the host of receipt.of are in SPEC.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "id", "from", "to", "receipt"],
+  "properties": {
+    "v": { "const": 1 },
+    "id": {
+      "type": "string",
+      "pattern": "^hst_[0-9a-f]{32}/rcp_[0-9a-f]{24,32}$"
+    },
+    "from": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host"],
+      "properties": {
+        "host": { "type": "string", "pattern": "^hst_[0-9a-f]{32}$" }
+      }
+    },
+    "to": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host"],
+      "properties": {
+        "host": { "type": "string", "pattern": "^hst_[0-9a-f]{32}$" }
+      }
+    },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["of", "status", "code"],
+      "properties": {
+        "of": {
+          "type": "string",
+          "pattern": "^hst_[0-9a-f]{32}/msg_[0-9a-f]{24,32}$"
+        },
+        "status": { "enum": ["rejected", "held"] },
+        "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" }
+      }
+    }
+  }
+}

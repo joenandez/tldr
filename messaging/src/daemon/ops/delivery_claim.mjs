@@ -10,8 +10,9 @@
 
 import { TightbeamError } from '../../protocol/envelope.mjs';
 import { withTransaction } from '../db.mjs';
-import { acquireClaim, CLAIM_ATTEMPTS_EXHAUSTED, claimEndedAtMs, deliveryRetryDelayMs, issueReplyBindingToken, MAX_DELIVERY_CLAIM_ATTEMPTS, resolveLeaseMs, isUnsentOutcome } from './claims_shared.mjs';
+import { acquireClaim, CLAIM_ATTEMPTS_EXHAUSTED, claimEndedAtMs, RELEASED_CAUSE_PREFIX, deliveryRetryDelayMs, issueReplyBindingToken, MAX_DELIVERY_CLAIM_ATTEMPTS, resolveLeaseMs, isUnsentOutcome } from './claims_shared.mjs';
 import { AGED_TIER2_MS, behindHeldOlder, candidateTiers, heldRouteDeliveries, settleAnsweredNotices } from './delivery_priority.mjs';
+import { addEffectFields } from './claim_effect.mjs';
 import { advanceReplyWaitForDelivery, markStagedDeliveryFailedAttention } from '../lifecycle_transition.mjs';
 
 const DELIVERY_PROJECTION_SQL = `SELECT d.id AS id, d.message_id AS message_id, d.endpoint_id AS endpoint_id, e.created_by_app_id AS owner_app_id,
@@ -68,9 +69,12 @@ function failExhaustedDelivery(context, { deliveryId, latestClaim, now }) {
   if (latestClaim.state === 'claimed') {
     context.db.prepare("UPDATE claims SET state = 'released', outcome = 'expired', released_at = ? WHERE id = ? AND state = 'claimed'").run(timestamp, latestClaim.id);
   }
+  // The last claimant's stated cause, if it released with one (ac-9glj).
+  const lastCause = latestClaim.outcome?.startsWith(RELEASED_CAUSE_PREFIX) ? latestClaim.outcome.slice(RELEASED_CAUSE_PREFIX.length) : null;
+  const failureCause = lastCause ? `${CLAIM_ATTEMPTS_EXHAUSTED}:${lastCause}` : CLAIM_ATTEMPTS_EXHAUSTED;
   const failed = context.db
     .prepare("UPDATE deliveries SET state = 'failed', failure_cause = ?, updated_at = ? WHERE id = ? AND state IN ('pending', 'claimed')")
-    .run(CLAIM_ATTEMPTS_EXHAUSTED, timestamp, deliveryId);
+    .run(failureCause, timestamp, deliveryId);
   if (failed.changes !== 1) return false;
   // The cause is on the row (ac-jfv.239); a released marker claim keeps the history, like the sweep's (ac-votvj).
   context.db
@@ -82,7 +86,7 @@ function failExhaustedDelivery(context, { deliveryId, latestClaim, now }) {
   markStagedDeliveryFailedAttention(context.db, { deliveryId, now, logger: context.logger });
   context.logger?.warn({
     event: 'delivery_claim_attempts_exhausted',
-    params: { delivery_id: deliveryId, attempts: latestClaim.attempt_count, max_attempts: MAX_DELIVERY_CLAIM_ATTEMPTS },
+    params: { delivery_id: deliveryId, attempts: latestClaim.attempt_count, max_attempts: MAX_DELIVERY_CLAIM_ATTEMPTS, last_cause: lastCause },
     result: 'delivery_failed',
     status: 'ok',
   });
@@ -126,18 +130,32 @@ function logSelection(context, { tier, selected }) {
 
 const KIND_RANK = { fresh: 0, retry: 1, unsent: 2 };
 
-const CANDIDATES_SQL = `SELECT d.id AS id, d.created_at AS created_at, d.channel_route_id AS channel_route_id,
+// The WHERE holds only the filters present: a `(? IS NULL OR col = ?)` term cannot be sought, so a
+// channel consumer's poll (endpoint_id and channel_route_id given) walked every pending delivery in
+// the database, 22k rows nobody claims (ac-srg29.5). With an endpoint, deliveries_open_endpoint_created reads
+// only that endpoint's open copies, in claim order.
+function candidatesQuery({ appId, endpointId, channelRouteId, now }) {
+  const where = ['e.created_by_app_id = ?', "d.state IN ('pending', 'claimed')"];
+  const params = [now.toISOString(), appId];
+  if (endpointId !== null) {
+    where.push('d.endpoint_id = ?');
+    params.push(endpointId);
+  }
+  if (channelRouteId !== null) {
+    where.push('d.channel_route_id = ?');
+    params.push(channelRouteId);
+  }
+  const sql = `SELECT d.id AS id, d.created_at AS created_at, d.channel_route_id AS channel_route_id,
               m.conversation_id AS conversation_id, m.origin AS origin, json_extract(m.metadata, '$.notice') AS notice
          FROM deliveries d
          JOIN endpoints e ON e.id = d.endpoint_id
          JOIN messages m ON m.id = d.message_id
     LEFT JOIN claims c ON c.resource_type = 'delivery' AND c.resource_id = d.id AND c.state = 'claimed' AND c.lease_expires_at > ?
-        WHERE e.created_by_app_id = ?
-          AND d.state IN ('pending', 'claimed')
-          AND (? IS NULL OR d.endpoint_id = ?)
-          AND (? IS NULL OR d.channel_route_id = ?)
+        WHERE ${where.join(' AND ')}
           AND c.id IS NULL
         ORDER BY d.created_at ASC, d.id ASC`;
+  return { sql, params };
+}
 
 /**
  * Candidates in (created_at, id) order that may be offered now, each with its `kind`. An unsent
@@ -147,9 +165,8 @@ const CANDIDATES_SQL = `SELECT d.id AS id, d.created_at AS created_at, d.channel
  * fail terminally here.
  */
 function offerableCandidates(context, { appId, endpointId, channelRouteId, now }) {
-  const candidates = context.db
-    .prepare(CANDIDATES_SQL)
-    .all(now.toISOString(), appId, endpointId, endpointId, channelRouteId, channelRouteId);
+  const query = candidatesQuery({ appId, endpointId, channelRouteId, now });
+  const candidates = context.db.prepare(query.sql).all(...query.params);
   const latest = latestDeliveryClaims(context.db, candidates.map((candidate) => candidate.id));
   const offered = [];
   for (const candidate of candidates) {
@@ -323,16 +340,15 @@ export const deliveryClaimOp = {
         metadata,
         created_at: delivery.created_at,
       };
-      if (delivery.origin === 'inbound' && typeof delivery.origin_channel_selector === 'string') {
-        message.origin_channel_selector = delivery.origin_channel_selector;
-      }
+      if (delivery.origin === 'inbound' && typeof delivery.origin_channel_selector === 'string') message.origin_channel_selector = delivery.origin_channel_selector;
+      addEffectFields(message, delivery);
       try {
         const senderEndpointId = JSON.parse(delivery.effect_payload ?? '{}')?.declaration?.sender_endpoint_id;
         if (typeof senderEndpointId === 'string') {
           const endpoint = context.db
-            .prepare('SELECT provider_session_id, runtime, authority_reference FROM endpoints WHERE id = ?')
-            .get(senderEndpointId);
+            .prepare('SELECT provider_session_id, runtime, authority_reference, academy_agent_name FROM endpoints WHERE id = ?').get(senderEndpointId);
           message.sender_endpoint_id = senderEndpointId;
+          if (endpoint) message.sender_academy_agent_name = endpoint.academy_agent_name ?? null; // Slack's channel key, never the principal (ac-3c33t)
           if (typeof endpoint?.provider_session_id === 'string') message.sender_session_id = endpoint.provider_session_id;
           if (typeof endpoint?.runtime === 'string') message.sender_runtime = endpoint.runtime;
           // Top-level only: channel adapters read named fields, so it never reaches email or Slack.

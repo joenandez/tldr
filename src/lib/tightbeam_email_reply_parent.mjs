@@ -94,7 +94,10 @@ export async function decideReplyParent(channel, claim) {
   // Wait: a plain release counts an attempt, so Tightbeam backs off (30, 60, 120 s ...): re-claims
   // at ~30, 90, 210 s, then past the wait a fresh root, using at most 4 of the 8 attempts.
   const settle = wait
-    ? await channel.releaseEmailDelivery(key)
+    ? await channel.releaseEmailDelivery({
+        ...key,
+        cause: REPLY_PARENT_MISSING,
+      })
     : await channel.completeEmailDelivery({
         ...key,
         outcome: "failed",
