@@ -6,7 +6,7 @@
   },
   "source": {
     "repository": "joenandez/tldr",
-    "commit": "af7c459b5210b22a7c42a9363209f4ee8fb79c19"
+    "commit": "be61d8ba7e7aed01c47ebbafa5dd07d671938663"
   },
   "files": [
     {
@@ -89,8 +89,8 @@
     {
       "path": ".github/workflows/publish.yml",
       "source": "release/public-repo/publish.yml",
-      "sha256": "7ca79b9c7fd0f4eea8f6ea0c78c9c6bb8b91a44cb208181e39a3bef8fbafb57b",
-      "bytes": 3970,
+      "sha256": "3aaa269e61c3d77d94b59b38d1e72737a03556d9365b7cffd0595281628fdb4b",
+      "bytes": 5505,
       "mode": "644"
     },
     {

@@ -25,6 +25,10 @@ permissions:
   contents: read
   id-token: write
 
+# npm logs OIDC exchange failures only at verbose level; without this, ENEEDAUTH hides the cause.
+env:
+  NPM_CONFIG_LOGLEVEL: verbose
+
 concurrency:
   group: publish
   cancel-in-progress: false
@@ -44,6 +48,12 @@ jobs:
       # this job holds a token that can publish.
       - run: npm install -g npm@11.21.3 && npm --version
       - run: echo "PACKAGE=$(node -p "require('./package.json').name")" >> "$GITHUB_ENV"
+      - name: OIDC request available
+        # Prints only the claims npm matches on; never the token itself.
+        run: |
+          test -n "$ACTIONS_ID_TOKEN_REQUEST_URL" && test -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=npm:registry.npmjs.org" |
+            node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(Buffer.from(JSON.parse(s).value.split(".")[1],"base64url"));for(const k of ["repository","repository_owner","repository_visibility","workflow_ref","job_workflow_ref","ref","event_name","environment"])console.log(k+"="+(c[k]??"(none)"))})'
       - name: Tag matches package.json
         run: |
           version=$(node -p "require('./package.json').version")
@@ -80,6 +90,12 @@ jobs:
           node-version: "24.x"
       - run: npm install -g npm@11.21.3 && npm --version
       - run: echo "PACKAGE=$(node -p "require('./package.json').name")" >> "$GITHUB_ENV"
+      - name: OIDC request available
+        # Prints only the claims npm matches on; never the token itself.
+        run: |
+          test -n "$ACTIONS_ID_TOKEN_REQUEST_URL" && test -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=npm:registry.npmjs.org" |
+            node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const c=JSON.parse(Buffer.from(JSON.parse(s).value.split(".")[1],"base64url"));for(const k of ["repository","repository_owner","repository_visibility","workflow_ref","job_workflow_ref","ref","event_name","environment"])console.log(k+"="+(c[k]??"(none)"))})'
       - name: Point the dist-tag
         env:
           VERSION: ${{ inputs.version }}
