@@ -8,7 +8,7 @@ import {
 import { HANDLERS, reject, wakerFailed } from "./frames.mjs";
 import { clientOf, logLimited, refused } from "./limits.mjs";
 import { clearOldConflict } from "./conflict.mjs";
-import { onHello, refuse, welcomeFrame } from "./hello.mjs";
+import { onHello, refuse, staleCode, welcomeFrame } from "./hello.mjs";
 import { onPong, probeGone } from "./probe.mjs";
 
 const HELLO_DEADLINE_MS = 10_000; // a socket that has not said hello by then is closed
@@ -48,11 +48,12 @@ function onFrame(s, data) {
 function tick(s) {
   const { ctx } = s;
   if (s.dead) return;
+  const stale = s.hostId && staleCode(s);
   if (ctx.clock.now() - s.lastSeen > PONG_TIMEOUT_MS) {
     ctx.log("relay_ping_timeout", { host_id: s.hostId, peer: s.peer });
     s.ws.terminate();
-  } else if (s.hostId && ctx.store.getHost(s.hostId)?.revoked_at) {
-    refuse(s, "revoked", s.hostId);
+  } else if (stale) {
+    refuse(s, stale, s.hostId);
   } else {
     if (clearOldConflict(s))
       s.send(welcomeFrame(ctx, ctx.store.getHost(s.hostId))); // the live socket learns the flag is gone

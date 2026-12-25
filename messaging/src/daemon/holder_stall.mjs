@@ -1,4 +1,4 @@
-// The guarantee behind the death-time decision (ac-4p2j0, holder_death.mjs):
+// The guarantee behind the death-time decision (holder_death.mjs):
 // an open request whose holder stopped moving, with nothing coming to move
 // it, ends with the one notice, whatever path left it there. Two shapes:
 // - open leaf work (attempt/delegation) whose holder stopped: exit evidence
@@ -62,7 +62,7 @@ const STOPPED = `e.state NOT IN ('busy', 'closed') AND (e.state = 'dead' OR e.ow
 // tldr sent this leaf a cut-off or limit note (limit_note.mjs) after the install: activity on the work
 // itself (the note does not touch the obligation row). Seeks the message key
 // index, like notesFor. One EXISTS per key shape: an OR of the two inside one
-// EXISTS seeks app_id alone and reads every message of the app per leaf (ac-srg29.4).
+// EXISTS seeks app_id alone and reads every message of the app per leaf.
 const RETRY_NOTE = (keyMatch) =>
   `EXISTS (SELECT 1 FROM messages m WHERE m.app_id IN (SELECT id FROM applications) AND ${keyMatch} AND m.created_at >= :watermark)`;
 export const RETRIED_SINCE_INSTALL = `(${RETRY_NOTE(`m.idempotency_key IN (${Array.from({ length: MAX_HOLDER_RETRIES }, (_, i) => `'holder-retry:' || o.id || ':${i + 1}'`).join(", ")})`)}
@@ -70,7 +70,7 @@ export const RETRIED_SINCE_INSTALL = `(${RETRY_NOTE(`m.idempotency_key IN (${Arr
        OR ${RETRY_NOTE(`m.idempotency_key >= 'limit-recover:' || o.id || ':' AND m.idempotency_key < 'limit-recover:' || o.id || ';'`)})`;
 export const UNFIRED_WAKE = (node) =>
   `EXISTS (SELECT 1 FROM scheduled_wakes w WHERE w.attempt_id = ${node}.id AND w.fired_at IS NULL AND w.cancelled_at IS NULL)`;
-// ac-3d5.95 x jfv.161: a user's request abandoned on a dead holder is flagged for the brief, never noticed (Joe 2026-11-24).
+// A user's request abandoned on a dead holder is flagged for the brief, never noticed.
 export const ABANDONED_USER_REQUEST = `(a.resolution_reason = 'dead_holder_abandoned' AND EXISTS (
        SELECT 1 FROM message_effects me JOIN messages m ON m.id = me.message_id
         WHERE me.obligation_id = root.id AND me.effect = 'open' AND m.origin = 'inbound'))`;
@@ -88,7 +88,7 @@ const LEAF_SQL = `SELECT o.*, e.process_generation AS endpoint_generation, o.upd
 
 // The cheap terms (status, ages, cursor, watermark, no live attempt) run in `root_stage`, MATERIALIZED, before any of the
 // costly correlated ones: SQLite runs a root-only term at the root loop, ahead of the join to `a`, so with every term in
-// one WHERE the told check ran for each open root (306 live) before the watermark cut them to 7 (ac-srg29.5). `root_stage`
+// one WHERE the told check ran for each open root (306 live) before the watermark cut them to 7. `root_stage`
 // keeps the ids in cursor order; the outer query reads the same rows by key under the same aliases and applies the rest,
 // scanning `root_stage` in that order (SQLite sees the stage's ORDER BY, so the outer needs no sort and LIMIT ends the scan at
 // the page's last row, as the old index walk did). So the rows, their order, the cursor columns and the LIMIT are the

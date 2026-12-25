@@ -1,7 +1,7 @@
 // Read-only views of the files the relay connector writes under <state-root>/relay/
 // (homes.json, leases.json) plus the one file the daemon writes (channels.json).
 // A missing or corrupt file is "no data": every gate then behaves as it did
-// before the relay existed (acad-43 contract). Corruption is logged once per
+// before the relay existed. Corruption is logged once per
 // file and reason, never thrown, never fatal.
 import fs from "node:fs";
 import path from "node:path";

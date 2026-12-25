@@ -1,4 +1,4 @@
-// The notice lanes' consumer (ac-jfv.74.1): claim, and send each claimed notice in its own task.
+// The notice lanes' consumer: claim, and send each claimed notice in its own task.
 // `runOne({ onClaimed, onSettling })` claims one delivery and sends it. It calls `onClaimed()` the
 // moment its claim is in hand, which starts the next claim while this send runs, and `onSettling()`
 // when the post is done and only the settle call (complete or release) is left. So claims chain,
@@ -11,8 +11,8 @@
 // user-route insert moves it, answers included). A tick that ends at its deadline leaves its claims
 // running (`onLate`), so up to 4 may be in flight while the next tick starts its own 2. The Tightbeam lease keeps each delivery to one claimant, so
 // no delivery is posted twice.
-// A task in its settle stage holds no slot: a settle call can run to the lease end (~30 s,
-// ac-jfv.81) and must not hold back a newly due notice.
+// A task in its settle stage holds no slot: a settle call can run to the lease end (~30 s)
+// and must not hold back a newly due notice.
 // A failed or released send does not end the claiming: an earlier failure never holds a newer
 // notice (review r5 #1).
 // The claiming pauses when the last claim in flight ends with no claim in hand (nothing due, a

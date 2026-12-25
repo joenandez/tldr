@@ -136,14 +136,14 @@ export function buildOpTable() {
   // The caller-scoped session read: Helm gets session facts here, through
   // the CLI, instead of from its own session hooks.
   registerOp(table, endpointListOp);
-  // tldr-27: what a few listed sessions are working on, read beside endpoint.list.
+  // What a few listed sessions are working on, read beside endpoint.list.
   registerOp(table, endpointHeldWorkOp);
   // The participant-gated thread read: a validated session sees the threads
   // it (and the sessions it replaced) belongs to, never another session's.
   registerOp(table, threadListOp);
   // One thread's ordered history, gated the same way and read-only.
   registerOp(table, threadHistoryOp);
-  // Whether another session holds work under the same parent work as the caller (acad-48 T2).
+  // Whether another session holds work under the same parent work as the caller.
   registerOp(table, workSiblingCheckOp);
   registerOp(table, channelRouteRegisterOp);
   registerOp(table, channelRouteListOp);

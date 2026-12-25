@@ -14,7 +14,7 @@ export const daemonStderrPath = (home) =>
   join(home, "logs", "daemon.stderr.log");
 
 // Unset ProcessType means launchd throttles CPU and I/O; Interactive is the only
-// unthrottled value (ac-jfv.121).
+// unthrottled value.
 export function renderTldrAgentProductionPlist({
   schedulerScriptPath,
   home,

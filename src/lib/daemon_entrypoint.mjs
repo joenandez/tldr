@@ -75,7 +75,7 @@ async function assertDaemonStartAllowed() {
 }
 
 function failDesiredStateBlocked(command, err, scope, pretty) {
-  // tldr-9: launchd sends stdout to /dev/null; stderr reaches daemon.stderr.log.
+  // Launchd sends stdout to /dev/null; stderr reaches daemon.stderr.log.
   process.stderr.write(
     `${JSON.stringify({
       ts: new Date().toISOString(),
@@ -109,7 +109,7 @@ export async function runDaemonCommand({
   } = {},
 } = {}) {
   // Whoever started this daemon (a launchd plist's short PATH, `helm-tasks daemon run` from any
-  // shell, an install on a trimmed PATH), the runs it spawns get the daemon PATH (ac-wp3la, ac-z7drh).
+  // shell, an install on a trimmed PATH), the runs it spawns get the daemon PATH.
   process.env.PATH = daemonPath();
   try {
     await assertStartAllowed();

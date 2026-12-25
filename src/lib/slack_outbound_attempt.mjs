@@ -4,7 +4,6 @@ import { PROCESSED_EVENT_LIMIT, readOne, write } from "./slack_channel_map.mjs";
 // earlier try may already be in Slack, and where. `targets` lists every place a try posted or
 // may have posted: { channelId, threadTs (or null), note? }. A retry looks in each of them for
 // its post before it sends, and a resume splits the text the first try split, note and all
-// (ac-jfv.59).
 function ensure(db) {
   db.exec(
     "CREATE TABLE IF NOT EXISTS outbound_attempt (seq INTEGER PRIMARY KEY AUTOINCREMENT, delivery_id TEXT NOT NULL UNIQUE, started_at REAL NOT NULL)",

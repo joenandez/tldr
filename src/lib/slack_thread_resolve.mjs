@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import { lookupThreadRoot } from "./slack_channel_map.mjs";
 import { tldrAgentHomeFor } from "./store.mjs";
 
-// tldr-13: one markdown body goes to every channel, and its thread links are Slack
+// One markdown body goes to every channel, and its thread links are Slack
 // permalinks. A client that is not Slack (Subspace) asks which Tightbeam conversation
 // each Slack thread carries, so it can link to its own view of that conversation.
 // Read-only; an unknown or unparsable link answers null, so the client keeps the Slack link.

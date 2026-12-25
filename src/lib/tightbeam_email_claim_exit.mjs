@@ -1,4 +1,4 @@
-// ac-9glj: every way a held email claim leaves without a delivered outcome. Each hands the claim
+// Every way a held email claim leaves without a delivered outcome. Each hands the claim
 // back (or fails it) with a cause the sender can read, and logs exactly one line, so no claim ends
 // by a silent lease expiry. `exit` is { channel, claim, startedAt }.
 

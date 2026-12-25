@@ -1,8 +1,8 @@
 // The relay connector: one process per state root. Carries Tightbeam mail between the local daemon
 // (as the agent app, client API only) and the relay (WebSocket, Ed25519 hello). Run directly:
 //   node src/lib/relay_connector.mjs        (TIGHTBEAM_STATE_ROOT, else the daemon's default root)
-// Exit codes: 78 (EX_CONFIG) only for relay_app_changed (at once) and duplicate_host (after 60 s of it
-// persisting), which a restart cannot fix (systemd RestartPreventExitStatus=78); any other fatal error exits 1.
+// Exit codes: 78 (EX_CONFIG) only for relay_app_changed (at once), key_rotated (at once) and duplicate_host
+// (after 60 s of it persisting), which a restart cannot fix (systemd RestartPreventExitStatus=78); any other fatal error exits 1.
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 
@@ -28,7 +28,7 @@ import {
 } from "./relay_connector_session.mjs";
 
 export { EX_CONFIG };
-// idleCheckpoint: { idleMs, tickMs } overrides the idle WAL checkpoint timing in tests (acad-104).
+// idleCheckpoint: { idleMs, tickMs } overrides the idle WAL checkpoint timing in tests.
 const DEFAULTS = {
   tickMs: 2_000,
   sweepMs: 30_000,
@@ -45,8 +45,10 @@ const DEFAULTS = {
   reconnectMs: [1_000, 30_000],
   duplicateGraceMs: 60_000,
   duplicateBackoffMs: [5_000, 20_000],
+  tokenPollMs: 10_000, // A refused or missing relay token file is re-read this often (recovery < 30 s)
+  tokenRetrySameMs: 300_000, // ...and the same refused bytes are tried again after this long
   daemonRetryMs: 2_000,
-  homeClaimMs: 30_000, // acad-43: agent homes are claimed this often, and when agents.json changes
+  homeClaimMs: 30_000, // agent homes are claimed this often, and when agents.json changes
   leaseRenewMs: 10_000, // channel leases (TTL 30 s) are renewed this often
 };
 

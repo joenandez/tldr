@@ -89,7 +89,7 @@ function appendLedger(paths, row) {
 }
 
 // The notice keys the hook can still read: their shown rows must outlive compaction,
-// or the notice is shown again (ac-jfv.255). Bounded by the notice file's cap.
+// or the notice is shown again. Bounded by the notice file's cap.
 function liveNoticeKeys(paths) {
   if (!paths.notices) return new Set();
   try {
@@ -106,7 +106,7 @@ function liveNoticeKeys(paths) {
 // Compaction drops a shown row only once its line has left the tail, and a trimmed line never
 // returns: a claimed notice still in the tail after its claim cannot have lost its shown row
 // before it. A claim whose line is gone may be a notice shown, trimmed and compacted away while
-// its reader paused (ac-jfv.255): release it, unconsumed; the drain owns lines outside the tail.
+// its reader paused: release it, unconsumed; the drain owns lines outside the tail.
 // An unreadable tail releases every claim for a later boundary.
 export function keepClaimsInTail(paths, claimed) {
   if (claimed.length === 0) return claimed;

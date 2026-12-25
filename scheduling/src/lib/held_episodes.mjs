@@ -1,5 +1,5 @@
 // Notice episodes (AC-8): one canned notice per provider:reason episode. An episode outlives its holds until the
-// limit is really gone (held_episode_rules.mjs, ac-jfv.330).
+// limit is really gone (held_episode_rules.mjs).
 import { readHeldNotices, writeHeldNotices } from "./held_notice.mjs";
 import { groupHolds, settleIdle, trackHeld } from "./held_episode_rules.mjs";
 

@@ -6,7 +6,7 @@ export const LABEL_RE = /^(?!hst_)[a-z0-9][a-z0-9-]{0,62}$/; // same as relay_wi
 const TOKEN_TTL_MS = 3600_000;
 const sha256 = (s) => createHash("sha256").update(s).digest("hex");
 
-function checkPublicKey(b64) {
+export function checkPublicKey(b64) {
   try {
     const key = createPublicKey({
       key: Buffer.from(b64, "base64"),
@@ -26,7 +26,7 @@ function checkToken(row, nowIso) {
   if (row.expires_at <= nowIso) throw new RelayError("token_expired");
 }
 
-// acad-110: a re-enroll token names the host it replaces; only a live host can be replaced. retire(by)
+// A re-enroll token names the host it replaces; only a live host can be replaced. retire(by)
 // retires it (in the caller's transaction) and returns the senders to nudge.
 function replacement(getHost, retireIn, id) {
   if (!id) return { id: null, retire: () => [] };

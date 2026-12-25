@@ -5,8 +5,8 @@ import { markExactDeliveryRead } from "./message_read.mjs";
 import { earlierAdmittedExistsSql } from "./delivery_admission.mjs";
 import { receiveOrderBy } from "./message_shared.mjs";
 
-// Any live session receives any delivery addressed to it (Joe, 2026-10-25;
-// ac-jfv.26/.27). Launch kind, admission windows, and claimed resume requests
+// Any live session receives any delivery addressed to it.
+// Launch kind, admission windows, and claimed resume requests
 // only decide how tldr shows a message; receipt needs the asker to be the
 // endpoint's current process. The other receipt paths keep their bookkeeping
 // when they match; this one reads only unread deliveries, oldest first.

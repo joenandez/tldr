@@ -12,7 +12,7 @@ import { resolveStateRoot } from "../../messaging/src/protocol/state_root_locati
 import { ensureLinger, lingerEnabled } from "./wsl_setup.mjs";
 
 // The Tightbeam and relay connector systemd units, and linger, in `tldr-agents setup|status` on
-// Linux (acad-35). Everything goes through the injected `run`.
+// Linux. Everything goes through the injected `run`.
 
 // stderr: stdout carries the JSON result.
 const warn = (event, fields) =>

@@ -291,7 +291,7 @@ export async function runTldrAgentDaemonLoop({
     slackListener,
     runSlackTick,
     runPhase,
-    // Not the shared limit: it would cut off a post Slack already holds (ac-jfv.59).
+    // Not the shared limit: it would cut off a post Slack already holds.
     phaseTimeoutMs: slackOutboundPhaseTimeoutMs,
     postTimeoutMs: slackPostTimeoutMs,
     sleepInterval,
@@ -301,7 +301,6 @@ export async function runTldrAgentDaemonLoop({
   });
   // Notices (tier 0) and answers (tier 1) get their own lanes, Slack and email: a normal delivery
   // stuck in claim, complete or a long send cannot hold them, nor can one tier hold another
-  // (ac-jfv.74.1).
   const { slackAnswerLane, slackNoticeLane, emailAnswerLane, emailNoticeLane } =
     createTierLanes({
       home,
@@ -323,8 +322,8 @@ export async function runTldrAgentDaemonLoop({
       fallbackMs: urgentFallbackMs,
       watermarkPath,
     });
-  // Inbound is its own lane and phase so a slow or aborted send cannot starve it (ac-jfv.74).
-  // It wakes on an inbox append, with the cadence as its fallback (ac-jfv.228).
+  // Inbound is its own lane and phase so a slow or aborted send cannot starve it.
+  // It wakes on an inbox append, with the cadence as its fallback.
   const slackInboundLane = createSlackInboundWakeLane({
     home,
     once,

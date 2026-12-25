@@ -32,7 +32,7 @@ payload_field() {
   fi
 }
 
-# ac-jfv.254.2: each process costs 0.1-0.6 s on a loaded host, so the two ids
+# Each process costs 0.1-0.6 s on a loaded host, so the two ids
 # every call needs are read without one when the payload has Claude Code's
 # shape: session_id is the first key, tool_use_id the last (PreToolUse) or
 # just before a numeric duration_ms (PostToolUse). A value anchored there is a
@@ -104,8 +104,8 @@ physical_dir() {
 
 # True when $1 is the absolute path of the front door in the same package
 # as the CLI this hook runs, once symlinks are followed (so the ~/.local/bin
-# link a local install keeps on the current snapshot passes), or of a sibling
-# snapshot of the same local release (ac-jfv.254). The front door sets
+# link a local install keeps on the current snapshot passes), or of any
+# snapshot a local install made. The front door sets
 # TIGHTBEAM_CLI to <package root>/libexec/tightbeam, whose front door is
 # <package root>/bin/; a package from before the launchers moved (or a test
 # binding) keeps its CLI beside the front door. No other binary of the same
@@ -146,19 +146,21 @@ is_own_front_door() {
     [ "${c_libexec}" = "$(physical_dir "${own_bin%/bin}/libexec")" ]
     return
   fi
-  # ac-jfv.254: a notice printed before the last local install names the
-  # snapshot it replaced: a sibling under the same snapshots/ dir, not a
-  # staging dir (.<digest>.<pid>.tmp), whose front door is byte-identical.
-  # shortcut: the sibling's libexec tree is trusted as an install's; the gate
+  # Any other local install's front door passes too: a session can run guards
+  # of two installs, and a notice can name an older one. It must resolve into the
+  # snapshots/ dir this package or the agent home installs to, not a staging dir
+  # (.<digest>.<pid>.tmp). Front doors differ between releases, so not by content.
+  # shortcut: whatever sits in that dir is trusted as an install's; the gate
   # is an ordering nudge, not a sandbox against the same user.
-  own_pkg=${own_bin%/bin}
   c_pkg=${c_bin%/bin}
-  [ "${own_pkg}/bin" = "${own_bin}" ] && [ "${c_pkg}/bin" = "${c_bin}" ] || return 1
-  [ "${c_libexec}" = "${c_pkg}/libexec" ] || return 1
-  case "${own_pkg%/*}" in */snapshots) ;; *) return 1 ;; esac
+  [ "${c_pkg}/bin" = "${c_bin}" ] && [ "${c_libexec}" = "${c_pkg}/libexec" ] &&
+    [ -x "${c_libexec}/tightbeam" ] || return 1
   case "${c_pkg##*/}" in .*) return 1 ;; esac
-  [ "${own_pkg%/*}" = "${c_pkg%/*}" ] && [ -x "${c_libexec}/tightbeam" ] &&
-    /usr/bin/cmp -s "${candidate}" "${own_bin}/${_TIGHTBEAM_FRONT_DOOR}"
+  c_home=${c_pkg%/*}
+  [ -n "${c_home}" ] || return 1
+  own_pkg=${own_bin%/bin}
+  case "${own_pkg%/*}" in */snapshots) [ "${own_pkg%/*}" != "${c_home}" ] || return 0 ;; esac
+  [ "${c_home}" = "$(physical_dir "${TLDR_AGENT_HOME:-${HOME}/.tldr-agents/agent}/local-release/snapshots")" ]
 }
 
 # A leading own front-door path (bare, '...' or "...", as is_own_front_door
@@ -182,7 +184,7 @@ own_front_door_prefix() {
   command=${_TIGHTBEAM_FRONT_DOOR}${command#"${of_form}"}
 }
 
-# ac-jfv.254: `perl -e 'alarm N; exec @ARGV' [--] <command>`, this host's
+# `perl -e 'alarm N; exec @ARGV' [--] <command>`, this host's
 # stand-in for timeout(1), comes off the front of `command` (N digits only);
 # the command it runs is then checked like any other. Anything else is kept.
 strip_alarm_wrapper() {
@@ -209,14 +211,21 @@ strip_alarm_wrapper() {
 #                                    mentions --to is refused, accepted)
 #   agent accept ...                 free text as above (does not answer)
 #   ack <id> --endpoint <e> --generation <n>              exact (low-level ack)
-#   agent receive|inbox ...          prefix match, no free text
+#   agent receive|inbox|status|show|sessions|threads|thread ...   read-only:
+#                                    prefix match, no free text
 #   read <x> --principal <p>         exact
 #   recovery retry|switch ...        exact
 # Every other command (send, delegate --to, request, wait, drafts, setup, ...)
 # is refused until the reply, bounded by the CLI's 3 refusals and 5 minutes.
 # Allowed commands may be chained (`;`, `&&`, newline), after an optional alias
-# of the own front door: see safe_ack_remediation (ac-jfv.230). Each may start
-# with `perl -e 'alarm N; exec @ARGV' [--] ` (strip_alarm_wrapper, ac-jfv.254).
+# of the own front door: see safe_ack_remediation. Once a piece
+# answers with its text (any verb above but accept, with --body, --body-file
+# or --reason), the rest of the chain is not checked: the reply runs first, so
+# other work may follow it in the same call, unless an `&&` came
+# before it. Accepted: an answer that fails or names other work still unlocks
+# that one call; the message stays armed, so the next call is gated again.
+# Each piece may start
+# with `perl -e 'alarm N; exec @ARGV' [--] ` (strip_alarm_wrapper).
 # An allowed command may end with ONE output-filter suffix, outside any quote,
 # stripped before every check below (which then run on the remainder):
 #   [ 2>&1 ] [ | head|tail -N | head|tail -n N | sed -n 'A,Bp' | sed -n "A,Bp"
@@ -239,7 +248,8 @@ strip_alarm_wrapper() {
 body_ok() {
   rest=$1
   while :; do
-    pre=${rest%%[\'\"\\;\&\|\<\>\$\`"${_NEWLINE}"]*}
+    # An unquoted ( ) runs code in zsh (=(...), glob qualifiers); # starts a comment.
+    pre=${rest%%[\'\"\\;\&\|\<\>\$\`\(\)\#"${_NEWLINE}"]*}
     [ "${pre}" = "${rest}" ] && return 0
     rest=${rest#"${pre}"}
     case "${rest}" in
@@ -389,8 +399,9 @@ next_segment() {
   done
 }
 
-# A chain of allow-listed commands is allowed (ac-jfv.230): every piece
-# between `;`, `&&` or newlines must pass safe_one_command. The first piece may
+# A chain of allow-listed commands is allowed: every piece
+# between `;`, `&&` or newlines, up to and including the first answer, must
+# pass safe_one_command (after it, anything). The first piece may
 # instead be NAME=<own front door> (any form own_front_door_prefix admits);
 # later pieces may then start with $NAME, ${NAME}, "$NAME" or "${NAME}".
 # Agents alias the long snapshot path this way (T, B, S: 1,129 of 1,135 uses).
@@ -401,7 +412,7 @@ next_segment() {
 # shortcut: assumes the agent's shell has default IFS and no attributes on
 # NAME (e.g. zsh `typeset -l T`); agent tool shells start fresh, so only a
 # session that set them itself is affected. Upgrade if a runtime keeps one.
-# tldr-41: the wake names only ack and result and points to --help or the tldr
+# The wake names only ack and result and points to --help or the tldr
 # messaging skill for every other verb, so opening the skill passes too: this
 # package's own SKILL.md (or a sibling snapshot's), a regular file reached with
 # no link, by the Skill tool, a read tool, or `cat` / `head -n N` /
@@ -456,6 +467,7 @@ safe_ack_remediation() {
   chain_rest=$(payload_field "${payload}" tool_input.command)
   [ "${tool_name}" = "Bash" ] || return 1
   alias_name=
+  and_before=
   next_segment || return 1
   a_name=${segment%%=*}
   case "${a_name}" in
@@ -486,8 +498,13 @@ safe_ack_remediation() {
       done
     fi
     sk_command=${command}
+    answered=
     safe_one_command || { command=${sk_command}; safe_skill_read; } || return 1
+    # The reply runs first, so any shell after it may follow in the same call;
+    # not after an `&&` (a failed piece before it skips the reply, the rest still runs).
+    [ -z "${answered}" ] || [ -n "${and_before}" ] || return 0
     [ -n "${chain_more}" ] || return 0
+    [ "${n_sep}" != 2 ] || and_before=1
     next_segment || return 1
   done
 }
@@ -511,7 +528,7 @@ safe_one_command() {
   done
   # Before the body: no expansion, escape or separator, even inside quotes;
   # balanced quotes around values (--message "msg_1") are removed.
-  case "${words}" in *[\;\|\&\<\>\`\\\$\(\)]*|*"${_NEWLINE}"*) return 1 ;; esac
+  case "${words}" in *[\;\|\&\<\>\`\\\$\(\)\#]*|*"${_NEWLINE}"*) return 1 ;; esac
   strip_quotes "${words}" || return 1
   set -f
   set -- ${stripped}
@@ -522,7 +539,7 @@ safe_one_command() {
     set -- tightbeam "$@"
   fi
   [ "$1" = tightbeam ] || return 1
-  # tldr-41: usage only, never an action: `--help`, `agent --help`, `agent <verb> --help`,
+  # Usage only, never an action: `--help`, `agent --help`, `agent <verb> --help`,
   # checked before any verb's own rule (so `agent delegate --help` passes too).
   if [ "${words}" = "${command}" ]; then
     case "$#:$2:$3:${4:-}" in
@@ -532,7 +549,10 @@ safe_one_command() {
   fi
   case "$2:$3" in
     agent:reply|agent:ack|agent:ask|agent:update|agent:park|agent:complete|agent:cancel|agent:decline|agent:accept)
-      body_ok "${command#"${words}"}"; return ;;
+      body_ok "${command#"${words}"}" || return 1
+      # An answer with its text (not accept) lets the rest of its chain run.
+      [ "$3" = accept ] || [ "${words}" = "${command}" ] || answered=1
+      return 0 ;;
     agent:delegate)
       # Flags may follow the body, so the whole command is searched, body text
       # included, after quote removal (so --t''o counts as --to): any --to
@@ -555,7 +575,7 @@ safe_one_command() {
   # The commands below take no free text: any here would be unchecked.
   [ "${words}" = "${command}" ] || return 1
   case "$2:$3:$#" in
-    agent:receive:*|agent:inbox:*) return 0 ;;
+    agent:receive:*|agent:inbox:*|agent:status:*|agent:show:*|agent:sessions:*|agent:threads:*|agent:thread:*) return 0 ;;
     ack:*:7) [ -n "$3" ] && [ "$4" = "--endpoint" ] && [ -n "$5" ] && [ "$6" = "--generation" ] && [ -n "$7" ] && return 0 ;;
     read:*:5) [ -n "$3" ] && [ "$4" = "--principal" ] && [ -n "$5" ] && return 0 ;;
     recovery:retry:13|recovery:switch:13)

@@ -1,4 +1,4 @@
-// Restore floor (acad-54): `tldr-relay restored --db <path>` runs once after a restore, before `serve`.
+// Restore floor: `tldr-relay restored --db <path>` runs once after a restore, before `serve`.
 // A restored backup may have lost the newest rows, including epoch and seq allocations; the floor keeps
 // every NEW epoch/seq above anything issued before the loss. Existing rows are never bumped.
 // relay_meta is created here (additive); epochFloor reads 0 on a relay that was never restored.
@@ -15,7 +15,7 @@ const hasTable = (db, name) =>
     .get(name) !== undefined;
 const num = (v) => Number(v ?? 0);
 
-// The value store.epochFloor() returns (acad-43's epochsApi calls this).
+// The value store.epochFloor() returns (the epochsApi calls this).
 export function readEpochFloor(db) {
   if (!hasTable(db, "relay_meta")) return 0;
   return num(
@@ -24,7 +24,7 @@ export function readEpochFloor(db) {
   );
 }
 
-// agent_homes / channel_leases come from acad-43; absent tables are skipped.
+// agent_homes and channel_leases may not exist yet; absent tables are skipped.
 const maxEpochPlusOne = (db, table) =>
   hasTable(db, table)
     ? num(db.prepare(`SELECT MAX(epoch) AS m FROM ${table}`).get().m) + 1

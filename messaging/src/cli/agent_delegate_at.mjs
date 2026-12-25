@@ -3,13 +3,13 @@
 // reply's update goes: the user's origin channel, or the thread for an agent
 // requester. While the user ack is still pending the update is the ack.
 
-import { ackPending } from "./agent_reply_flow.mjs";
 import {
   AgentCommandError,
   runWorkCommand,
   workChain,
 } from "./agent_commands.mjs";
 import { quietLabel } from "./agent_budget.mjs";
+import { owesUserAck } from "./agent_reply_child_work.mjs";
 import { parseWaitTimeout } from "./agent_wait.mjs";
 import { recordAckGateReplied } from "./agent_wait_notice.mjs";
 
@@ -39,7 +39,7 @@ export function parseWakeAt(value, now = Date.now()) {
 
 export async function delegateAt({ client, session, runOnce }, command) {
   const chain = await workChain(client, command.workId);
-  const acking = ackPending(chain);
+  const acking = owesUserAck(chain, session, command.workId);
   if (acking && command.verb === "park" && command.bodyDefaulted)
     throw new AgentCommandError(
       "usage_error",
@@ -57,7 +57,7 @@ export async function delegateAt({ client, session, runOnce }, command) {
       conversationId: chain.conversation_id,
       received: command.ackGateReceived,
     });
-  // A user requester's channel delivery replaces this label (deliveryConfirmation); after the ack a park is silent (ac-9akau).
+  // A user requester's channel delivery replaces this label (deliveryConfirmation); after the ack a park is silent.
   return quietLabel(command, chain, {
     ...parked,
     wake_at: command.wakeAt,

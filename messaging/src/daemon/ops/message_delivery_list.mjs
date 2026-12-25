@@ -6,7 +6,7 @@ import { TightbeamError } from '../../protocol/envelope.mjs';
 import { replacementDeliveryFor } from './message_shared.mjs';
 import { SKIPPED_CLAIM_PREFIX } from './delivery_complete.mjs';
 
-// A failed copy's cause is on its row (deliveries.failure_cause, ac-jfv.239). A copy skipped by
+// A failed copy's cause is on its row (deliveries.failure_cause). A copy skipped by
 // policy (delivery.complete reason) names its reason. Any other failed copy names its cause as
 // `failure_cause`, never `reason`: the CLI reads a failed copy with a reason as skipped, and this
 // one failed. A copy failed before the schema-32 backfill had a cause carries `legacy:<outcome>`.

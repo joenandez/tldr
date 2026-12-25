@@ -1,4 +1,4 @@
-// The daemon's check that its own listener still answers (acad-102). A process can outlive its
+// The daemon's check that its own listener still answers. A process can outlive its
 // listener: on a Boat sandbox restored from a snapshot the home directory is a lazy FUSE mount for
 // the first seconds, a daemon that binds then listens on an inode of that mount, and the handover to
 // the real disk (~18 s later) leaves the process alive, `ss` still listing it on the path, and every
@@ -7,7 +7,7 @@
 //
 // The only check is a connect to our own socket path, the way a client reaches us. A failed connect
 // is not enough to exit on: a daemon starved of CPU also refuses (macOS answers a full accept queue
-// with ECONNREFUSED, ac-uzvtr), and a restart under load makes load worse. So a refusal counts only
+// with ECONNREFUSED), and a restart under load makes load worse. So a refusal counts only
 // when the event loop was healthy for the whole window since the previous probe, and only
 // `deadAfter` such refusals in a row. Event-loop delay is the separator: a dead listener leaves the
 // loop idle, a starved daemon cannot run its own timers on time. Three readings, the worst counts:

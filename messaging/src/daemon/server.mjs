@@ -182,19 +182,23 @@ function handleConnection(socket, deps) {
 
 export function createServer({ opTable, context, logger = silentLogger }) {
   const connections = new Set();
-  const server = net.createServer((socket) => {
-    connections.add(socket);
-    socket.on('close', () => connections.delete(socket));
-    handleConnection(socket, { opTable, context, logger });
-  });
-
-  server.on('error', (err) => {
-    logger.error({ event: 'server_error', message: err.message, code: err.code });
-  });
+  // One net.Server per bound path (the legacy socket and the runtime one), one handler.
+  const servers = [];
+  const newServer = () => {
+    const server = net.createServer((socket) => {
+      connections.add(socket);
+      socket.on('close', () => connections.delete(socket));
+      handleConnection(socket, { opTable, context, logger });
+    });
+    server.on('error', (err) => {
+      logger.error({ event: 'server_error', message: err.message, code: err.code });
+    });
+    return server;
+  };
 
   return {
-    server,
     listen(socketPath) {
+      const server = newServer();
       return new Promise((resolve, reject) => {
         const bind = () => {
           try {
@@ -212,13 +216,13 @@ export function createServer({ opTable, context, logger = silentLogger }) {
           const onListening = () => {
             server.removeListener('error', onError);
             fs.chmodSync(socketPath, 0o600);
+            servers.push(server);
             resolve();
           };
           server.once('error', onError);
           server.once('listening', onListening);
           server.listen({ path: socketPath });
         };
-
         // F7: an existing socket file at this path might be a stale leftover
         // from a crashed daemon (safe to unlink), or it might belong to a
         // live daemon actively serving this state root (must never be
@@ -247,7 +251,9 @@ export function createServer({ opTable, context, logger = silentLogger }) {
     close() {
       return new Promise((resolve) => {
         for (const socket of connections) socket.destroy();
-        server.close(() => resolve());
+        let open = servers.length;
+        if (open === 0) resolve();
+        for (const server of servers) server.close(() => (open -= 1) === 0 && resolve());
       });
     },
   };

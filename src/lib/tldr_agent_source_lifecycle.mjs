@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { logLaunchd as logLifecycle } from "../../scheduling/src/lib/launchd_bootout.mjs";
 import { requestAegisStatusSafe } from "./aegis_client.mjs";
 import {
   captureActiveRuntimePointer,
@@ -35,6 +36,7 @@ import {
 } from "./tldr_agent_presplit_evidence.mjs";
 import { createProductStateRemoval } from "./tldr_agent_product_removal.mjs";
 import {
+  startActivation,
   retryHelmActiveRunsRefusal,
   waitForHelmLaunchdServices,
 } from "./tldr_agent_helm_service_wait.mjs";
@@ -62,17 +64,13 @@ const ACTIVATABLE_AEGIS_STATES = new Set([
   "unconfigured",
 ]);
 
-function logLifecycle(level, event, params) {
-  const ts = new Date().toISOString();
-  process.stderr.write(`${JSON.stringify({ ts, level, event, params })}\n`);
-}
 export function requiresFreshPollForAegisStatus(status, override = null) {
   if (!ACTIVATABLE_AEGIS_STATES.has(status)) {
     throw new Error(
       `tldr; Aegis state ${JSON.stringify(status)} blocks source activation`,
     );
   }
-  // tldr-9: a stale channel poll is degraded health, never a failed start.
+  // A stale channel poll is degraded health, never a failed start.
   return override === true;
 }
 export function createTldrAgentSourceInstallLifecycle({
@@ -211,7 +209,7 @@ export function createTldrAgentSourceInstallLifecycle({
       ...evidence,
     });
   };
-  let helmServiceUpdateRefused = false;
+  let activation = startActivation(now);
   const runHelmLifecycleCommand = (args) => {
     const schedulingRoot = join(SOURCE_ROOT, "scheduling");
     const result = commandRunner(
@@ -279,7 +277,7 @@ export function createTldrAgentSourceInstallLifecycle({
       try {
         aegisStatus = await readAegisStatus();
       } catch (error) {
-        // tldr-9: an unreachable broker is a degraded channel, not a failed
+        // An unreachable broker is a degraded channel, not a failed
         // start. A reachable broker in a blocking state still fails it below.
         logLifecycle("warn", "aegis_status_unavailable", {
           code: error?.code ?? null,
@@ -296,13 +294,14 @@ export function createTldrAgentSourceInstallLifecycle({
         home,
         port: TLDR_AGENT_STATUS_PORT,
         requirePollFresh,
+        timeoutMs: activation.settleLeftMs(),
         expectedRuntimeIdentity: {
           ...tldrAgentSourceIdentity(),
           schema_version: readTldrAgentRuntimeSchemaVersion(home),
         },
       });
       if (health?.ready !== true) return health;
-      if (helmServiceUpdateRefused) {
+      if (activation.helmRefused) {
         const error = new Error(
           "tldr; Helm service update was already refused during this activation",
         );
@@ -310,16 +309,17 @@ export function createTldrAgentSourceInstallLifecycle({
         throw error;
       }
       try {
-        await runHelmServiceUpdate();
+        await activation.offTheClock(runHelmServiceUpdate);
         await waitForHelmLaunchdServices({
           commandRunner,
           nodePath,
           now,
           sleep,
           log: logLifecycle,
+          timeoutMs: activation.settleLeftMs(),
         });
       } catch (error) {
-        helmServiceUpdateRefused = true;
+        activation.helmRefused = true;
         if (!error.code) error.code = "helm_service_update_failed";
         throw error;
       }
@@ -337,7 +337,7 @@ export function createTldrAgentSourceInstallLifecycle({
     reconcileReplacementEvidence,
     async install(...args) {
       assertRootsCreatable("install");
-      helmServiceUpdateRefused = false;
+      activation = startActivation(now);
       const result = await lifecycle.install(...args);
       if (result?.ok === true) {
         publishActiveRuntimePointer(activeRuntimePath, SOURCE_ROOT);
@@ -346,7 +346,7 @@ export function createTldrAgentSourceInstallLifecycle({
     },
     async prepareUpdate(...args) {
       assertRootsCreatable("prepare_update");
-      helmServiceUpdateRefused = false;
+      activation = startActivation(now);
       return lifecycle.prepareUpdate(...args);
     },
     async uninstall(...args) {

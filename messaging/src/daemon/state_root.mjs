@@ -6,6 +6,7 @@ import path from 'node:path';
 
 import { defaultReaders, lockHolderLive, lockIdentity } from '../protocol/daemon_identity.mjs';
 import { ABANDONED_LOCK_GRACE_MS, lockHeldError, linkLock, replaceIfUnchanged, sameLock, sleepSync, snapshotLock } from './lock_file.mjs';
+import { runtimeSocketPath } from '../protocol/daemon_socket_path.mjs';
 import { assertStateRootCreatable, resolveStateRoot as resolveConfiguredStateRoot } from '../protocol/state_root_location.mjs';
 
 // TIGHTBEAM_STATE_ROOT, else ~/.tldr-agents/tightbeam (Phase E). The daemon's
@@ -19,6 +20,8 @@ export function statePaths(root) {
     root,
     db: path.join(root, 'tightbeam.db'),
     socket: path.join(root, 'tightbeam.sock'),
+    // The tmpfs socket clients prefer (null off Linux or without /run/user/<uid>).
+    runtimeSocket: runtimeSocketPath(root),
     lock: path.join(root, 'daemon.lock'),
     adminDir: path.join(root, 'admin'),
     adminNonce: path.join(root, 'admin', 'bootstrap.nonce'),

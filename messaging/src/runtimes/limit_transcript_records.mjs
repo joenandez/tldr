@@ -1,4 +1,4 @@
-// Did a provider usage limit cut this session off mid-turn? (tldr-7, `recovery limit-ended`)
+// Did a provider usage limit cut this session off mid-turn? (`recovery limit-ended`)
 //
 // The provider's own transcript says so: the session's last turn record is the limit stop, with nothing
 // from the user or the model after it. Only the transcript tail is read (never the whole file), and the

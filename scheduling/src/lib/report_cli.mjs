@@ -6,6 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { runtimeFieldsOfRun } from "./agent_run_session.mjs";
 import { fail, output } from "./json_io.mjs";
 import { withFileMutex } from "./substrate/file_mutex.mjs";
 
@@ -183,6 +184,8 @@ export function runReportCommand({
       status,
       summary,
       session_id: sessionId,
+      // The provider and runtime Helm bound to the run this report is for (null before the field).
+      ...runtimeFieldsOfRun({ jobId, runId }),
       resume_command: resumeCommand,
       origin_thread_id: existingOriginThreadId || originThread.value,
       completion_message_id:

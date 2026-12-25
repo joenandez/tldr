@@ -66,7 +66,7 @@ export function hostsList(opts) {
 export function hostsRevoke(opts, ref) {
   const store = openStore(need(opts, "db"));
   const h = hostOrThrow(store, ref);
-  // acad-110: queued mail fails back to its senders (they see it on their next pull).
+  // Queued mail fails back to its senders (they see it on their next pull).
   const senders = store.retire(h.host_id, { code: "host_revoked" });
   out({
     event: "host_revoked",

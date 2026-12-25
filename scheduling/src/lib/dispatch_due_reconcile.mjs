@@ -204,14 +204,14 @@ export function runDueProjectionReconcile({
 function _reconcileScope(scope, home, storePath, repairClasses) {
   const scopeId = scope.scope_id;
 
-  // Read the truth (jobs.json). No projection write should block on this.
-  const jobs = loadJobsReadOnly(scope);
-
   const result = withRuntimeStoreTransactionRetry(
     { home, path: storePath },
     { context: { stage: "dispatch_due_reconcile_scope", scope_id: scopeId } },
     (db) => {
       const now = NOW_ISO();
+      // Read the truth under the write lock: dispatch saves jobs.json before its
+      // projection row, so an earlier read could put an old next_run_at back.
+      const jobs = loadJobsReadOnly(scope);
 
       // Read current projection rows for this scope.
       const projRows = db

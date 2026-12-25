@@ -17,7 +17,7 @@ export function trackWorking(
   writeMap(home, (db) =>
     db
       .prepare(
-        // reacted is unused since ac-jfv.71 (no hourglass); kept so a rollback can read the table
+        // reacted is unused (no hourglass); kept so a rollback can read the table
         `INSERT INTO slack_working (channel_id, thread_ts, ts, reacted, accepted_at, last_set_at)
            VALUES (?, ?, ?, 0, ?, 0)
          ON CONFLICT (channel_id, thread_ts) DO UPDATE SET

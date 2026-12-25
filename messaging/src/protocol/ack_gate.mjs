@@ -1,4 +1,4 @@
-// The ack-first gate's local state (ac-jfv.156); refusal copy: ack_gate_copy.mjs, verdict: ack_gate_verdict.mjs, read/ markers: ack_gate_read.mjs. Lives in src/protocol/
+// The ack-first gate's local state; refusal copy: ack_gate_copy.mjs, verdict: ack_gate_verdict.mjs, read/ markers: ack_gate_read.mjs. Lives in src/protocol/
 // because the hook CLI and the daemon-side proof tools may both import it.
 //
 // "A user notice was shown, a reply is owed." The CLI writes the state;
@@ -12,7 +12,7 @@
 // armed/<id> gaining `body_shown` by an atomic rename that keeps its time (ack_gate_shown.mjs).
 //
 //   sessions/<id>/ack.gate/armed/<message_id>    content `<armed_at_epoch_ms>\n`, then `body_shown\n` when the arming block showed
-//                                                its body (ac-kf9rt R4); at most 512 (a notice past that is not armed: armed_cap)
+//                                                its body; at most 512 (a notice past that is not armed: armed_cap)
 //   sessions/<id>/ack.gate/escaped/<message_id>  empty marker: this id never arms again
 //   sessions/<id>/ack.gate/refusals/<message_id>/<ms>-<pid>-<rand>   one empty file per reserved refusal
 //   sessions/<id>/ack.gate/read/<message_id>     one JSON line: what the read refusal shows (agent receive wrote it);
@@ -284,7 +284,7 @@ const validIds = (ids) =>
     (id) => typeof id === "string" && MESSAGE_ID.test(id),
   );
 
-/** Stable API (l7's PreToolUse notice gate calls it before arming): true once `replied/<id>` exists, i.e. the daemon confirmed a reply or ack. */
+/** Stable API (an agent's PreToolUse notice gate calls it before arming): true once `replied/<id>` exists, i.e. the daemon confirmed a reply or ack. */
 export const hasLocalReplyMarker = (paths, messageId) =>
   MESSAGE_ID.test(messageId) &&
   fs.existsSync(slot(paths, "replied", messageId));

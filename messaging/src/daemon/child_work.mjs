@@ -1,4 +1,4 @@
-// Open child work (ac-jfv.332): requests opened with `agent request --parent-work <root>` (acad-48),
+// Open child work: requests opened with `agent request --parent-work <root>`,
 // read from the open effect's declaration (parent_work.mjs), and the close check over it. Kept apart
 // from parent_work.mjs: that module imports held_request.mjs, so Stop importing it would cycle.
 
@@ -6,7 +6,7 @@ import { tightbeamCommandName } from "../cli/package_context.mjs";
 import { TightbeamError } from "../protocol/envelope.mjs";
 import { userRequestState } from "./user_request_state.mjs";
 
-/** The open requests opened with `--parent-work <rootId>`: work the holder handed on (ac-jfv.332). */
+/** The open requests opened with `--parent-work <rootId>`: work the holder handed on. */
 export function openChildWork(db, rootId) {
   return db
     .prepare(
@@ -35,7 +35,7 @@ const openDelegations = (db, rootId) =>
     .map((row) => row.id);
 
 /**
- * A user request's result never closes it over work still handed on (ac-jfv.332; Joe msg_e26f9e63):
+ * A user request's result never closes it over work still handed on:
  * closing would supersede the delegate's work and send a result it has not given. A request opened
  * with --parent-work is cancelled first by its requester (this holder); a delegate --to child ends
  * with its delegate's report or decline. A silent close (the result already reached the user) passes.

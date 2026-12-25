@@ -1,4 +1,4 @@
-// Start-up proof of which filesystem holds HOME and the state dir (acad-104). A lazily restored Boat
+// Start-up proof of which filesystem holds HOME and the state dir. A lazily restored Boat
 // home shows up as fstype "fuse*" (source "ascii-lazyfs"), the host where a stale SQLite -shm can come
 // back. Each long-lived process (tightbeam daemon, relay connector, relay serve) calls
 // `logStateFsCheck({ log, stateDir })` once at start: one `state_fs_check` line, level warn if either

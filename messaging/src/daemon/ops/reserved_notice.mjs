@@ -17,7 +17,7 @@ const VALIDATION_ONLY_NOTICES = Object.freeze(["operator_nudge"]);
 // Daemon-owned idempotency key prefixes: holder death reads its retry and terminal markers, and
 // the resume-failure notice that already told a requester, by key (holder_failed_notice.mjs), so
 // a client key with these prefixes could pre-empt or silence them.
-export const OPERATOR_NUDGE_KEY_PREFIX = "operator-nudge:"; // lifecycle.operator_nudge's notes (acad-48 T4)
+export const OPERATOR_NUDGE_KEY_PREFIX = "operator-nudge:"; // lifecycle.operator_nudge's notes
 export const RESERVED_KEY_PREFIXES = Object.freeze([
   "holder-retry:",
   "holder-limit:",
@@ -35,6 +35,10 @@ const HOLDER_ONLY_KEY_PREFIXES = [
   "limit-recover:",
 ];
 
+/** True for a daemon note meant for the holder alone. */
+export const isHolderOnlyKey = (key) =>
+  HOLDER_ONLY_KEY_PREFIXES.some((prefix) => key?.startsWith(prefix));
+
 /**
  * SQL for a read of conversation messages aliased `alias`: true unless the message is a
  * holder-only note that none of `endpointIds` holds a delivery for. Bind `endpointIds` after it.
@@ -46,7 +50,7 @@ export function holderNoteVisibleSql(alias, endpointIds) {
       `substr(${alias}.idempotency_key, 1, ${prefix.length}) = '${prefix}'`,
   ).join(" OR ");
   // No holder endpoints (lifecycle.view's operator count): the EXISTS can never hold, and over an empty
-  // IN () the planner still scans every delivery index entry for it (ac-srg29.5).
+  // IN () the planner still scans every delivery index entry for it.
   if (endpointIds.length === 0) return `(NOT (${holderOnly}))`;
   return `(NOT (${holderOnly}) OR EXISTS (SELECT 1 FROM deliveries hd WHERE hd.message_id = ${alias}.id AND hd.endpoint_id IN (${marks})))`;
 }

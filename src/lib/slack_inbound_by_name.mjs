@@ -6,11 +6,11 @@ import { resolveStateRoot } from "../../messaging/src/protocol/state_root_locati
 import { openHookClient } from "./email_intent_send_commit.mjs";
 import {
   THREAD_PREPARING,
+  keepThreadRoot,
   lookupChannelAgent,
   lookupThreadLaunch,
   lookupThreadRoot,
   recordThreadLaunch,
-  recordThreadRoot,
 } from "./slack_channel_map.mjs";
 import { launchedEndpoint, leftMs, nowIso } from "./slack_inbound_legacy.mjs";
 
@@ -112,8 +112,13 @@ async function conversationFor(ctx, { entry, session, agentName }) {
     });
     return { reason: opened.code };
   }
-  const conversationId = opened.conversation_id;
-  recordThreadRoot(home, { channelId, rootTs, conversationId });
+  // A concurrent drain (see prepareSession) may have recorded this root's conversation while we
+  // awaited: use theirs, or one post is sent into two conversations.
+  const conversationId = keepThreadRoot(home, {
+    channelId,
+    rootTs,
+    conversationId: opened.conversation_id,
+  });
   logger?.({
     event: "slack_inbound_conversation_opened",
     status: "ok",
@@ -124,7 +129,10 @@ async function conversationFor(ctx, { entry, session, agentName }) {
     },
     result: { conversation_id: conversationId },
   });
-  return { conversationId };
+  return {
+    conversationId,
+    reused: conversationId !== opened.conversation_id,
+  };
 }
 
 // {route} when the post can go now, else {reason} (the caller retries).

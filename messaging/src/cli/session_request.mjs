@@ -1,4 +1,4 @@
-// tldr-27: the open request a session holds, from endpoint.list include_held_work (the daemon's own
+// The open request a session holds, from endpoint.list include_held_work (the daemon's own
 // obligation and conversation rows), so an agent can tell what a live session is working on.
 
 const clip = (text, max) =>
@@ -8,9 +8,9 @@ const clip = (text, max) =>
 export const oneLine = (text, max) =>
   clip(String(text).replace(/\s+/g, " ").trim(), max);
 
-// A Beads id opens the subject: "<prefix>-<hash>" whose hash has a digit or a numbered child (tldr-27, ac-hii1w,
-// ac-jfv.254.2), then
-// ":", a space, or the end. shortcut: digit-free ids (ac-jfv) are not recognised; that keeps "re-review" out.
+// A Beads id opens the subject: "<prefix>-<hash>" whose hash has a digit or a numbered child,
+// then
+// ":", a space, or the end. shortcut: ids with no digit are not recognised; that keeps "re-review" out.
 const BEADS_PREFIX_RE =
   /^([a-z][a-z0-9]*-(?:[a-z0-9]*[0-9][a-z0-9]*(?:\.[0-9]+)*|[a-z0-9]+(?:\.[0-9]+)+))(?::\s*|\s+|$)(.*)$/s;
 
@@ -23,7 +23,7 @@ export function splitSubject(subject) {
   return { beads_id: match[1], title: match[2].trim() || null };
 }
 
-// The newest open request a session holds (tldr-27), from endpoint.list include_held_work; null when it holds none.
+// The newest open request a session holds, from endpoint.list include_held_work; null when it holds none.
 export function requestOf(endpoint) {
   const newest = endpoint.held_work[0];
   if (!newest) return null;
@@ -41,7 +41,7 @@ export const HELD_WORK_ROWS = 50;
 
 /**
  * `endpoints` (an endpoint.list page) with `held_work` and `held_work_count` on the first HELD_WORK_ROWS rows, from
- * endpoint.held_work. A daemon from before tldr-27 does not know the op: rows are returned as they are, so they
+ * endpoint.held_work. An older daemon does not know the op: rows are returned as they are, so they
  * carry no request (unknown, never empty).
  */
 export async function withHeldWork(client, endpoints, log) {

@@ -1,4 +1,4 @@
-// acad-71: `schedule.next_work_check` lets a job say when it next has real work,
+// `schedule.next_work_check` lets a job say when it next has real work,
 // so a stopped cloud host is not woken for a slot that would do nothing.
 // Helm stays generic: it runs the argv, reads one JSON line, and never knows
 // what the command checks. Every doubt fails open (the plain slot).

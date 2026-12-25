@@ -14,7 +14,7 @@ const OP_TIMEOUT_MS = 20_000;
 const PROBE_MS = 10_000;
 const SILENCE_MS = 25_000;
 const WATCH_MS = 1_000;
-// Past any head: a restored relay floors mailbox seqs at wall-clock ms (acad-54), far above 2 ** 31.
+// Past any head: a restored relay floors mailbox seqs at wall-clock ms, far above 2 ** 31.
 const PROBE_AFTER_SEQ = Number.MAX_SAFE_INTEGER;
 
 const linkError = (code, message, sent = false) =>
@@ -33,7 +33,7 @@ const pushAnswer = (env) => (f) => {
   return f.t === "rejected" ? { ok: false, code: f.code } : undefined;
 };
 
-// acad-43: home and lease requests are answered by one status frame, or by a bare rejected (an old relay
+// Home and lease requests are answered by one status frame, or by a bare rejected (an old relay
 // answers unknown_frame; a frame it dislikes gets another code). No request id: one op at a time.
 const statusAnswer = (type, matches) => (f) => {
   if (f.t === type && matches(f)) return { ok: true, ...f };
@@ -191,11 +191,13 @@ class RelayLink {
       v: WIRE_VERSION,
       host_id: this.hostId,
       sig: this.sign(challenge.nonce),
+      // Only a signed-issuer host sends one (an old relay refuses unknown fields).
+      ...(this.token ? { token: this.token } : {}),
     });
     return welcomed;
   }
 
-  // Resolves with the welcome frame; rejects with code duplicate_host|revoked|auth_failed|link_*.
+  // Resolves with the welcome frame; rejects with code duplicate_host|revoked|auth_failed|token_*|key_rotated|link_*.
   async connect() {
     this.closedOnce = false;
     this.welcomed = false;

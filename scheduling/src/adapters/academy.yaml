@@ -22,6 +22,13 @@ session_id:
     from: stdout
     parse: jsonl
     path: $.session_id
+    # A runtime that announces itself (Pi prints it) is the actual runtime; others fall back to the variant's.
+    runtime_path: $.runtime
+    # A record that names runtime pi is Pi's system/init event with a valid UUID id, or it fails the attempt; other runtimes keep any id.
+    runtime_rules:
+      pi:
+        match: { type: system, subtype: init }
+        value_pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 
 # `academy run` does work before the runtime prints its session id: an owner heartbeat's Beads and
 # follow-up checks took up to 77 s on 2026-11-27, then the launch chain 7-41 s. Under load that missed
@@ -33,9 +40,10 @@ timeouts:
 delegates:
   config_key: academy_runtime # provider_config key that names the delegated runtime
   default: claude
-  runtimes: [claude, codex, copilot]
+  runtimes: [claude, codex, copilot, pi]
   required_config: academy_agent # provider_config field that names the agent to run
-  # Strict option specs for runtimes that need their own; other runtimes use their direct specs.
+  # Strict option specs for runtimes that need their own; other runtimes use their direct specs (pi: the catalog's
+  # runtime-only specs, which accept only a full-access permission pin).
   runtime_options:
     copilot:
       permission_mode:
@@ -49,11 +57,13 @@ delegates:
 variants:
   claude:
     command:
-      argv:
-        [
+      argv: [
           academy,
           run,
           "{{provider_config.academy_agent}}",
+          # Academy spells this runtime claude-code; without the pin a claude job follows agent.yaml.
+          --runtime-once,
+          claude-code,
           --,
           -p,
           --verbose,
@@ -68,6 +78,12 @@ variants:
         from: stdout
         parse: jsonl
         path: $.session_id
+        runtime_path: $.runtime
+        # A record that names runtime pi is Pi's system/init event with a valid UUID id, or it fails the attempt; other runtimes keep any id.
+        runtime_rules:
+          pi:
+            match: { type: system, subtype: init }
+            value_pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
   codex:
     command:
       argv:
@@ -116,6 +132,36 @@ variants:
           provider: copilot
         path: $.session_id
         value_pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+
+  # Pi announces its own session id and runtime, so the capture is the default's: a system/init record with a UUID.
+  pi:
+    command:
+      argv:
+        [
+          academy,
+          run,
+          "{{provider_config.academy_agent}}",
+          --runtime-once,
+          pi,
+          --,
+          -p,
+          --verbose,
+          --output-format,
+          stream-json,
+          "{{prompt}}",
+        ]
+      env: {}
+    session_id:
+      capture:
+        strategy: stdout_parse
+        from: stdout
+        parse: jsonl
+        path: $.session_id
+        runtime_path: $.runtime
+        runtime_rules:
+          pi:
+            match: { type: system, subtype: init }
+            value_pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 
 resume:
   command: "academy resume {{session_id}}"

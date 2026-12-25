@@ -1,6 +1,6 @@
 // On Linux the daemon for the account's real state root runs as a systemd user unit
 // (tldr-tightbeam.service, written by Helm's `service install|update`), so it lives in its own
-// cgroup instead of whichever session or Helm run found it down (acad-35). Like launchd, this is a
+// cgroup instead of whichever session or Helm run found it down. Like launchd, this is a
 // hook point in startDaemon: it applies only on Linux, for the account's default root, and only
 // while the installed unit still runs this caller's node and daemon script. Anything else, and any
 // failure here, leaves the caller to its own detached spawn.

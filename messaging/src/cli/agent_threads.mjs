@@ -10,6 +10,7 @@ import { AgentCommandError } from './agent_commands.mjs';
 import { proxyDisplay } from './remote_address.mjs';
 import { offerActionCommands, tightbeamRecipeCommand, workActionCommands, workActionLines } from './package_context.mjs';
 import { uniqueShortIds } from '../protocol/ids.mjs';
+import { HOSTED_FAILURE_COPY, failureReasonText } from './launch_failure_copy.mjs';
 
 export const THREAD_LIST_LIMIT = 100;
 
@@ -125,17 +126,6 @@ const workLabel = (state) => (state ? state.replaceAll('_', ' ') : null);
  * work stays open as needs attention; an untracked message was not delivered.
  * @returns {{code: 'agent_launch_failed', runtime: string, cwd: string, reason: string, message: string}|null}
  */
-// F34: a resume the daemon ended on purpose because another app holds the
-// session. The session is fine and the message is unread, so the copy says
-// where the message is and what to do, instead of "not delivered".
-const HOSTED_FAILURE_COPY = {
-  codex_host_unknown: { reason: 'could not tell whether the session is open in another app', next: 'Send again to retry.' },
-  codex_queue_refused: { reason: 'the session is open in another app that cannot take the message', next: 'Close it there, then send again.' },
-  codex_queue_failed: { reason: 'the session is open in another app and the message could not be queued to it', next: 'Send again to retry.' },
-};
-
-const failureReasonText = (failure) => HOSTED_FAILURE_COPY[failure.reason]?.reason ?? failure.reason.replaceAll('_', ' ');
-
 const launchFailureHead = (failure) => (failure.session_id
   ? `${failure.runtime} ${failure.short_id ?? shortId(failure.session_id)} could not resume in ${failure.cwd}: ${failureReasonText(failure)}`
   : `${failure.runtime} could not start in ${failure.cwd}: ${failureReasonText(failure)}`);
@@ -146,7 +136,7 @@ export function launchFailureNotice(failure, { tracked }) {
   const tail = hosted
     ? `${tracked ? 'The request is tracked as needs attention. ' : ''}The message stays unread until that session next runs. ${hosted.next}`
     : tracked ? 'The request is tracked as needs attention.' : 'The message was not delivered.';
-  const resumed = failure.session_id ? { session_id: failure.session_id, ...(failure.short_id ? { short_id: failure.short_id } : {}), attention_source: failure.attention_source } : {};
+  const resumed = failure.session_id ? { session_id: failure.session_id, ...(failure.short_id ? { short_id: failure.short_id } : {}), attention_source: failure.attention_source, ...(failure.hold_reason ? { hold_reason: failure.hold_reason } : {}) } : {};
   return { code: 'agent_launch_failed', runtime: failure.runtime, cwd: failure.cwd, reason: failure.reason, ...resumed, message: `${launchFailureHead(failure)}. ${tail}` };
 }
 

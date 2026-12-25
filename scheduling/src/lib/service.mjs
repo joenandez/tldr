@@ -36,8 +36,10 @@ import {
   trackHealthTransition,
 } from "./activity_stream.mjs";
 import { tailFile } from "./file_tail.mjs";
+import { assertNoOtherLocalInstall } from "./local_install_lock.mjs";
 import {
   bootoutLaunchdJob,
+  bootstrapLaunchdJob,
   LAUNCHD_RELEASE_TIMEOUT_MS,
   logLaunchd,
 } from "./launchd_bootout.mjs";
@@ -295,6 +297,11 @@ export function serviceMutationSafety({
       override_env: PRODUCTION_SERVICE_OVERRIDE_ENV,
     },
   };
+}
+
+// A running local install owns the production services. Dev daemons are not part of it.
+function assertNoInstallMoves(label) {
+  if (!activeDevDaemonName()) assertNoOtherLocalInstall(label);
 }
 
 function assertServiceMutationAllowed(schedulerScriptPath) {
@@ -1036,12 +1043,19 @@ function fakeUninstall(schedulerScriptPath) {
   return fakeStatus(schedulerScriptPath);
 }
 
+// The event names the writer: this process and the snapshot it runs from.
+function writePlist(path, content) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content, "utf8");
+  const metadata = { path, pid: process.pid, writer: import.meta.dirname };
+  appendActivityEvent({ type: "service_plist_written", metadata });
+}
+
 function launchdInstall(schedulerScriptPath) {
+  assertNoInstallMoves(schedulerLabel());
   assertServiceMutationAllowed(schedulerScriptPath);
   assertDevServiceConfiguration();
-  const path = launchAgentPath();
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, plistContent(schedulerScriptPath), "utf8");
+  writePlist(launchAgentPath(), plistContent(schedulerScriptPath));
   return launchdStatus(schedulerScriptPath);
 }
 
@@ -1145,7 +1159,7 @@ function startedLaunchd(schedulerScriptPath, path, kick = null) {
     schedulerScriptPath,
     (next) => {
       polls += 1;
-      return next.running;
+      return next.running && isProcessAlive(next.pid);
     },
     LAUNCHD_START_DEADLINE_MS,
   );
@@ -1166,6 +1180,7 @@ function startedLaunchd(schedulerScriptPath, path, kick = null) {
 }
 
 function launchdStart(schedulerScriptPath) {
+  assertNoInstallMoves(schedulerLabel());
   assertServiceMutationAllowed(schedulerScriptPath);
   assertDevServiceConfiguration();
   const status = launchdStatus(schedulerScriptPath);
@@ -1174,7 +1189,8 @@ function launchdStart(schedulerScriptPath) {
     launchdInstall(schedulerScriptPath);
   }
   const current = launchdStatus(schedulerScriptPath);
-  if (current.running) return assertLaunchdRunningStatus(current, "start");
+  // launchd can still print a pid that has just exited: then wait for the next one below.
+  if (current.running && isProcessAlive(current.pid)) return current;
   const path = current.loaded ? "kickstart" : "bootstrap";
   logLaunchd("info", "launchd_start_path", { path, label: schedulerLabel() });
   let kick = null;
@@ -1187,11 +1203,7 @@ function launchdStart(schedulerScriptPath) {
     if (result.status !== 0) kick = result;
   } else {
     // RunAtLoad is spawning the job; wait for it rather than kickstart it.
-    runCommand("launchctl", [
-      "bootstrap",
-      `gui/${process.getuid()}`,
-      launchAgentPath(),
-    ]);
+    bootstrapLaunchdJob(launchdTarget(), launchAgentPath());
   }
   // Only EALREADY (mid-transition) can clear by waiting; any other status cannot.
   if (kick && kick.status !== LAUNCHD_EALREADY) {
@@ -1217,11 +1229,7 @@ function sentinelLaunchdProcessEnvironment(pid) {
 
 function reloadSentinelLaunchdJob() {
   bootoutLaunchdJob(sentinelLaunchdTarget());
-  runCommandAllow(
-    "launchctl",
-    ["bootstrap", `gui/${process.getuid()}`, sentinelLaunchAgentPath()],
-    [3],
-  );
+  bootstrapLaunchdJob(sentinelLaunchdTarget(), sentinelLaunchAgentPath());
   return waitForSentinelLaunchd((next) => next.loaded || next.running, 3000);
 }
 
@@ -1236,6 +1244,7 @@ function waitForSentinelLaunchd(predicate, timeoutMs = 5000) {
 }
 
 function launchdStop(schedulerScriptPath) {
+  assertNoInstallMoves(schedulerLabel());
   assertServiceMutationAllowed(schedulerScriptPath);
   const current = launchdStatus(schedulerScriptPath);
   if (current.loaded) {
@@ -1245,6 +1254,7 @@ function launchdStop(schedulerScriptPath) {
 }
 
 function launchdUninstall(schedulerScriptPath) {
+  assertNoInstallMoves(schedulerLabel());
   assertServiceMutationAllowed(schedulerScriptPath);
   const current = launchdStatus(schedulerScriptPath);
   if (current.loaded) {
@@ -1551,6 +1561,7 @@ function fakeSentinelStatus() {
 }
 
 export function sentinelInstall(schedulerScriptPath) {
+  if (detectServiceMode() !== "fake") assertNoInstallMoves(sentinelLabel());
   installSentinelScript(schedulerScriptPath);
   if (detectServiceMode() === "fake") {
     saveFakeSentinelState({
@@ -1561,12 +1572,9 @@ export function sentinelInstall(schedulerScriptPath) {
     });
     return fakeSentinelStatus();
   }
-  const path = sentinelLaunchAgentPath();
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(
-    path,
+  writePlist(
+    sentinelLaunchAgentPath(),
     sentinelPlistContent(sentinelScriptSourcePath(schedulerScriptPath)),
-    "utf8",
   );
   return sentinelLaunchdStatus();
 }
@@ -1577,6 +1585,7 @@ export function sentinelStart(schedulerScriptPath) {
     saveFakeSentinelState({ installed: true, running: true });
     return fakeSentinelStatus();
   }
+  assertNoInstallMoves(sentinelLabel());
   let status = sentinelLaunchdStatus();
   if (!status.installed) {
     assertNotStaleSnapshot(schedulerScriptPath, sentinelLabel());
@@ -1587,17 +1596,13 @@ export function sentinelStart(schedulerScriptPath) {
     status = reloadSentinelLaunchdJob();
   }
   if (!status.loaded) {
-    runCommandAllow(
-      "launchctl",
-      ["bootstrap", `gui/${process.getuid()}`, sentinelLaunchAgentPath()],
-      [3],
-    );
+    bootstrapLaunchdJob(sentinelLaunchdTarget(), sentinelLaunchAgentPath());
     status = waitForSentinelLaunchd((next) => next.loaded, 3000);
   }
   runCommandAllow(
     "launchctl",
     ["kickstart", "-k", sentinelLaunchdTarget()],
-    [3],
+    [3, LAUNCHD_EALREADY],
   );
   return sentinelLaunchdStatus();
 }
@@ -1607,6 +1612,7 @@ export function sentinelStop() {
     saveFakeSentinelState({ running: false });
     return fakeSentinelStatus();
   }
+  assertNoInstallMoves(sentinelLabel());
   if (sentinelLaunchdStatus().loaded) {
     bootoutLaunchdJob(sentinelLaunchdTarget());
   }
@@ -1619,6 +1625,7 @@ export function sentinelUninstall() {
     rmSync(sentinelScriptInstallPath(), { force: true });
     return fakeSentinelStatus();
   }
+  assertNoInstallMoves(sentinelLabel());
   if (sentinelLaunchdStatus().loaded) {
     bootoutLaunchdJob(sentinelLaunchdTarget());
   }

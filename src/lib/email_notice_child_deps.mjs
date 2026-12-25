@@ -15,9 +15,9 @@ export async function assertEnabled() {
   assertLifecycleHomeSafe();
 }
 
-// Every Tightbeam CLI call, and every in-process delivery request (ac-jfv.266), is cut at `cliMs` and returns then. It stays in this child's process
+// Every Tightbeam CLI call, and every in-process delivery request, is cut at `cliMs` and returns then. It stays in this child's process
 // group (inheritGroup), which the daemon kills whole on stop, request timeout or restart, so a hung
-// CLI never outlives the child (ac-jfv.74.1, review r4 #4 and r5). One verified runtime resolution
+// CLI never outlives the child (review r4 #4 and r5). One verified runtime resolution
 // serves the child's life; a failed claim sets the child up afresh.
 export const cliRunner = (cliMs) => (options) =>
   productionRun({ timeoutMs: cliMs, inheritGroup: true, ...options });

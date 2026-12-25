@@ -1,4 +1,4 @@
-// The ack-first gate's refusal copy (ac-jfv.156): what the agent reads when a
+// The ack-first gate's refusal copy: what the agent reads when a
 // tool call is refused. Message bodies are sender-controlled and feed a model,
 // so they are neutralized and capped here.
 
@@ -45,7 +45,7 @@ export function unreadRefusalText(
 }
 
 /**
- * ac-kf9rt R4: the refusal while a user message whose body the agent was shown
+ * The refusal while a user message whose body the agent was shown
  * is unanswered: reply directly. Showing is not a read; the reply is.
  */
 export function shownRefusalText(item, { prefix }) {
@@ -65,17 +65,17 @@ export const ackByMessageCommand = (item, prefix) =>
 const replyCommand = (item, prefix) =>
   `Reply command: ${prefix} agent reply --message ${item.message_id} --body "<reply>"`;
 
-// ac-jfv.254: 13 refusals on 11-28 were real replies wrapped in shell the gate does not admit
-// (`cd`, `; date`, a second pipe); this names what passes, so one retry does.
+// 13 refusals on 11-28 were real replies wrapped in shell the gate does not admit;
+// this names what passes, so one retry does. Other work may follow the reply, never precede it.
 export const COMMAND_FORM_RULE =
-  "Run that command as shown, on its own. A T= alias of the same path, perl -e 'alarm N; exec @ARGV' -- in front, and 2>&1 | tail -N at the end also pass; any other shell around it is refused.";
+  "Put the reply first in the call. Other commands may follow it (; or &&); anything before it is refused. A T= alias of the same path, perl -e 'alarm N; exec @ARGV' -- in front, and 2>&1 | tail -N after it also pass.";
 
-// tldr-41: shown in every request block (arrival_notification.mjs) and the shown-body refusal. The
-// two-sentence limit is the ack's only: the result is the whole answer (first replies took 11-17 s, ac-jfv.230).
+// Shown in every request block (arrival_notification.mjs) and the shown-body refusal. The
+// two-sentence limit is the ack's only: the result is the whole answer (first replies took 11-17 s).
 export const FIRST_REPLY_RULE =
   "Ack now in at most two sentences, with an ETA, unless you can send the full result right away. Then send the result: the complete answer you would give if they were watching, shaped to this request.";
 
-// tldr-41: a result once lived in an agent's final text, which no sender reads.
+// A result once lived in an agent's final text, which no sender reads.
 export const SENDER_SEES_LINE =
   "The sender reads only what you send through tldr. They do not see this session, your tool output, or your final text.";
 

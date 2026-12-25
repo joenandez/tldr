@@ -10,8 +10,10 @@
 
 import { TightbeamError } from '../../protocol/envelope.mjs';
 import { withTransaction } from '../db.mjs';
+import { noteConsumerClaim } from '../channel_consumer_liveness.mjs';
 import { acquireClaim, CLAIM_ATTEMPTS_EXHAUSTED, claimEndedAtMs, RELEASED_CAUSE_PREFIX, deliveryRetryDelayMs, issueReplyBindingToken, MAX_DELIVERY_CLAIM_ATTEMPTS, resolveLeaseMs, isUnsentOutcome } from './claims_shared.mjs';
 import { AGED_TIER2_MS, behindHeldOlder, candidateTiers, heldRouteDeliveries, settleAnsweredNotices } from './delivery_priority.mjs';
+import { refuseAbandonedClaim } from './claim_deadline.mjs';
 import { addEffectFields } from './claim_effect.mjs';
 import { advanceReplyWaitForDelivery, markStagedDeliveryFailedAttention } from '../lifecycle_transition.mjs';
 
@@ -69,14 +71,14 @@ function failExhaustedDelivery(context, { deliveryId, latestClaim, now }) {
   if (latestClaim.state === 'claimed') {
     context.db.prepare("UPDATE claims SET state = 'released', outcome = 'expired', released_at = ? WHERE id = ? AND state = 'claimed'").run(timestamp, latestClaim.id);
   }
-  // The last claimant's stated cause, if it released with one (ac-9glj).
+  // The last claimant's stated cause, if it released with one.
   const lastCause = latestClaim.outcome?.startsWith(RELEASED_CAUSE_PREFIX) ? latestClaim.outcome.slice(RELEASED_CAUSE_PREFIX.length) : null;
   const failureCause = lastCause ? `${CLAIM_ATTEMPTS_EXHAUSTED}:${lastCause}` : CLAIM_ATTEMPTS_EXHAUSTED;
   const failed = context.db
     .prepare("UPDATE deliveries SET state = 'failed', failure_cause = ?, updated_at = ? WHERE id = ? AND state IN ('pending', 'claimed')")
     .run(failureCause, timestamp, deliveryId);
   if (failed.changes !== 1) return false;
-  // The cause is on the row (ac-jfv.239); a released marker claim keeps the history, like the sweep's (ac-votvj).
+  // The cause is on the row; a released marker claim keeps the history, like the sweep's.
   context.db
     .prepare(
       "INSERT INTO claims (resource_type, resource_id, state, token, claimed_at, lease_expires_at, attempt_count, released_at, outcome) VALUES ('delivery', ?, 'released', ?, ?, ?, ?, ?, ?)",
@@ -132,7 +134,7 @@ const KIND_RANK = { fresh: 0, retry: 1, unsent: 2 };
 
 // The WHERE holds only the filters present: a `(? IS NULL OR col = ?)` term cannot be sought, so a
 // channel consumer's poll (endpoint_id and channel_route_id given) walked every pending delivery in
-// the database, 22k rows nobody claims (ac-srg29.5). With an endpoint, deliveries_open_endpoint_created reads
+// the database, 22k rows nobody claims. With an endpoint, deliveries_open_endpoint_created reads
 // only that endpoint's open copies, in claim order.
 function candidatesQuery({ appId, endpointId, channelRouteId, now }) {
   const where = ['e.created_by_app_id = ?', "d.state IN ('pending', 'claimed')"];
@@ -272,9 +274,11 @@ export const deliveryClaimOp = {
     }
     const tier = tierFilter(payload, deliveryId);
     const leaseMs = resolveLeaseMs(payload.lease_ms);
-    const now = new Date();
+    // A poll (no delivery_id) is the consumer's sign of life for the routes it scopes.
+    const now = deliveryId ? new Date() : noteConsumerClaim(context.db, { appId: connection.appId, endpointId, channelRouteId }, new Date());
 
     const outcome = withTransaction(context.db, () => {
+      refuseAbandonedClaim(context, payload.answer_by); // here: the wait for the write lock may outlast it
       let delivery;
       if (deliveryId) {
         delivery = selectDeliveryProjection(context.db, { deliveryId, channelRouteId });
@@ -285,7 +289,7 @@ export const deliveryClaimOp = {
           throw new TightbeamError('permission_denied', 'consume_outbound_requests is not granted for this delivery');
         }
         // A channel copy that ended (delivered, failed for any cause, skipped, superseded) stays ended:
-        // a claim by id would put it back to `claimed` and a late consumer could deliver it (ac-votvj).
+        // a claim by id would put it back to `claimed` and a late consumer could deliver it.
         // The row's state decides, not the latest claim: a state export carries states, not claims.
         if (delivery.channel_route_id && delivery.state !== 'pending' && delivery.state !== 'claimed') {
           throw new TightbeamError('claim_held', `delivery "${deliveryId}" already ended (${delivery.state})`);
@@ -297,13 +301,7 @@ export const deliveryClaimOp = {
         // and a retry is offered only after its backoff. Deliveries with an
         // actively-held (unexpired) claim are never candidates, so a held
         // oldest row never turns into claim_held while newer rows wait.
-        const selected = selectAutoClaimDelivery(context, {
-          appId: connection.appId,
-          endpointId: endpointId ?? null,
-          channelRouteId: channelRouteId ?? null,
-          tier,
-          now,
-        });
+        const selected = selectAutoClaimDelivery(context, { appId: connection.appId, endpointId: endpointId ?? null, channelRouteId: channelRouteId ?? null, tier, now });
         delivery = selected ? selectDeliveryProjection(context.db, { deliveryId: selected.id, channelRouteId }) : null;
         logSelection(context, { tier, selected });
         // No pending delivery matches the caller's scope right now. Not
@@ -311,10 +309,8 @@ export const deliveryClaimOp = {
         // delivery.claim error list (permission_denied, claim_held only,
         // unlike resume.claim's resume_handler_unavailable) — reusing
         // claim_held for "nothing currently available to claim" is the
-        // documented-error-set-compliant choice; see the ws-8 completion
-        // report for this resolved ambiguity. The error is raised after the
-        // transaction commits, so an exhausted delivery failed above stays
-        // failed even when nothing else is claimable.
+        // documented-error-set-compliant choice. It is raised after the commit,
+        // so an exhausted delivery failed above stays failed.
         if (!delivery) return null;
       }
 
@@ -348,7 +344,7 @@ export const deliveryClaimOp = {
           const endpoint = context.db
             .prepare('SELECT provider_session_id, runtime, authority_reference, academy_agent_name FROM endpoints WHERE id = ?').get(senderEndpointId);
           message.sender_endpoint_id = senderEndpointId;
-          if (endpoint) message.sender_academy_agent_name = endpoint.academy_agent_name ?? null; // Slack's channel key, never the principal (ac-3c33t)
+          if (endpoint) message.sender_academy_agent_name = endpoint.academy_agent_name ?? null; // Slack's channel key, never the principal
           if (typeof endpoint?.provider_session_id === 'string') message.sender_session_id = endpoint.provider_session_id;
           if (typeof endpoint?.runtime === 'string') message.sender_runtime = endpoint.runtime;
           // Top-level only: channel adapters read named fields, so it never reaches email or Slack.
@@ -374,7 +370,7 @@ export const deliveryClaimOp = {
         result.route_reason = delivery.route_reason;
       }
       if (delivery.route_app_id) {
-        // The other channel copies of this message and their states (ac-jfv.55): a channel that
+        // The other channel copies of this message and their states: a channel that
         // cannot send its copy decides from them whether the message still reaches the user.
         result.sibling_channels = context.db
           .prepare(

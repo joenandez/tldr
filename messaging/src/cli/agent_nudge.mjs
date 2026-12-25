@@ -1,4 +1,4 @@
-// `agent nudge --work <w> --operator --body <text> [--key <k>] [--timeout <ms>]` (acad-48 T4): from
+// `agent nudge --work <w> --operator --body <text> [--key <k>] [--timeout <ms>]`: from
 // outside any session, the operator writes a note to the work's current holder in the work's thread. The
 // daemon delivers it like any message (an idle or dead holder is resumed) and moves no custody.
 

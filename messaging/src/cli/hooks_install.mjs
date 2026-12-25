@@ -255,16 +255,27 @@ export function buildHookGroup(event, options = {}) {
   return { hooks: [hook] };
 }
 
-function isTightbeamGroup(group, recognizedCommands) {
+function isTightbeamGroup(group) {
   if (!group || !Array.isArray(group.hooks)) return false;
-  return group.hooks.some((hook) => isTightbeamHook(hook, recognizedCommands));
+  return group.hooks.some(isTightbeamHook);
 }
 
-function isTightbeamHook(hook, recognizedCommands) {
-  return hook && (
-    (typeof hook._tightbeam === 'string' && TIGHTBEAM_MARKERS.includes(hook._tightbeam))
-    || (recognizedCommands instanceof Set && recognizedCommands.has(hook.command))
-  );
+// The exact command lines this installer writes. Claude Code drops keys it does
+// not know when it rewrites settings.json, so the marker alone misses our hooks.
+const FRONT_DOOR_HOOK = /^(?:TIGHTBEAM_(?:CLI|RUNTIME)=(?:'[^']+'|[^\s']+) )*(?:'\/[^']+\/bin\/tldr-agents'|\/[^\s']+\/bin\/tldr-agents) messaging hook [a-z-]+(?: --[a-z-]+(?: [\w-]+)?)*$/;
+
+export function isTightbeamHook(hook) {
+  return Boolean(hook) && (TIGHTBEAM_MARKERS.includes(hook._tightbeam) || FRONT_DOOR_HOOK.test(hook.command));
+}
+
+/** True when a settings value holds any hook this installer wrote. */
+export function hasTightbeamHooks(settings) {
+  return Object.values(settings?.hooks ?? {}).some((groups) => Array.isArray(groups) && groups.some(isTightbeamGroup));
+}
+
+// Claude's tldr plugin registers the same hooks; a settings copy would run each event twice.
+function claudePluginEnabled(settings) {
+  return Object.entries(settings?.enabledPlugins ?? {}).some(([id, enabled]) => id.startsWith('tldr@') && enabled === true);
 }
 
 function isCompatibleCodexLifecycleGroup(event, group) {
@@ -293,13 +304,13 @@ function codexEventKey(event) {
  * Reads the settings value as it is BEFORE the removal — the keys name
  * positions the user already approved.
  */
-export function shiftedCodexTrustKeys(file, settingsValue, { recognizedCommands } = {}) {
+export function shiftedCodexTrustKeys(file, settingsValue) {
   const hooks = settingsValue?.hooks;
   const keys = [];
   if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return keys;
   for (const event of CODEX_HOOK_EVENTS) {
     const groups = Array.isArray(hooks[event]) ? hooks[event] : [];
-    const removedAt = groups.findIndex((group) => isTightbeamGroup(group, recognizedCommands));
+    const removedAt = groups.findIndex((group) => isTightbeamGroup(group));
     if (removedAt < 0 || removedAt === groups.length - 1) continue;
     for (let group = removedAt; group < groups.length; group += 1) {
       const entries = Array.isArray(groups[group]?.hooks) ? groups[group].hooks : [];
@@ -318,15 +329,14 @@ export function planChanges(settings, action, options = {}) {
   const next = structuredClone(settings.value ?? {});
   if (!next.hooks || typeof next.hooks !== 'object' || Array.isArray(next.hooks)) next.hooks = {};
   const changes = [];
-  const isOwnedHook = (hook) => isTightbeamHook(hook, options.recognizedCommands);
-  const isOwnedGroup = (group) => isTightbeamGroup(group, options.recognizedCommands);
+  const hookAction = options.pluginOwnsHooks ? 'uninstall' : action;
 
   for (const event of options.events ?? HOOK_EVENTS) {
     const existing = Array.isArray(next.hooks[event]) ? next.hooks[event] : [];
 
-    if (action === 'install') {
+    if (hookAction === 'install') {
       const desired = buildHookGroup(event, options);
-      const ours = existing.filter(isOwnedGroup);
+      const ours = existing.filter(isTightbeamGroup);
       if (ours.length === 0) {
         const compatibleIndex = options.composeCodexLifecycle
           ? existing.findIndex((group) => isCompatibleCodexLifecycleGroup(event, group))
@@ -352,7 +362,7 @@ export function planChanges(settings, action, options = {}) {
           return {
             ...group,
             hooks: group.hooks.flatMap((hook) => {
-              if (!isOwnedHook(hook)) return [hook];
+              if (!isTightbeamHook(hook)) return [hook];
               if (seen) return [];
               seen = true;
               return desired.hooks;
@@ -363,7 +373,7 @@ export function planChanges(settings, action, options = {}) {
       next.hooks[event] = merged;
       // Compare every owned command, not just the first: a Stop pair whose
       // gate is current but whose listener is missing still needs a refresh.
-      const previousCommands = ours.flatMap((group) => group.hooks).filter(isOwnedHook).map((hook) => hook.command);
+      const previousCommands = ours.flatMap((group) => group.hooks).filter(isTightbeamHook).map((hook) => hook.command);
       const previous = previousCommands[0];
       const unchanged = ours.length === 1
         && previousCommands.join('\n') === desired.hooks.map((hook) => hook.command).join('\n');
@@ -378,7 +388,7 @@ export function planChanges(settings, action, options = {}) {
     const kept = existing
       .map((group) =>
         Array.isArray(group.hooks)
-          ? { ...group, hooks: group.hooks.filter((hook) => !isOwnedHook(hook)) }
+          ? { ...group, hooks: group.hooks.filter((hook) => !isTightbeamHook(hook)) }
           : group,
       )
       .filter((group) => !Array.isArray(group.hooks) || group.hooks.length > 0);
@@ -410,7 +420,7 @@ export function planChanges(settings, action, options = {}) {
  * entries purely by TIGHTBEAM marker — tag-scoped removal cannot damage
  * foreign content — at exactly the path given.
  */
-export function bootstrapHooks({ action, runtime = null, dryRun = false, home = homedir(), packageRoot = path.resolve(repoRoot(), '..'), registry, settingsFile, recognizedCommands } = {}) {
+export function bootstrapHooks({ action, runtime = null, dryRun = false, home = homedir(), packageRoot = path.resolve(repoRoot(), '..'), registry, settingsFile } = {}) {
   if (action !== 'install' && action !== 'uninstall') {
     throw new Error(`action must be install or uninstall (got ${action})`);
   }
@@ -475,11 +485,11 @@ export function bootstrapHooks({ action, runtime = null, dryRun = false, home = 
       runtimeBinding: record !== null && record.origin !== 'builtin' ? id : undefined,
       composeCodexLifecycle: id === 'codex',
       events: id === 'codex' ? CODEX_HOOK_EVENTS : HOOK_EVENTS,
-      recognizedCommands,
       idleWake,
       env: CLAUDE_RUNTIME_IDS.includes(id) ? CLAUDE_ENV : undefined,
     };
     const originalSettings = readHookSettings(file);
+    options.pluginOwnsHooks = action === 'install' && CLAUDE_RUNTIME_IDS.includes(id) && claudePluginEnabled(originalSettings.value);
     const copilotRollback = settingsFile !== undefined
       ? planCopilotHookRollback(originalSettings)
       : null;
@@ -503,7 +513,7 @@ export function bootstrapHooks({ action, runtime = null, dryRun = false, home = 
       // Codex trust records live in config.toml keyed by index; that
       // machinery is a special case BY ID and belongs to no other runtime,
       // however Claude-shaped its settings file.
-      const trustKeys = shiftedCodexTrustKeys(file, settings.value, { recognizedCommands });
+      const trustKeys = shiftedCodexTrustKeys(file, settings.value);
       if (trustKeys.length > 0) entry.codex_trust_keys = trustKeys;
     }
 

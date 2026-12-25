@@ -1,4 +1,4 @@
-// ac-jfv.204 (P0): a second look at owners one `ps -A` snapshot did not show alive. Under heavy
+// A second look at owners one `ps -A` snapshot did not show alive. Under heavy
 // process churn a snapshot that exits cleanly has missed live rows (live 2026-11-29: 10 of 21 live
 // headless owners), and an exit written from it ends a live owner's custody.
 
@@ -40,7 +40,7 @@ export async function confirmOwnerAbsence(
   return answer;
 }
 
-// ac-jfv.204: one snapshot's 'gone' moves no custody until a targeted look agrees; unknown waits (pending).
+// One snapshot's 'gone' moves no custody until a targeted look agrees; unknown waits (pending).
 export async function secondLook(processes, row, liveness) {
   if (liveness !== "gone") return liveness;
   if (!processes.confirm) return "pending"; // fail closed: no second look, no proof
@@ -51,7 +51,7 @@ export async function secondLook(processes, row, liveness) {
   return verdict === "unknown" ? "pending" : verdict;
 }
 
-// ac-jfv.204: rows whose exit is recorded but whose recorded owner the snapshot shows alive.
+// Rows whose exit is recorded but whose recorded owner the snapshot shows alive.
 export const EXITED_OWNERS_IN_SNAPSHOT = `
   SELECT id, state, runtime, launch_mode, process_generation, owner_process_pid, owner_process_start_identity,
          owner_process_group_id, owner_process_capture_source, owner_process_generation, owner_process_exited_at
@@ -77,7 +77,7 @@ export const ANY_EXITED_OWNER = `
    LIMIT 1`;
 
 /**
- * ac-jfv.204: an exit recorded for an owner the snapshot now shows alive (same pid, same
+ * An exit recorded for an owner the snapshot now shows alive (same pid, same
  * start identity) was false. Only the marker is cleared: state is left as is, so the
  * owner's own hooks keep moving it, and a dead row is watched again for a real exit.
  */
@@ -142,7 +142,7 @@ function clearExitMarker(db, row, isStale) {
 }
 
 /**
- * ac-jfv.204: one `ps -A` snapshot's absence is not an exit. Owners it shows gone get one
+ * One `ps -A` snapshot's absence is not an exit. Owners it shows gone get one
  * targeted look; null when nothing needs one. A `processes` seam without `confirm` answers nothing, so
  * every gone owner stays unconfirmed (fail closed).
  */

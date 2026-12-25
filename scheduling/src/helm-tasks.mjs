@@ -20,12 +20,12 @@ import {
   helmHome,
   loadJobsReadOnly,
   loadRuntime,
-  pruneOldData,
   readJsonIfExists,
   resolveScope,
   scopeRuntimeRoot,
   writeJsonAtomic,
 } from "./lib/store.mjs";
+import { pruneOldData } from "./lib/retention_service.mjs";
 import { previewNextRuns } from "./lib/schedule_eval.mjs";
 import { previewScheduleFromFlags } from "./lib/schedule_preview.mjs";
 import {
@@ -87,7 +87,10 @@ import {
   validateJob,
   validationDiagnostics,
 } from "./lib/job_service.mjs";
-import { withCallerProviderConfig } from "./lib/integrations/academy_provider.mjs";
+import {
+  explicitAcademyRuntime,
+  withCallerProviderConfig,
+} from "./lib/integrations/academy_provider.mjs";
 import {
   cancelJob,
   dispatchScope,
@@ -407,7 +410,7 @@ const HELP_CATALOG = {
       "--metadata-json <json-object>",
       "--provider <codex|claude|droid|gemini|cursor|hermes|academy>",
       "--academy-agent <name>",
-      "--academy-runtime <claude|codex>",
+      "--academy-runtime <claude|codex|copilot|pi>",
       "--permission-mode <mode>",
       "--prompt <text>",
       "--prompt-file <path>",
@@ -1416,8 +1419,10 @@ function buildExecutionHintsFromFlags(flags) {
     providerConfig.academy_agent =
       flags["academy-agent"] === "null" ? null : flags["academy-agent"];
   if (flags["academy-runtime"] !== undefined)
-    providerConfig.academy_runtime =
-      flags["academy-runtime"] === "null" ? null : flags["academy-runtime"];
+    Object.assign(
+      providerConfig,
+      explicitAcademyRuntime(flags["academy-runtime"]),
+    );
   const permission_mode = flags["permission-mode"]; // a copilot job needs it
   if (permission_mode) providerConfig.runtime_options = { permission_mode };
   if (Object.keys(providerConfig).length > 0)
@@ -2473,16 +2478,28 @@ async function run() {
     }
 
     const service_install = serviceInstall(schedulerScriptPath);
-    const service = serviceRestart(schedulerScriptPath);
     // The sentinel is launchd-only; the systemd unit's restart policy covers Linux.
-    const sentinelData =
-      process.platform === "darwin"
-        ? {
-            sentinel_install: sentinelInstall(schedulerScriptPath),
-            sentinel_stop: sentinelStop(),
-            sentinel: sentinelStart(schedulerScriptPath),
-          }
-        : {};
+    // It restarts a scheduler that it sees stopped, so it stays down while the scheduler moves.
+    const sentinelData = {};
+    const hasSentinel = process.platform === "darwin";
+    let service;
+    try {
+      if (hasSentinel) {
+        sentinelData.sentinel_install = sentinelInstall(schedulerScriptPath);
+        sentinelData.sentinel_stop = sentinelStop();
+      }
+      service = serviceRestart(schedulerScriptPath);
+    } catch (err) {
+      try {
+        if (hasSentinel) sentinelStart(schedulerScriptPath);
+      } catch (sentinelErr) {
+        process.stderr.write(
+          `${JSON.stringify({ ts: nowIso(), level: "error", event: "sentinel_restart_failed", error: sentinelErr.message })}\n`,
+        );
+      }
+      throw err;
+    }
+    if (hasSentinel) sentinelData.sentinel = sentinelStart(schedulerScriptPath);
     output(
       cmd,
       true,

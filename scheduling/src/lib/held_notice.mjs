@@ -82,7 +82,7 @@ export function heldNoticeCopy({
 }
 
 // Entries: {last_success: {session_id, runtime, at}|null}. The latest success wins; null when none has a session.
-// The caller passes only the held agent's jobs (ac-jfv.330): no tag decides the sender.
+// The caller passes only the held agent's jobs: no tag decides the sender.
 export function pickNoticeSender(entries) {
   const picked =
     entries

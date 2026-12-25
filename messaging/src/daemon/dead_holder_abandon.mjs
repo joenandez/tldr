@@ -1,4 +1,4 @@
-// ac-jfv.161: mail abandoned on a dead holder is never delivered late. The
+// Mail abandoned on a dead holder is never delivered late. The
 // busy-over-exited settle (busy_over_exited_owner.mjs) calls this in its own
 // transaction; the writers that could bring an abandoned message back read the
 // marker it leaves (ops/claims_shared.mjs: abandonBlocks, routeExistingMessage).
@@ -25,9 +25,9 @@ const MAX_LOGGED_IDS = 20;
 // for `recovery rewake`. Each abandoned delivery's claim is released with it, its own unstarted
 // wake request fails, and the open attempt this endpoint holds for a work request it carried
 // closes failed (its wakes cancelled, its scheduled-wake deliveries failed) and the request itself
-// stays open, so its root is flagged needs-attention (ac-3d5.95). The requester hears once from
+// stays open, so its root is flagged needs-attention. The requester hears once from
 // main's stalled-holder catch-all (holder_stall.mjs, its holder_failed notice says the request was
-// abandoned and how old it is); a user request is flagged only (Joe 2026-11-24). Runs in the
+// abandoned and how old it is); a user request is flagged only. Runs in the
 // settle's transaction.
 // A hold's end is the earlier of its lease and its release (claimEndedAtMs): an operator cancel
 // releases a limit_backoff claim but leaves its far lease. The rows match what readers count as

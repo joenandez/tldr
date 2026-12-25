@@ -6,6 +6,8 @@ import os from 'node:os';
 import { connect, writeAdminNonce } from '../src/client/client.mjs';
 import { HookError, runHookVerb, HOOK_EVENT_VERBS } from '../src/cli/hook_commands.mjs';
 import { bootstrapHooks } from '../src/cli/hooks_install.mjs';
+import { codexHooksVerdict } from '../src/cli/codex_hooks_verdict.mjs';
+import { frozenCodexHooksHealthy, frozenCodexHooksPluginActive, removeLegacyCodexHooks } from '../src/cli/codex_legacy_hooks.mjs';
 import { bootstrap, BootstrapError, DEFAULT_APP_NAME, DEFAULT_AUTHORITY_NAME } from '../src/cli/bootstrap.mjs';
 import { copilotRecipePrefix } from '../src/cli/copilot_hook_runtime.mjs';
 import { readHookCredentials } from '../src/cli/hook_credentials.mjs';
@@ -362,7 +364,7 @@ async function loadOrRecoverSession(stateRoot, { identity, command, policy }) {
 
 // `agent sessions` is a read: a caller outside any agent session (no session
 // id and no runtime pin, e.g. an app's sidecar) lists without one and never
-// registers one (ac-jfv.133). A pinned runtime with no session id is a
+// registers one. A pinned runtime with no session id is a
 // misbound agent and keeps its refusal (Copilot's names the binding). Every
 // other verb still needs a session.
 function callerless(command, identity) {
@@ -405,6 +407,14 @@ async function runSessionCommand(command, { session, globalFlags, refreshSession
   }
 }
 
+// Verbs with a text view (agent sessions) keep it out of --json.
+function printRendered({ rendered, ...structured }, json) {
+  if (json) printResult(true, structured);
+  else process.stdout.write(rendered + '\n');
+  // A connect still hanging past a batch status deadline must not hold the process open.
+  if (structured.works) process.stdout.write('', () => process.exit(0));
+}
+
 const COMMANDS = {
   status: {
     op: 'daemon.status',
@@ -419,8 +429,8 @@ const COMMANDS = {
       rememberStateRoot(globalFlags.stateRoot);
       const command = parseAgentCommand(args, { stateRoot: globalFlags.stateRoot });
       if (command.help) return { help: true, command: command.command };
-      // --timeout bounds the whole verb; the re-entry parses again and runs unbounded inside the deadline.
-      if (command.deadlineMs && !globalFlags.inDeadline) return withDeadline(command, () => COMMANDS.agent.run(args, { ...globalFlags, inDeadline: true }));
+      // --timeout bounds the whole verb; the re-entry parses again and runs unbounded inside the deadline. A batch status keeps its own deadline, so the rows it read survive it.
+      if (command.deadlineMs && !command.workIds && !globalFlags.inDeadline) return withDeadline(command, () => COMMANDS.agent.run(args, { ...globalFlags, inDeadline: true }));
       // --operator needs no session and no identity: the same user, over the local socket (like a caller-less agent sessions).
       if (command.operator) return runOperatorCommand(command, globalFlags);
       // Agent commands deliberately share the SessionStart registration path
@@ -474,13 +484,7 @@ const COMMANDS = {
         if (result.help) process.stderr.write(agentUsage(result.command) + '\n');
         return;
       }
-      if (typeof result.rendered === 'string') {
-        // Verbs with a text view (agent sessions) keep it out of --json.
-        const { rendered, ...structured } = result;
-        if (globalFlags.json) printResult(true, structured);
-        else process.stdout.write(rendered + '\n');
-        return;
-      }
+      if (typeof result.rendered === 'string') return printRendered(result, globalFlags.json);
       if (!globalFlags.json && typeof result.confirmation === 'string') {
         process.stdout.write(result.confirmation + '\n');
         printHuman(Object.fromEntries(['message_id', 'work_id', 'work_status', 'delivery_wait', 'delivery_check_error', 'next_action', 'guidance', 'warning'].filter((key) => result[key] !== undefined).map((key) => [key, result[key]])));
@@ -898,7 +902,7 @@ const COMMANDS = {
     },
   },
   // Backfill of inbound channel replies into Subspace routes that hold the
-  // thread (ac-8jj0s). Operator verb, so admin scope; safe to re-run.
+  // thread. Operator verb, so admin scope; safe to re-run.
   'recovery mirror-replies': {
     admin: true,
     op: 'recovery.mirror_replies',
@@ -908,7 +912,7 @@ const COMMANDS = {
       return { dry_run: dryRun };
     },
   },
-  // Re-fire wakes a provider usage limit ended and release wakes held for one (ac-jfv.165).
+  // Re-fire wakes a provider usage limit ended and release wakes held for one.
   'recovery rewake': {
     admin: true,
     op: 'recovery.rewake',
@@ -926,7 +930,7 @@ const COMMANDS = {
     },
   },
 
-  // After a limit or an account switch: re-fire limit wakes and resume sessions a limit cut off mid-turn (tldr-7).
+  // After a limit or an account switch: re-fire limit wakes and resume sessions a limit cut off mid-turn.
   'recovery limit-ended': {
     admin: true,
     op: 'recovery.limit_ended',
@@ -1218,7 +1222,7 @@ const COMMANDS = {
     },
   },
 
-  // Cross-host identity (acad-33): local verbs, the daemon work happens inside runRelayEnroll.
+  // Cross-host identity: local verbs, the daemon work happens inside runRelayEnroll.
   'relay enroll': {
     local: true,
     async run(args, globalFlags) {
@@ -1226,8 +1230,9 @@ const COMMANDS = {
       const tokenFile = extractFlag(args, 'token-file');
       const label = extractFlag(args, 'label');
       const force = Boolean(extractFlag(args, 'force', { boolean: true }) ?? false);
+      const reenroll = Boolean(extractFlag(args, 'reenroll', { boolean: true }) ?? false);
       if (args.length > 0) throw new UsageError(`unknown relay enroll argument: ${args.join(' ')}`);
-      return (await import('../src/cli/relay_enroll.mjs')).runRelayEnroll({ stateRoot: globalFlags.stateRoot, socketPath: statePaths(globalFlags.stateRoot).socket, relay, tokenFile, label, force });
+      return (await import('../src/cli/relay_enroll.mjs')).runRelayEnroll({ stateRoot: globalFlags.stateRoot, socketPath: statePaths(globalFlags.stateRoot).socket, relay, tokenFile, label, force, reenroll });
     },
     print(result, globalFlags) {
       if (globalFlags.json) return printJson({ ok: true, result });
@@ -1452,7 +1457,7 @@ async function runHook(globalFlags, args) {
     waitMode: extractFlag(args, 'wait-mode'),
     // `--background <session_id>`: the detached worker runDetached spawned.
     background: extractFlag(args, 'background'),
-    detachLane: extractFlag(args, 'detach-lane'), // the launch whose payloads that worker runs (ac-os0zc)
+    detachLane: extractFlag(args, 'detach-lane'), // the launch whose payloads that worker runs
     appId: globalFlags.appId,
     appSecret: globalFlags.secretFile ? readAppSecret(globalFlags.secretFile) : undefined,
   };
@@ -1479,11 +1484,11 @@ async function runHook(globalFlags, args) {
     // The hook CLI is the foreground: a direct SessionStart hands daemon work to a detached worker.
     detach: {},
   });
-  // A skipped hook ends now with exit 0 and empty stdout (k1k constraint).
+  // A skipped hook ends now with exit 0 and empty stdout (agent constraint).
   if (result?.local_exit) process.exit(0);
   await emitHookResult(globalFlags, result);
   if (result?.detached) {
-    // k1k: a backgrounded hook exits explicitly, never held open by its child or a lingering handle.
+    // A backgrounded hook exits explicitly, never held open by its child or a lingering handle.
     await new Promise((resolve) => process.stdout.write('', resolve));
     process.exit(process.exitCode ?? 0); // a PreToolUse refusal's exit 2 survives
   }
@@ -1503,7 +1508,11 @@ async function emitHookResult(globalFlags, result) {
 // filesystem work only: it never contacts the daemon.
 // ---------------------------------------------------------------------
 
-function runHooks(globalFlags, args) {
+async function runHooks(globalFlags, args) {
+  if (args.includes('--help') || args.includes('-h')) {
+    process.stdout.write('usage: tldr-agents messaging hooks install|uninstall [--runtime <id>] [--dry-run] [--settings-file <path>]\n');
+    return;
+  }
   const action = requirePositional(args, 'install|uninstall');
   if (action !== 'install' && action !== 'uninstall') {
     throw new UsageError(`unknown hooks action: ${action} (expected install or uninstall)`);
@@ -1511,6 +1520,7 @@ function runHooks(globalFlags, args) {
   const runtime = extractFlag(args, 'runtime');
   const settingsFile = extractFlag(args, 'settings-file');
   const dryRun = Boolean(extractFlag(args, 'dry-run', { boolean: true }) ?? false);
+  if (args.length > 0) throw new UsageError(`unknown hooks option: ${args[0]}`);
 
   if (settingsFile !== undefined && action !== 'uninstall') {
     throw new UsageError('--settings-file is supported for hooks uninstall only');
@@ -1531,7 +1541,8 @@ function runHooks(globalFlags, args) {
     entries: loadPersistedRuntimeEntries({ runtimesDir: paths.runtimesDir }),
   });
 
-  const report = bootstrapHooks({
+  let report = await pluginManagedInstallReport({ action, runtime, settingsFile, dryRun, registry });
+  report ??= bootstrapHooks({
     action,
     runtime: runtime ?? null,
     dryRun,
@@ -1578,6 +1589,33 @@ function runHooks(globalFlags, args) {
 // directly from disk with no daemon contact (plan W3). Tail only by
 // design: there is deliberately no follow/streaming mode.
 // ---------------------------------------------------------------------
+
+async function pluginManagedInstallReport({ action, runtime, settingsFile, dryRun, registry }) {
+  const applicable = action === 'install' && settingsFile === undefined && (runtime === undefined || runtime === 'codex');
+  const verdict = applicable ? await codexHooksVerdict() : null;
+  if (verdict?.source === 'unavailable') throw new Error(`could not verify whether the frozen Codex hooks plugin is active: ${verdict.reason}`);
+  const report = verdict && (verdict.source === 'absent' || frozenCodexHooksPluginActive(verdict))
+    ? await trustedPluginReport({ verdict, action, runtime, dryRun, registry })
+    : null;
+  return report;
+}
+
+async function trustedPluginReport({ verdict, action, runtime, dryRun, registry }) {
+  const absent = verdict.source === 'absent';
+  if (absent && runtime === 'codex') throw new Error('could not verify Codex hook installation because codex is not available on PATH');
+  if (!absent && !frozenCodexHooksHealthy(verdict, process.env.CODEX_HOME || path.join(os.homedir(), '.codex'))) {
+    throw new Error('the frozen tldr Codex hooks plugin is active but not fully trusted; refusing to install duplicate user hooks');
+  }
+  const entries = runtime === 'codex' ? [] : admittedInstallEntries({ action, registry });
+  if (!dryRun && !absent) await removeLegacyCodexHooks();
+  const managed = { runtime: 'codex', status: absent ? 'skipped' : 'plugin-managed', file: null, changes: [] };
+  const installed = dryRun ? entries : entries.flatMap(({ runtime: id }) => bootstrapHooks({ action, runtime: id, dryRun: false, registry }).report);
+  return { report: [...installed, managed] };
+}
+
+function admittedInstallEntries({ action, registry }) {
+  return bootstrapHooks({ action, runtime: null, dryRun: true, registry }).report.filter((entry) => entry.runtime !== 'codex');
+}
 
 const LOGS_DEFAULT_LINES = 50;
 
@@ -1653,7 +1691,7 @@ async function main() {
   }
 
   if (rest[0] === 'hooks') {
-    runHooks(globalFlags, rest.slice(1));
+    await runHooks(globalFlags, rest.slice(1));
     return;
   }
 
@@ -1763,7 +1801,7 @@ function agentUsage(command) {
     '  agent show --message <message_id> --operator [--timeout <ms>]',
     '  agent wait [--timeout <duration>] [--json]',
     '  agent status (--work <work_id>|--message <message_id>) [--wait-delivery <duration>] [--timeout <ms>]',
-    '  agent status --work <work_id> --operator [--timeout <ms>]',
+    '  agent status --work <work_id> [--work <work_id> ...] --operator [--timeout <ms>]',
     '  agent sessions [--agent <name> | --here | --cwd <path>] [--runtime <runtime>] [--state <busy|idle|stopped|ended|unknown>] [--all]',
     '  agent threads [--all] [--waiting-on me|them]',
     '  agent thread --thread <handle> [--limit <n>] [--since <time>]',
@@ -1790,7 +1828,7 @@ function agentUsage(command) {
     USAGE_HEADER,
     ...lines.filter((line) => line.startsWith(`  agent ${command} `)),
     '',
-    // tldr-41: the wake names only ack and result; this help is where an agent with no other context finds the rest.
+    // The wake names only ack and result; this help is where an agent with no other context finds the rest.
     ...(command === 'reply' ? ['reply sends your answer to the sender and closes the request.'] : []),
     ...(command === 'complete' ? ['complete --body sends your result to the sender on the request\'s own channels and closes the request: put the whole answer in it, since the sender sees nothing else. Without --body it closes silently, and only once a result already reached the user.'] : []),
     ...(['ack', 'update', 'complete', 'ask', 'park', 'delegate'].includes(command) ? [`--message <message_id> works in place of --work when the notice shows only a message ID${command === 'ack' ? '; the ack returns the work_id for later commands' : ''}.`] : []),
@@ -1801,7 +1839,7 @@ function agentUsage(command) {
     ...(command === 'park' ? ['park is silent: the request wakes you again at --until (a duration up to 16h, or an ISO-8601 time with a zone). If it is your first message to the user it is the ack, so it then needs a --body.'] : []),
     ...(['update', 'complete', 'delegate', 'transfer'].includes(command) ? ['--work is the work id of the request you hold: it is in the request notification (also the first input of a resumed or new session), the receive output (work_id), agent threads, and agent thread; it is not the thread handle. work_not_found means the value is not work you can see; agent threads --waiting-on me lists the work waiting on you.'] : []),
     ...(['accept', 'decline'].includes(command) ? [`${command} answers a delegation offer made to you. --work is the delegation id the offer names: it is in the offer notification, the receive output, agent threads, agent thread, and agent status. handoff_unavailable means no offer awaits your answer; agent threads --waiting-on me lists any that do.`] : []),
-    ...(command === 'status' ? ['status --message uses the outbound message_id returned by reply/complete.', 'status --work shows the work state (cancelled is never shown as done), its holder, who it is waiting on, and the delivery step.', 'status --work <id> --operator --json reads from outside any session (same user, local socket) and adds updated_at, last_progress_at, held_until, wakes {since_progress, next_at, last_reason}, attention, and holder.owner_alive and holder.activity. Read-only.', '--timeout <ms> fails with a timeout error instead of waiting longer.'] : []),
+    ...(command === 'status' ? ['status --message uses the outbound message_id returned by reply/complete.', 'status --work shows the work state (cancelled is never shown as done), its holder, who it is waiting on, and the delivery step.', 'status --work <id> --operator --json reads from outside any session (same user, local socket) and adds updated_at, last_progress_at, held_until, wakes {since_progress, next_at, last_reason}, attention, and holder.owner_alive and holder.activity. Read-only.', 'Repeat --work to read many works over one connection: {works: [{work_id, ok, result|error}]} in the order given. One work failing does not fail the batch, and --timeout is one deadline for all of them: works not read by then are error code timeout.', 'The operator read also gives last_failure {code, at}, the newest resume or launch failure of the work\'s holders (a usage limit is usage_limit), or null.', '--timeout <ms> fails with a timeout error instead of waiting longer.'] : []),
     ...(command === 'show' ? ['show --message <id> --operator --json reads one message from outside any session (same user, local socket): message_id, origin (agent or inbound), created_at, body, conversation_id. Read-only: it never marks the message received, claims it, or wakes anyone. An id this user cannot see gives message_not_found.'] : []),
     ...(['send', 'reply'].includes(command) ? ['--message-key <key> (1 to 128 characters; else TLDR_MESSAGE_KEY from the environment) is stored as metadata.message_key; when the message lands, the thread\'s message_delta events with that key are deleted.'] : []),
     ...(command === 'events' ? ['events append reads one JSON object per stdin line, {"type": <event type>, "payload": {...}}, and appends it as this session; it prints {"seq": n} or {"error": {"code", "message"}} per line and exits 0 when stdin closes. A bad line prints an error line and the next line still runs. If the daemon restarts it reconnects and retries the event once; a retry never stores the event twice.', 'events follow prints every event of the thread as one JSON line: the stored ones after --after (default 0), then live ones, in seq order, each seq once. It reconnects with backoff after a daemon restart and resumes after the last seq it printed; it ends with an error if this session may no longer read the thread. --operator follows with no session (same user, local socket). It runs until SIGINT or SIGTERM, then exits 0.', '--thread is a full cnv_ id or a unique hex handle of 8 or more characters. Types: turn_started, turn_settled, error, step, message_delta (and interrupt_requested from the operator).'] : []),
@@ -1831,7 +1869,7 @@ function fullUsage() {
       '  status',
       '  capabilities',
       '  bootstrap [--app-name <name>] [--authority <name>] [--force]',
-      '  relay enroll --relay <url> --token-file <path> [--label <name>] [--force]',
+      '  relay enroll --relay <url> --token-file <path> [--label <name>] [--force | --reenroll]',
       '  relay status',
       '  app register <name>',
       '  app reregister <name>',

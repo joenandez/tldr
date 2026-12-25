@@ -9,7 +9,11 @@
 // applyUpdate: that would cancel its own row.
 
 import { withTransaction } from "./db.mjs";
-import { requestContext, rootOf } from "./held_request.mjs";
+import {
+  delegatorEndpointId,
+  requestContext,
+  rootOf,
+} from "./held_request.mjs";
 import {
   createDeliveriesForChannelRoutes,
   createDeliveriesForRecipients,
@@ -19,6 +23,7 @@ import {
   pushLiveDeliveryEvents,
   withIdempotency,
 } from "./ops/message_shared.mjs";
+import { refusesCopy } from "./channel_consumer_liveness.mjs";
 import { insertEffectRow } from "./lifecycle_transition.mjs";
 import { publishPresentation } from "./ops/listener_operations.mjs";
 import { resolveOriginRouteId } from "./origin_route_resolution.mjs";
@@ -82,7 +87,7 @@ function wakeBody(rootId, rewake) {
   return `${head} ${heldRule(rootId)}`;
 }
 
-// `work.note` ({ key, body, notice }) replaces the wake's own text (ac-4p2j0).
+// `work.note` ({ key, body, notice }) replaces the wake's own text.
 export function deliverWake(context, wake, work) {
   const { db } = context;
   const { root, opening, rewake, note } = work;
@@ -118,7 +123,8 @@ export function deliverWake(context, wake, work) {
   });
 }
 
-function userRoute(db, work) {
+function userRoute(context, work) {
+  const { db } = context;
   const routeId = resolveOriginRouteId(db, {
     conversationId: work.root.conversation_id,
     inReplyToMessageId: work.opening.id,
@@ -132,11 +138,15 @@ function userRoute(db, work) {
         WHERE r.id = ? AND r.state = 'active' AND a.status = 'active' AND e.state IN ('idle', 'busy')`,
     )
     .get(routeId);
-  return route?.capabilities.includes('"send"') ? route : { unavailable: true };
+  return route?.capabilities.includes('"send"') &&
+    !refusesCopy(context, route, work.root.conversation_id)
+    ? route
+    : { unavailable: true };
 }
 
 // The requester hears it through the channel the request came in on.
-function noticeUser(db, wake, work) {
+function noticeUser(context, wake, work) {
+  const { db } = context;
   const { root, opening, route } = work;
   const text =
     work.notice?.text ?? (work.launchFailed ? USER_LAUNCH_NOTICE : USER_NOTICE);
@@ -164,6 +174,7 @@ function noticeUser(db, wake, work) {
         routes: [route],
         replyTargetEndpointId: wake.endpoint_id,
         replyTargetMustBeSender: false,
+        liveness: context,
       });
       return { liveDeliveries };
     },
@@ -221,14 +232,20 @@ function noticeAgent(context, wake, work) {
   });
 }
 
-// `work.notice` ({ key, text, type }) replaces the wake notice copy (ac-4p2j0).
-export function noticeRequester(context, wake, work) {
-  const route = userRoute(context.db, work);
+// `work.notice` ({ key, text, type }) replaces the wake notice copy. A delegation's requester is the
+// session that delegated it, never the user above.
+export function noticeRequester(context, wake, request) {
+  const delegator = delegatorEndpointId(context.db, wake.attempt_id);
+  const delegated = delegator !== undefined;
+  const work = delegated
+    ? { ...request, requesterEndpointId: delegator }
+    : request;
+  const route = delegated ? null : userRoute(context, work);
   const toAgent = !route && work.requesterEndpointId;
   if (toAgent) return { to: "agent", sent: noticeAgent(context, wake, work) };
   if (!route || route.unavailable)
     return { to: route ? "user_unavailable" : "none", sent: {} };
-  const sent = noticeUser(context.db, wake, { ...work, route });
+  const sent = noticeUser(context, wake, { ...work, route });
   return { to: "user", sent };
 }
 

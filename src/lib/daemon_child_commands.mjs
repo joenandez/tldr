@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { dirname, resolve } from "node:path";
+import { INBOX_KEY_ENV } from "./daemon_broker_inbox_key.mjs";
 import { resolveNodeExecutable } from "./node_exec.mjs";
 
 export const LEASE_DEADLINE_ENV = "TLDR_CHANNEL_LEASE_DEADLINE_MS";
@@ -183,9 +184,11 @@ export function runInboxPollChild({
   signal,
   timeoutMs,
   leaseDeadlineMs = null,
+  inboxKey = null,
 } = {}) {
   // A strict channel lease ends at leaseDeadlineMs: the child never starts a
-  // poll after it and is killed at it (acad-43).
+  // poll after it and is killed at it. inboxKey (macOS) is the leased
+  // inbox: the child refuses to poll if the broker's bound inbox no longer has it.
   return runHelmTasksJsonChild({
     schedulerScriptPath,
     scope,
@@ -193,14 +196,16 @@ export function runInboxPollChild({
     signal,
     timeoutMs: leaseChildTimeoutMs(timeoutMs, leaseDeadlineMs),
     args: ["__tldr-agent-channel-poll", "--mode", "inbound"],
-    env:
-      leaseDeadlineMs === null
+    env: {
+      ...(leaseDeadlineMs === null
         ? {}
-        : { [LEASE_DEADLINE_ENV]: String(leaseDeadlineMs) },
+        : { [LEASE_DEADLINE_ENV]: String(leaseDeadlineMs) }),
+      ...(inboxKey === null ? {} : { [INBOX_KEY_ENV]: inboxKey }),
+    },
   });
 }
 
-// answerOnly: the answer email lane's drain, tier 1 claims only (ac-jfv.74.1).
+// answerOnly: the answer email lane's drain, tier 1 claims only.
 export function runOutboundDrainChild({
   schedulerScriptPath,
   scope,

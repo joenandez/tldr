@@ -7,6 +7,8 @@ import { createHeld } from "./held.mjs";
 import { createHub } from "./hub.mjs";
 import { jsonLog, realClock } from "./log.mjs";
 import { DEFAULT_CLIENT_IP_HEADER, MAX_UNHELLOED } from "./limits.mjs";
+import { createIssuers } from "./issuers.mjs";
+import { createPoller } from "./revocations.mjs";
 import { handleConnection } from "./session.mjs";
 import { createWaker } from "./waker.mjs";
 
@@ -26,6 +28,8 @@ export function createRelay({
   maxPending = MAX_PENDING,
   maxUnhelloed = MAX_UNHELLOED,
   clientIpHeader = DEFAULT_CLIENT_IP_HEADER,
+  issuers = createIssuers({ now: clock.now }), // No keys = signed tokens refused
+  feed = null, // { url, secretFile, iss, fetch? }; null = no revocation poll
 }) {
   const hub = createHub(store);
   const held = createHeld({ store, nudge: hub.nudge });
@@ -53,7 +57,9 @@ export function createRelay({
     unhelloed: new Set(),
     maxUnhelloed,
     clientIpHeader,
+    issuers,
   };
+  const poller = feed ? createPoller(ctx, feed) : null;
   const server = createServer(httpHandler(ctx));
   const wss = new WebSocketServer({
     noServer: true,
@@ -92,12 +98,15 @@ export function createRelay({
       port: bound,
       waker: Boolean(hook),
       durable: Boolean(durable),
+      issuer_feed: Boolean(feed),
     });
+    await poller?.start(); // the first poll is a full fetch; a down feed costs at most its timeout
     return { port: bound };
   }
 
   async function close() {
     clock.clearTimeout(maint);
+    poller?.stop();
     waker.stop();
     for (const ws of wss.clients) ws.terminate(); // including sockets that never said hello
     wss.close();
@@ -105,5 +114,5 @@ export function createRelay({
     server.closeAllConnections();
   }
 
-  return { listen, close, hub, waker, held, server };
+  return { listen, close, hub, waker, held, server, poller };
 }

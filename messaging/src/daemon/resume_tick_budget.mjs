@@ -1,5 +1,5 @@
 // The resumer tick holds the daemon's event loop, and accept + handshake run only between ticks. Under host load a
-// tick's wall time is many times its CPU time (ac-uzvtr: 2.7 s CPU in a 158 s profile, clients refused after 10 s),
+// tick's wall time is many times its CPU time (2.7 s CPU in a 158 s profile, clients refused after 10 s),
 // so the candidate loop is bounded in wall-clock time.
 //
 // What is bounded: the candidate loop only. The preamble before it (watch reconciliation, successor materialisation,

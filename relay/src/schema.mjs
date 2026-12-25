@@ -26,11 +26,16 @@ CREATE TABLE IF NOT EXISTS wake_log (
   host_id TEXT NOT NULL, called_at TEXT NOT NULL, result TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS wake_log_host ON wake_log (host_id, called_at);
--- acad-43: agent homes (first claim of an (id, uid) pins it) and channel leases. epoch is an integer, monotonic per row.
--- state is free text on purpose: 'moving' and 'released' (and acad-46's reassign) need no migration.
+-- Agent homes (first claim of an (id, uid) pins it) and channel leases. epoch is an integer, monotonic per row.
+-- state is free text on purpose: 'moving' and 'released' (and a later reassign) need no migration.
 CREATE TABLE IF NOT EXISTS agent_homes (
   agent_id TEXT PRIMARY KEY, uid TEXT NOT NULL, home_host TEXT NOT NULL REFERENCES hosts(host_id),
   epoch INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'active', updated_at TEXT NOT NULL
+);
+-- Per signed-issuer subject, tokens with iat < revoked_before are void. Monotonic.
+CREATE TABLE IF NOT EXISTS issuer_revocations (
+  iss TEXT NOT NULL, sub TEXT NOT NULL, revoked_before TEXT NOT NULL, kind TEXT NOT NULL, jti TEXT,
+  received_at TEXT NOT NULL, PRIMARY KEY (iss, sub)
 );
 CREATE TABLE IF NOT EXISTS channel_leases (
   channel_key TEXT PRIMARY KEY, owner_host TEXT NOT NULL REFERENCES hosts(host_id),
@@ -58,9 +63,16 @@ export function migrate(db) {
     .some((c) => c.name === "quarantined_at");
   if (!hasQuarantine)
     db.exec("ALTER TABLE mailbox ADD COLUMN quarantined_at TEXT");
-  // acad-110: why a host was retired, and the host a re-enroll token replaces.
+  // Why a host was retired, and the host a re-enroll token replaces.
   addColumn(db, "hosts", "revoked_reason");
   addColumn(db, "enroll_tokens", "replaces");
+  // A host enrolled by a signed token is bound to its issuer subject. NULL = local host.
+  // token_iat: the iat (s) of the token that created a signed host; `remove` retires by it.
+  for (const c of ["issuer", "subject", "scope", "account", "token_iat"])
+    addColumn(db, "hosts", c);
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS hosts_subject ON hosts (issuer, subject) WHERE subject IS NOT NULL AND revoked_at IS NULL",
+  );
 }
 
 function addColumn(db, table, col) {

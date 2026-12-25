@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { URL } from "node:url";
 
 import { helmHome } from "./store.mjs";
+import { createCrashLoopCheck } from "./tldr_agent_helm_service_wait.mjs";
 import {
   tldrAgentSourceIdentity,
   readTldrAgentRuntimeSchemaVersion,
@@ -326,6 +327,7 @@ export async function waitForTldrAgentHealth({
   expectedRuntimeIdentity = null,
 } = {}) {
   const deadline = now() + timeoutMs;
+  const crashLooping = createCrashLoopCheck();
   while (now() < deadline) {
     try {
       const currentDaemon =
@@ -335,6 +337,9 @@ export async function waitForTldrAgentHealth({
           : daemon;
       const launchdPid = Number(currentDaemon?.pid);
       if (!Number.isInteger(launchdPid) || launchdPid <= 0) {
+        if (crashLooping(currentDaemon?.raw ?? "")) {
+          return { ready: false, port, reason: "crash_loop" };
+        }
         // eslint-disable-next-line no-await-in-loop -- readiness probes are bounded and serialized.
         await delay(Math.min(100, Math.max(1, deadline - now())));
         continue;
@@ -342,7 +347,7 @@ export async function waitForTldrAgentHealth({
       const remaining = Math.max(1, deadline - now());
       // eslint-disable-next-line no-await-in-loop -- each probe observes one local health response.
       const response = await fetchImpl(`http://127.0.0.1:${port}/livez`, {
-        signal: AbortSignal.timeout(Math.min(500, remaining)),
+        signal: AbortSignal.timeout(Math.min(5_000, remaining)),
       });
       if (response.ok !== true && Number(response.status) !== 503) {
         // eslint-disable-next-line no-await-in-loop -- readiness probes are bounded and serialized.

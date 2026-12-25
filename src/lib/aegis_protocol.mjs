@@ -12,6 +12,9 @@ const OPERATIONS = new Map([
   ["version", []],
   ["status_safe", []],
   ["setup_state_safe", []],
+  // Additive: a new read instead of a new status_safe field, because
+  // every decoder here and in Rust rejects extra keys on a known result kind.
+  ["inbox_key_safe", []],
   ["submit_verification_code", [["code", "code", 8, true]]],
   ["resend_verification_code", []],
   [
@@ -229,6 +232,7 @@ function validateResult(result) {
     version: ["kind", "min_version", "max_version"],
     health: ["kind", "status"],
     status_safe: ["kind", "status"],
+    inbox_key_safe: ["kind", "inbox_key"],
     setup_state_safe: [
       "kind",
       "state",
@@ -272,6 +276,15 @@ function validateResult(result) {
     if (typeof result.status !== "string")
       throw new ProtocolError("INVALID_REQUEST");
     return { kind: result.kind, status: result.status };
+  }
+  if (result.kind === "inbox_key_safe") {
+    // 16 hex of sha256(inbox id), computed in the broker: never the id.
+    if (
+      typeof result.inbox_key !== "string" ||
+      !/^[0-9a-f]{16}$/u.test(result.inbox_key)
+    )
+      throw new ProtocolError("INVALID_REQUEST");
+    return { kind: "inbox_key_safe", inbox_key: result.inbox_key };
   }
   if (result.kind === "setup_state_safe") {
     if (

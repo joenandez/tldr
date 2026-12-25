@@ -82,7 +82,7 @@ function spawnChild(childPath, env) {
   });
 }
 
-// The warm child of the email notice lane (ac-jfv.74.1): started on the first request, kept for
+// The warm child of the email notice lane: started on the first request, kept for
 // every later one, restarted after a crash or a timeout with backoff, and killed with its process
 // group by stop() (daemon stop). One request at a time: the lane is one tick at a time.
 // request({ wake, timeoutMs }) resolves { ok: true, outbound } or { ok: false, error } where error

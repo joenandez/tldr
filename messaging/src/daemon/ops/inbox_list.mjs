@@ -133,7 +133,7 @@ export const inboxListOp = {
     const unreadOnly = Boolean(payload.unread_only);
 
     // The WHERE holds only the filters present: a `(? IS NULL OR col = ?)` term cannot be sought, so
-    // it sent the plan to every delivery in the database (ac-srg29.5). Unread means receivable by one of
+    // it sent the plan to every delivery in the database. Unread means receivable by one of
     // these endpoints: message.receive skips failed deliveries and read ones are done, so for an unread
     // listing those rows are dropped BEFORE collapsing. Otherwise a failed or read copy on a sibling
     // endpoint would outrank a still-pending copy and hide a message the pending endpoint can receive
@@ -211,7 +211,7 @@ export const inboxListOp = {
 
     // Map insertion order is the query's receive order (a repeat sighting of a
     // message keeps its first position); never re-sort by message time.
-    // Unread closed work goes last, as message.receive admits it (ac-jfv.217).
+    // Unread closed work goes last, as message.receive admits it.
     const listed = [...byMessage.values()];
     let messages = [...listed.filter((m) => !closedUnread.has(m.message_id)), ...listed.filter((m) => closedUnread.has(m.message_id))];
     messages = messages.slice(0, limit);

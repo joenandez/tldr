@@ -291,7 +291,7 @@ export const endpointRegisterOp = {
     if (typeof principalId !== 'string' || principalId.length === 0) {
       throw new TightbeamError('malformed_request', 'principal_id is required and must be a string', { field: 'principal_id' });
     }
-    for (const field of ['provider_session_id', 'authority_reference', 'launch_token', 'academy_agent_name', 'academy_permission_mode', 'placeholder_endpoint_id', 'host_name', 'host_ref']) {
+    for (const field of ['provider_session_id', 'authority_reference', 'launch_token', 'academy_agent_name', 'academy_permission_mode', 'placeholder_endpoint_id', 'host_name', 'host_ref', 'helm_run_id', 'helm_job_id']) {
       const value = payload[field];
       if (value !== undefined && value !== null && typeof value !== 'string') {
         throw new TightbeamError('malformed_request', `${field} must be a string when present`, { field });
@@ -354,6 +354,14 @@ export const endpointRegisterOp = {
     if (hostRef !== null && !HOST_REF_PATTERN.test(hostRef)) {
       throw new TightbeamError('malformed_request', 'host_ref must be at most 128 of [A-Za-z0-9._:-] when present', { field: 'host_ref' });
     }
+    // The Helm run and job that created the session. Evidence for the resumer's scheduled-resume plan, never a launch input.
+    const [helmRunId, helmJobId] = ['helm_run_id', 'helm_job_id'].map((field) => {
+      const value = payload[field] ?? null;
+      if (value !== null && !HOST_REF_PATTERN.test(value)) {
+        throw new TightbeamError('malformed_request', `${field} must be at most 128 of [A-Za-z0-9._:-] when present`, { field });
+      }
+      return value;
+    });
     // The canonicalization contract is injected from the registry snapshot
     // on the context (plan W1 «Canonical ids and legacy equivalence»).
     // New rows store the CANONICAL id when the runtime is known; an
@@ -419,7 +427,7 @@ export const endpointRegisterOp = {
                 principalId, authorityName, appId: connection.appId, hint: placeholderHint,
                 storedSpellings: expandStoredRuntimeIds([storedRuntime], acceptedStoredIds),
               });
-        // A placeholder the daemon is cold-starting a hinted child for is that child's (ac-asrmm).
+        // A placeholder the daemon is cold-starting a hinted child for is that child's.
         const candidates = placeholderHint ? adoptable : withoutDaemonReserved(context, adoptable, { principalId, providerSessionId, launchToken, ownerProcess });
         candidateCount = candidates.length;
         if (candidates.length > 0) {
@@ -432,7 +440,8 @@ export const endpointRegisterOp = {
           const changed = context.db
             .prepare(
               `UPDATE endpoints SET provider_session_id = ?, state = 'idle', launch_mode = ?, academy_agent_name = COALESCE(academy_agent_name, ?), academy_permission_mode = ?,
-                    host_name = ?, host_ref = ?,
+                    host_name = ?, host_ref = ?, helm_run_id = CASE WHEN helm_run_id IS NULL AND helm_job_id IS NULL THEN ? ELSE helm_run_id END,
+                    helm_job_id = CASE WHEN helm_run_id IS NULL AND helm_job_id IS NULL THEN ? ELSE helm_job_id END,
                     process_generation = COALESCE(process_generation, 0) + 1,
                     owner_epoch = owner_epoch + 1, owner_launch_token = ?,
                     owner_process_pid = ?, owner_process_start_identity = ?, owner_process_group_id = ?, owner_process_capture_source = ?,
@@ -441,7 +450,7 @@ export const endpointRegisterOp = {
                 WHERE id = ? AND provider_session_id IS NULL AND state NOT IN ('closed', 'retiring', 'takeover_pending')`,
             )
             .run(
-              providerSessionId, launchMode, academyAgentName, academyPermissionMode, hostName, hostRef, launchToken,
+              providerSessionId, launchMode, academyAgentName, academyPermissionMode, hostName, hostRef, helmRunId, helmJobId, launchToken,
               ownerProcess?.pid ?? null, ownerProcess?.start_identity ?? null, ownerProcess?.process_group_id ?? null, ownerProcess?.capture_source ?? null,
               ownerProcess?.pid ?? null, now, candidates[0].id,
             );
@@ -517,9 +526,9 @@ export const endpointRegisterOp = {
         context.db
           .prepare(
             `INSERT INTO endpoints
-              (id, principal_id, authority_name, provider_session_id, state, runtime, launch_mode, authority_reference, academy_agent_name, academy_permission_mode, host_name, host_ref, created_by_app_id, process_generation, owner_epoch, owner_launch_token,
+              (id, principal_id, authority_name, provider_session_id, state, runtime, launch_mode, authority_reference, academy_agent_name, academy_permission_mode, host_name, host_ref, helm_run_id, helm_job_id, created_by_app_id, process_generation, owner_epoch, owner_launch_token,
                owner_process_pid, owner_process_start_identity, owner_process_group_id, owner_process_capture_source, owner_process_generation, created_at, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           // A session-backed first registration is a live runtime taking
           // ownership: generation 1 and epoch 1. A sessionless placeholder
@@ -528,7 +537,7 @@ export const endpointRegisterOp = {
           // A sessionless placeholder is nobody's launch yet, so it carries
           // no owner token either; the adoption seam above stamps one.
           .run(
-            endpointId, principalId, authorityName, providerSessionId, initialState, storedRuntime, launchMode, authorityReference, academyAgentName, academyPermissionMode, hostName, hostRef, connection.appId,
+            endpointId, principalId, authorityName, providerSessionId, initialState, storedRuntime, launchMode, authorityReference, academyAgentName, academyPermissionMode, hostName, hostRef, helmRunId, helmJobId, connection.appId,
             providerSessionId === null ? null : 1, providerSessionId === null ? 0 : 1, providerSessionId === null ? null : launchToken,
             ownerProcess?.pid ?? null, ownerProcess?.start_identity ?? null, ownerProcess?.process_group_id ?? null, ownerProcess?.capture_source ?? null, ownerProcess ? 1 : null,
             now, now,
@@ -596,7 +605,7 @@ export const endpointRegisterOp = {
           },
         };
       }
-      // ac-x09n0: adopt a pending takeover or nothing; never fall through to the live-owner restamp below (ac-jfv.318: unless lostRegisterOverExitedOwner).
+      // Adopt a pending takeover or nothing; never fall through to the live-owner restamp below (unless lostRegisterOverExitedOwner).
       if (payload.takeover_only === true && !lostRegisterOverExitedOwner(existing, ownerProcess)) {
         const reason = existing.state === 'takeover_pending' ? 'takeover_not_adoptable' : 'endpoint_not_takeover_pending';
         throw new TightbeamError('identity_conflict', `endpoint (${authorityName}, ${providerSessionId}) has no availability takeover this launch can adopt`, { field: 'launch_token', reason });
@@ -722,6 +731,10 @@ export const endpointRegisterOp = {
       if (!bindingReplaced && ownerProcess === null) clearUnprovenPermissionMode(context, existing.id, academyPermissionMode);
       if (academyAgentName !== null) {
         context.db.prepare('UPDATE endpoints SET academy_agent_name = COALESCE(academy_agent_name, ?) WHERE id = ?').run(academyAgentName, existing.id);
+      }
+      // The first registration wins as a pair: a resumed child registers without HELM_* (resumer childEnv), and a later pair never mixes with a stored half.
+      if (helmRunId !== null || helmJobId !== null) {
+        context.db.prepare('UPDATE endpoints SET helm_run_id = ?, helm_job_id = ? WHERE id = ? AND helm_run_id IS NULL AND helm_job_id IS NULL').run(helmRunId, helmJobId, existing.id);
       }
       if (!bindingReplaced && (hostName !== null || hostRef !== null)) {
         context.db.prepare('UPDATE endpoints SET host_name = COALESCE(host_name, ?), host_ref = COALESCE(host_ref, ?) WHERE id = ?').run(hostName, hostRef, existing.id);

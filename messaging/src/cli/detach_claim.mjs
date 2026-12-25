@@ -2,7 +2,7 @@
 // The foreground claims the per-session+verb lock, spawns the worker, then names
 // the worker's pid as the owner; the worker adopts the claim on start. Under
 // load the worker can adopt, run and release before the foreground names it
-// (ac-jfv.277), so naming an owner succeeds only while the claim still holds
+// so naming an owner succeeds only while the claim still holds
 // the lock, and never replaces a later holder's owner.
 import fs from "node:fs";
 import path from "node:path";

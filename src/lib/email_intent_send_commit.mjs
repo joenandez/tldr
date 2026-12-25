@@ -48,7 +48,7 @@ export async function openHookClient(stateRoot) {
       },
     );
   }
-  // Explicit budget: this runs in a long-lived process, so not the per-process retry pool (ac-jfv.313).
+  // Explicit budget: this runs in a long-lived process, so not the per-process retry pool.
   const client = await connect(stateRoot, {
     retryBudgetMs: REFUSED_RETRY_BUDGET_MS,
   });

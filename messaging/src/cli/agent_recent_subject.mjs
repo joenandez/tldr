@@ -1,4 +1,4 @@
-// ac-jfv.332 (3): a result sent as a new message to the user opens a second thread for one request.
+// A result sent as a new message to the user opens a second thread for one request.
 // `send --to user` under the subject of a user request this session's lineage closed in the last
 // 24 h is refused, naming the command that posts in that request's thread. Refuse, never reroute:
 // the agent sees where the message goes. Exact match after trim, lowercase, collapsed spaces and

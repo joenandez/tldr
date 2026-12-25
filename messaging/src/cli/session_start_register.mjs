@@ -83,7 +83,7 @@ export async function runSessionStartRegistration({
     });
     let endpoint;
     let deferredBusy = false;
-    // The prompt record is per launch (ac-os0zc): this launch's deferred prompt, never another's.
+    // The prompt record is per launch: this launch's deferred prompt, never another's.
     const ctx = {
       paths: launchPaths(paths, identity.launch_token),
       identity,

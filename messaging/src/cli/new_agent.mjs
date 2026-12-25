@@ -110,7 +110,7 @@ export async function prepareNewAgent(client, session, target, { log = debugLog,
     log({ event: 'agent_new.register', params: { runtime }, result: { principal_id: remembered.principal_id, endpoint_id: remembered.endpoint_id }, status: 'replayed' });
     return newAgentTarget(remembered);
   }
-  await beforeWrite?.(); // send once (ac-jfv.326): a retried send registers no second placeholder
+  await beforeWrite?.(); // send once: a retried send registers no second placeholder
   const started = Date.now();
   const principal = await client.request('principal.register', { authority_name: session.authority_name, external_principal_ref: `${runtime}:${cwd}` });
   const registeredAfter = new Date().toISOString();

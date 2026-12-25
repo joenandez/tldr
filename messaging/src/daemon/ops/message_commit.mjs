@@ -12,6 +12,7 @@
 
 import { commitMessageWithEffect } from '../lifecycle_transition.mjs';
 import { requireParentWorkHolder } from '../parent_work.mjs';
+import { noteRouteInbound } from '../channel_consumer_liveness.mjs';
 
 export const messageCommitOp = {
   name: 'message.commit',
@@ -20,6 +21,8 @@ export const messageCommitOp = {
   handler(context, payload, connection) {
     requireParentWorkHolder(context, connection, payload);
     const { result } = commitMessageWithEffect(context, connection, payload);
+    // The engine accepted an inbound message on this route from its own app: the route's consumer is alive.
+    if (typeof payload?.origin_channel_route_id === 'string') noteRouteInbound(context.db, payload.origin_channel_route_id);
     return { result };
   },
 };

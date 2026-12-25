@@ -1,4 +1,4 @@
-// Notice episode rules (ac-jfv.330): how holds group into provider:reason episodes, and when an episode ends.
+// Notice episode rules: how holds group into provider:reason episodes, and when an episode ends.
 // A hold that expires at its slot's deadline and comes back next slot is the same limit, so an episode outlives its
 // holds until the limit is really gone: a later success of a job it held, or its known reset passing. With no known
 // reset it waits IDLE_CAP_MS for a hold to come back. Only a held job's success is proof: a job that fell back to

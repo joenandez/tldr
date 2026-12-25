@@ -67,7 +67,7 @@ function liveActiveRuns(scopes) {
 
 // launchd's kickstart -k and bootout signal only the job's own process group,
 // and Helm spawns every run detached (its own group), so the run itself
-// outlives a restart (ac-4ow1m; probe: k1k work/ac-4ow1m/probe). What a
+// outlives a restart. What a
 // restart does kill is the run's launcher, which may still hold its output
 // pipes, its startup observer, or its timeout_sec timer. So a run is safe only
 // once its launcher is gone (parent is launchd, ppid 1): the next daemon's

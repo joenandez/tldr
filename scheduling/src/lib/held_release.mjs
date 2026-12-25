@@ -2,6 +2,7 @@
 import { statSync } from "node:fs";
 import { startHeldRun } from "./dispatch_held_run.mjs";
 import { providerOf } from "./held_at_exit.mjs";
+import { delegationFor } from "./provider_delegation.mjs";
 import { syncNoticeEpisodes } from "./held_episodes.mjs";
 import { pickNoticeSender, sendHeldNotice } from "./held_notice.mjs";
 import { expireHolds } from "./held_release_expire.mjs";
@@ -44,11 +45,16 @@ export function lastSuccessOf(scope, job) {
     (e) => e.kind === "completed" && e.status === "success" && e.session_id,
   );
   if (!done) return null;
-  // Never pin a guessed runtime: a wrong session/runtime pair is an identity the messaging layer never saw.
-  // The runtime that ran is the completed event's `agent`; an older event without one falls back to the stored
-  // provider (a followed Academy job's stored runtime may be stale, so only new events are exact).
+  // Pin the runtime that ran: the attempt's captured runtime, else the completed event's `agent`.
+  // A delegated provider's configured runtime is a guess for that session: never pair it, a wrong
+  // session/runtime pair is an identity the messaging layer never saw.
   const runtime =
-    done.payload?.agent ?? providerOf(job) ?? job.state?.held?.provider ?? null;
+    done.actual_runtime ??
+    done.payload?.actual_runtime ??
+    done.payload?.agent ??
+    (delegationFor(job.execution_hints?.provider)
+      ? null
+      : (providerOf(job) ?? job.state?.held?.provider ?? null));
   if (!runtime) return null;
   return { session_id: done.session_id, runtime, at: done.ts };
 }

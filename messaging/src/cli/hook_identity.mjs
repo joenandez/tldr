@@ -679,6 +679,18 @@ export function resolveHostBinding(env = process.env, { log } = {}) {
 }
 
 /**
+ * The Helm run and job that created this session, from HELM_RUN_ID / HELM_JOB_ID. Evidence only: the
+ * values are trimmed names that must fit the host-ref charset and bound; anything else is null, never a launch input.
+ */
+export function resolveHelmRunBinding(env = process.env) {
+  const read = (field) => {
+    const value = typeof env[field] === 'string' ? env[field].trim() : '';
+    return HOST_REF_PATTERN.test(value) ? value : null;
+  };
+  return { helm_run_id: read('HELM_RUN_ID'), helm_job_id: read('HELM_JOB_ID') };
+}
+
+/**
  * One evidence phase: every record whose declared hints match, in registry
  * order. Two different runtimes matching is refused by name — picking the
  * first would let a Grok or Muse hook reading Claude-shaped config resolve

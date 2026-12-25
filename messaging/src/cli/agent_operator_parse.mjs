@@ -21,9 +21,13 @@ function take(args, name, { boolean = false } = {}) {
 
 function readOperator(args, parsed, fail) {
   const operator = take(args, "operator", { boolean: true });
-  if (operator === undefined) return;
+  if (operator === undefined) {
+    if (parsed.workIds)
+      fail("repeated --work is an operator read: add --operator");
+    return;
+  }
   if (operator !== true) fail("--operator does not take a value");
-  if (parsed.command === "status" && !parsed.workId)
+  if (parsed.command === "status" && !parsed.workId && !parsed.workIds)
     fail("--operator reads one work: use --work <work_id>");
   if (parsed.waitDeliveryMs)
     fail("--operator cannot be combined with --wait-delivery");
@@ -45,6 +49,19 @@ function readTimeout(args, parsed, fail) {
 export function parseOperatorFlags(args, parsed, fail) {
   readOperator(args, parsed, fail);
   readTimeout(args, parsed, fail);
+}
+
+/** Reads `status`'s --work (repeatable for the operator batch read) or --message onto `parsed`. */
+export function parseStatusTarget(args, parsed, { takeFlag, takeMany, usage }) {
+  const works = takeMany(args, "work");
+  parsed.workId = works.length > 1 ? undefined : works[0];
+  parsed.messageId = takeFlag(args, "message");
+  const one =
+    works.length > 1
+      ? !parsed.messageId && works.every(Boolean)
+      : Boolean(parsed.workId) !== Boolean(parsed.messageId);
+  if (!one) usage("status requires exactly one of --work or --message");
+  if (works.length > 1) parsed.workIds = works;
 }
 
 /** Reads --work and --by off `args` onto `parsed`; `required` and `usage` are the agent parser's. */

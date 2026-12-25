@@ -6,14 +6,14 @@ export const DEFAULT_TLDR_AGENT_CHILD_GRACE_MS = 5000;
 export const DEFAULT_TLDR_AGENT_OUTBOUND_TIMEOUT_MS = 120_000;
 // One Slack tick (claim and post) has its own deadline instead of the shared phase limit:
 // under load the claim handshake alone can pass 35 s, and cutting a post off after Slack
-// took it would post it twice (ac-jfv.59). The settle margin covers the complete/release call.
+// took it would post it twice. The settle margin covers the complete/release call.
 export const DEFAULT_TLDR_AGENT_SLACK_POST_TIMEOUT_MS = 120_000;
 export const TLDR_AGENT_SLACK_SETTLE_MS = 30_000;
 // A look for a post Slack may hold (conversations.history/replies) gets this long.
 export const TLDR_AGENT_SLACK_LOOKUP_MS = 10_000;
 // The phase's budget for the claim stage (preflight, route list, claim). It is not a kill: a claim
 // CLI killed after Tightbeam committed would orphan the delivery for its lease and count an
-// attempt (ac-jfv.59 r6). The post deadline starts only once the claim is in hand.
+// attempt. The post deadline starts only once the claim is in hand.
 export const TLDR_AGENT_SLACK_CLAIM_MS = 60_000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 // Tightbeam owns reply obligations and dispatch. The tldr; daemon retains only
@@ -83,7 +83,7 @@ export const tldrAgentSlackClaimLease = (postTimeoutMs) =>
   tldrAgentSlackOutboundPhaseTimeout(postTimeoutMs) +
   TLDR_AGENT_SLACK_SETTLE_MS;
 
-// The answer Slack lane (tier 1, answers to the user; ac-jfv.74.1): one tick at a time, a short
+// The answer Slack lane (tier 1, answers to the user): one tick at a time, a short
 // lease and its own backoff file. A lost claim returns in `leaseMs`, the post is cut at
 // `postTimeoutMs`, and post + look + two settle calls end inside the lease (postBudget), so the
 // post keeps its whole 10 s. A `complete` that misses its bound only leaves the delivery to be
@@ -99,8 +99,8 @@ export const TLDR_AGENT_SLACK_ANSWER = Object.freeze({
 
 // The notice Slack lane (tier 0, busy and resume_failed notices): a notice is due 120 s after the
 // user's message and must reach the user inside 2:15 (135 s). It is inserted (the watermark moves)
-// <= 1 s after it is due (sweep). Claims measured up to c = 4.2 s at load 120-130 (ac-jfv.81 r4).
-// Worst cases at c = 4.2 s (claim measured at load 120-130, ac-jfv.81 r4), post 8 s, seconds after
+// <= 1 s after it is due (sweep). Claims measured up to c = 4.2 s at load 120-130.
+// Worst cases at c = 4.2 s (claim measured at load 120-130), post 8 s, seconds after
 // the due time (120 s); the user-route watermark moves on every insert, so claims in flight stay at
 // 2 (notice_pump.mjs: one more claim beside the one in flight when the stamp moves, none for a
 // chain successor). Main runs one claim at a time and ends the tick at its idle claim; the next
@@ -131,9 +131,9 @@ export const TLDR_AGENT_SLACK_NOTICE = Object.freeze({
 // ANSWER_WINDOW has passed. Its phase then holds the worst delivery claimed at the window's end:
 // the whole claim path (preflight, refresh and claim CLI share one deadline, `leaseMs`, 30 s, from
 // the claim's start), plus the lease the delivery holds from its commit, in which post, look and a
-// complete that may run to the lease end (ac-jfv.81) all end, plus one settle call (`settleMs`)
+// complete that may run to the lease end all end, plus one settle call (`settleMs`)
 // that begins at the lease end. Window + 2 x lease + settle, so a tick never overruns its phase
-// on the claim path (ac-jfv.81 r4: before, window + 2 x lease left no margin).
+// on the claim path (before, window + 2 x lease left no margin).
 export const TLDR_AGENT_SLACK_ANSWER_WINDOW_MS = 30_000;
 export const tldrAgentSlackAnswerClaimWindowMs = () =>
   TLDR_AGENT_SLACK_ANSWER_WINDOW_MS;
@@ -183,7 +183,7 @@ export async function runSequentialTldrAgentMailPhases({
   return results;
 }
 
-// The answer EMAIL lane (tier 1; ac-jfv.74.1) drains the answers to the user in its own short
+// The answer EMAIL lane (tier 1) drains the answers to the user in its own short
 // child, one tick at a time. One drain is claim + one send + complete. The Aegis send is bounded
 // at 25 s and the complete is a Tightbeam CLI call, so a send and its complete (40 s) are what the
 // drain must have left before it claims again. A child cut off mid-send is safe: the delivery's

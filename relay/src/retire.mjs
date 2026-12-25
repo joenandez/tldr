@@ -1,4 +1,4 @@
-// acad-110: the one writer that retires a host identity (revoke, or replaced by a re-enroll). A retired
+// The one writer that retires a host identity (revoke, or replaced by a re-enroll). A retired
 // host gets no new mail (frames refuse unknown_host) and no wakes (the waker skips revoked hosts); here its
 // queued mail fails back to each sender as a `rejected` receipt, its rows are acked, and its wake state is
 // cleared, all in the caller's transaction. Retiring twice changes nothing.

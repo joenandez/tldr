@@ -1,4 +1,4 @@
-// Post-auth handlers for the acad-43 request/answer frames: home.claim|release -> home.status,
+// Post-auth handlers for the home and lease request/answer frames: home.claim|release -> home.status,
 // lease.acquire|renew|release -> lease.status. Answers only; the relay never sends these unasked.
 // The uid is a secret-ish pin: it is never logged.
 const wire = ({ id, uid, mine, epoch }) => ({ id, uid, mine, epoch });

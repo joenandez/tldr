@@ -75,7 +75,7 @@ function parsePayload(payload) {
   };
 }
 
-// ac-jfv.116: what the reconciler's last pass saw of this owner (daemon memory;
+// What the reconciler's last pass saw of this owner (daemon memory;
 // a fact about one exact owner: same pid, start identity and generation, so a
 // replaced process drops it) and, for a busy owner, what it is doing. A held
 // background Stop comes from the listener row. Null when nothing is known.
@@ -104,7 +104,7 @@ function projection(context, row) {
     provider_session_id: row.provider_session_id ?? null,
     state: row.state,
     process_generation: row.process_generation ?? null,
-    // A digest, never the token: a hook tells another launch's custody from its own (ac-x09n0).
+    // A digest, never the token: a hook tells another launch's custody from its own.
     owner_launch_digest: row.owner_launch_token ? `sha256:${createHash('sha256').update(row.owner_launch_token, 'utf8').digest('hex')}` : null,
     launch_mode: row.launch_mode ?? null,
     authority_reference: row.authority_reference ?? null,

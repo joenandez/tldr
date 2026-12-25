@@ -1,4 +1,4 @@
-// The connector's home and lease sync (acad-43), one tick per session loop turn:
+// The connector's home and lease sync, one tick per session loop turn:
 //  - claim the host's agents (R/agents.json) on connect, every 30 s, and when the file changes;
 //  - renew the channel leases (R/channels.json) every 10 s;
 //  - write R/homes.json and R/leases.json for Academy and the tldr daemon.

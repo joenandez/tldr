@@ -12,17 +12,20 @@ import {
 import { resolveNodeExecutable } from "./node_exec.mjs";
 import {
   appendActivityEvent,
-  projectHealthStreamState,
   trackHealthTransition,
 } from "./activity_stream.mjs";
 import {
   helmHome,
-  loadRuntime,
   readJsonIfExists,
   resolveScope,
   writeJsonAtomic,
 } from "./store.mjs";
-import { markDispatchObserved, runtimeHealth } from "./runtime.mjs";
+import { markDispatchObservedIdle } from "./runtime.mjs";
+import {
+  createPhaseHeartbeat,
+  daemonProgressStaleAfterMs,
+  projectRegisteredScopeHealth,
+} from "./daemon_tick_phases.mjs";
 import { reapStaleLease } from "./lock.mjs";
 import { writeDaemonFreshness } from "./daemon_freshness.mjs";
 import {
@@ -52,7 +55,7 @@ import {
   canonicalHelmHome,
 } from "./runtime_store.mjs";
 import { emitSafetyEvent } from "./safety_events.mjs";
-import { clearDaemonPhaseFailureCause } from "./daemon_quarantine.mjs";
+import { clearRecoveredPhaseCauses } from "./daemon_quarantine.mjs";
 import {
   appendPerfEvent,
   inProcessMemorySample,
@@ -70,7 +73,10 @@ import {
 import { launchDispatchOnceForAirlock } from "./daemon_dispatch_once.mjs";
 import { loadActiveRunsReadOnly, loadDispatchJobsReadOnly } from "./store.mjs";
 import { createDispatchExecutor } from "./daemon_dispatch_executor.mjs";
-import { runDaemonMaintenanceChild } from "./daemon_child_commands.mjs";
+import {
+  createMaintenanceRunner,
+  PHASE_PENDING,
+} from "./daemon_maintenance_runner.mjs";
 import { runHeldReleasePhase } from "./held_release.mjs";
 import {
   isGlobalDueAdmissionEnabledForDaemon,
@@ -644,7 +650,7 @@ export function recordDaemonPhaseFailure({
 
 export function readDaemonProgress({
   home = helmHome(),
-  staleAfterMs = 15000,
+  staleAfterMs = daemonProgressStaleAfterMs(),
   clock = nowMs,
 } = {}) {
   const progress = readJsonIfExists(daemonProgressPath(home), null);
@@ -705,6 +711,11 @@ function daemonPhaseFailureCause(err) {
   return "daemon_phase_failed";
 }
 
+const MAINTENANCE_PHASES = {
+  "retention-gc": "retention_gc",
+  "due-reconcile": "due_projection_reconcile",
+};
+
 export async function runPhase({
   name,
   timeoutMs,
@@ -737,6 +748,19 @@ export async function runPhase({
   let timer = null;
   let timedOut = false;
   const startedMs = clock();
+  const heartbeat = createPhaseHeartbeat({
+    clock,
+    write: (metadata) =>
+      writeDaemonProgress({
+        home,
+        daemonInstanceId,
+        phase: name,
+        status: "running",
+        startedAt: phaseStartedAt,
+        heartbeatAt: now(),
+        metadata,
+      }),
+  });
   try {
     const timeoutPromise =
       Number.isFinite(timeoutMs) && timeoutMs > 0
@@ -752,32 +776,11 @@ export async function runPhase({
       ? await Promise.race([
           fn({
             signal,
-            heartbeat: (metadata = {}) =>
-              writeDaemonProgress({
-                home,
-                daemonInstanceId,
-                phase: name,
-                status: "running",
-                startedAt: phaseStartedAt,
-                heartbeatAt: now(),
-                metadata,
-              }),
+            heartbeat,
           }),
           timeoutPromise,
         ])
-      : await fn({
-          signal,
-          heartbeat: (metadata = {}) =>
-            writeDaemonProgress({
-              home,
-              daemonInstanceId,
-              phase: name,
-              status: "running",
-              startedAt: phaseStartedAt,
-              heartbeatAt: now(),
-              metadata,
-            }),
-        });
+      : await fn({ signal, heartbeat });
     if (timedOut) throw timeoutError(name);
     const finishedAt = now();
     writeDaemonProgress({
@@ -789,43 +792,14 @@ export async function runPhase({
       heartbeatAt: finishedAt,
       metadata: { duration_ms: Math.max(0, clock() - startedMs) },
     });
-    for (const cause of ["daemon_phase_timeout", "daemon_phase_failed"]) {
-      clearDaemonPhaseFailureCause({
+    if (result !== PHASE_PENDING) {
+      clearRecoveredPhaseCauses({
         daemonInstanceId,
         phase: name,
-        cause,
         quarantine: readDaemonQuarantine({ home }),
         quarantinePath: daemonQuarantinePath(home),
         now,
       });
-    }
-    if (name === "scope_prune") {
-      clearDaemonPhaseFailureCause({
-        daemonInstanceId,
-        phase: name,
-        cause: "runtime_schema_newer",
-        quarantine: readDaemonQuarantine({ home }),
-        quarantinePath: daemonQuarantinePath(home),
-        now,
-      });
-    }
-    if (name === "dispatch_launch") {
-      for (const cause of [
-        "runtime_store_locked",
-        "ReferenceError",
-        "daemon_phase_aborted",
-        "ENOSPC",
-        20,
-      ]) {
-        clearDaemonPhaseFailureCause({
-          daemonInstanceId,
-          phase: name,
-          cause,
-          quarantine: readDaemonQuarantine({ home }),
-          quarantinePath: daemonQuarantinePath(home),
-          now,
-        });
-      }
     }
     if (shouldEmitPhaseResourceSample(name)) {
       appendDaemonPerfEvent({
@@ -1046,6 +1020,10 @@ export async function runDaemonLoop(opts) {
           },
         });
 
+  const maintenance = createMaintenanceRunner({
+    schedulerScriptPath,
+    daemonInstanceId: instanceId,
+  });
   let tickCounter = 0;
 
   if (once) {
@@ -1088,6 +1066,7 @@ export async function runDaemonLoop(opts) {
 
   const shutdown = () => {
     stopped = true;
+    maintenance.stop();
     if (singletonLock) {
       releaseDaemonSingletonLock(singletonLock);
       singletonLock = null;
@@ -1281,6 +1260,16 @@ export async function runDaemonLoop(opts) {
       liveDelta.phase(name, result);
       return result;
     };
+    const runMaintenancePhase = (command, isDue) =>
+      once
+        ? runTickPhase(
+            MAINTENANCE_PHASES[command],
+            () => maintenance.stepAndWait(command, isDue, phaseTimeoutMs),
+            tickBudgetMs,
+          )
+        : runTickPhase(MAINTENANCE_PHASES[command], async () =>
+            maintenance.step(command, isDue),
+          );
     try {
       await runTickPhase("scope_prune", async () => {
         const pruned = pruneMissingScopes();
@@ -1289,31 +1278,13 @@ export async function runDaemonLoop(opts) {
         }
       });
 
-      await runTickPhase("health_projection", async ({ heartbeat }) => {
-        const service = residentDaemonServiceSnapshot();
-        const registry = listRegisteredScopesLegacy();
-        for (const entry of registry) {
-          heartbeat({ scope_id: entry.scope_id });
-          if (!existsSync(entry.cwd)) continue;
-          const scope = resolveScope({ cwd: entry.cwd });
-          const health = runtimeHealth(
-            loadRuntime(scope),
-            service,
-            entry.registered_at || null,
-          );
-          const streamState = projectHealthStreamState(health);
-          if (!streamState) continue;
-          trackHealthTransition(`scope:${entry.scope_id}`, streamState, {
-            daemon_instance_id: instanceId,
-            scope_id: entry.scope_id,
-            cwd: entry.cwd,
-            reason: health.reason,
-            metadata: {
-              dispatch_stale_seconds: health.dispatch_stale_seconds ?? null,
-            },
-          });
-        }
-      });
+      await runTickPhase("health_projection", async ({ heartbeat }) =>
+        projectRegisteredScopeHealth({
+          heartbeat,
+          service: residentDaemonServiceSnapshot(),
+          instanceId,
+        }),
+      );
 
       const scopes = hydrateRegisteredScopesLegacy();
       await runTickPhase("lease_watchdog", async ({ heartbeat }) => {
@@ -1346,47 +1317,22 @@ export async function runDaemonLoop(opts) {
         }
       });
 
-      // Retention preserves events/logs pruning and runtime-ledger GC/VACUUM.
-      await runTickPhase("retention_gc", async ({ signal }) => {
-        if (!shouldRunRetentionForDaemon()) return;
-        const child = await runDaemonMaintenanceChild({
-          schedulerScriptPath,
-          command: "retention-gc",
-          daemonInstanceId: instanceId,
-          signal,
-          timeoutMs: phaseTimeoutFor("retention_gc", {
-            phaseTimeoutMs,
-            dispatchLaunchTimeoutMs,
-          }),
-        });
-        if (!child.ok) {
-          throw new Error(child.error || "retention child failed");
-        }
-        const summary = child.data?.result || null;
-        if (summary) {
-          process.stderr.write(
-            `helm daemon retention sweep: ledger -${summary.ledger.logical_runs_deleted} runs, events -${summary.prune.events_deleted} (${summary.duration_ms}ms)\n`,
-          );
-        }
-      });
+      const retention = await runMaintenancePhase(
+        "retention-gc",
+        shouldRunRetentionForDaemon,
+      );
+      if (retention.ok && retention.result?.ok && !retention.result.skipped) {
+        const summary = retention.result;
+        process.stderr.write(
+          `helm daemon retention sweep: ledger -${summary.ledger_runs_deleted} runs, events -${summary.events_deleted} (${summary.duration_ms}ms)\n`,
+        );
+      }
 
       // Phase 1A: reconcile due-projection against jobs.json every ALARM_CHECK_TICKS ticks.
-      await runTickPhase("due_projection_reconcile", async ({ signal }) => {
-        if (tickCounter % ALARM_CHECK_TICKS !== 0) return;
-        const child = await runDaemonMaintenanceChild({
-          schedulerScriptPath,
-          command: "due-reconcile",
-          daemonInstanceId: instanceId,
-          signal,
-          timeoutMs: phaseTimeoutFor("due_projection_reconcile", {
-            phaseTimeoutMs,
-            dispatchLaunchTimeoutMs,
-          }),
-        });
-        if (!child.ok) {
-          throw new Error(child.error || "due reconcile child failed");
-        }
-      });
+      await runMaintenancePhase(
+        "due-reconcile",
+        () => tickCounter % ALARM_CHECK_TICKS === 0,
+      );
       await runHeldReleasePhase(runTickPhase);
       tickCounter += 1;
       await runTickPhase("tick_freshness", async () => writeDaemonLastTick());
@@ -1441,11 +1387,12 @@ export async function runDaemonLoop(opts) {
                   : "resident_sqlite_dispatch_disabled",
             emitDueShadowSample: residentSqliteDispatch,
           });
-          for (const result of airlock.idleSkippedResults) {
-            if (result.scope) {
-              markDispatchObserved(result.scope, "idle", instanceId);
-            }
-          }
+          markDispatchObservedIdle(
+            airlock.idleSkippedResults
+              .map((result) => result.scope)
+              .filter(Boolean),
+            instanceId,
+          );
           const protection = await prepareInfrastructureProtectedDispatch({
             scopes: airlock.dispatchScopes,
             appendActivityEvent,
@@ -1671,7 +1618,23 @@ export async function runDaemonLoop(opts) {
     await sleepUntilNextTick();
     if (!stopped) await runLoop();
   };
-  await runLoop();
+  try {
+    await runLoop();
+    for (const command of once ? await maintenance.drain() : []) {
+      const name = MAINTENANCE_PHASES[command];
+      const result = await runPhase({
+        name,
+        daemonInstanceId: instanceId,
+        fn: async () => maintenance.step(command, () => false),
+      });
+      if (!result.ok)
+        process.stderr.write(
+          `helm daemon phase ${name} failed: ${result.error}\n`,
+        );
+    }
+  } finally {
+    maintenance.stop();
+  }
 
   if (singletonLock) releaseDaemonSingletonLock(singletonLock);
   return onceResults;

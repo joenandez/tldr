@@ -133,7 +133,7 @@ function samePermissionGrants(left, right) {
 // Daemon lifecycle
 // ---------------------------------------------------------------------
 
-// `retryBudgetMs` > 0: a refused probe of a live daemon retries first (full accept queue, ac-jfv.313),
+// `retryBudgetMs` > 0: a refused probe of a live daemon retries first (full accept queue),
 // drawing on the process's retry pool so a hook's connects together stay inside its timeout.
 export function probeSocket(socketPath, { retryBudgetMs = 0 } = {}) {
   return new Promise((resolve) => {
@@ -165,7 +165,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * decides, not the exit code.
  */
 export async function ensureDaemon(stateRoot, socketPath, { timeoutMs = DAEMON_START_TIMEOUT_MS, daemonBin = DAEMON_BIN, nodePath = process.execPath, launchd, systemd } = {}) {
-  // One deadline covers the probe's retry, the start, and the poll (ac-jfv.313).
+  // One deadline covers the probe's retry, the start, and the poll.
   const deadline = Date.now() + timeoutMs;
   if (await probeSocket(socketPath, { retryBudgetMs: timeoutMs })) return 'running';
 

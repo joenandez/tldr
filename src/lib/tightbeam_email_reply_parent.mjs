@@ -4,8 +4,8 @@ export const REPLY_PARENT_MISSING = "email_reply_parent_missing";
 
 // The Aegis broker's reply-parent rule (AegisEnrollmentProvider.swift validateParent): a parent is
 // trusted only when the owner sent it in that same thread. Owner-sent mail reaches the provider map
-// only as an accepted inbound reply event, so that event is the owner proof. ac-jfv.69 (a parent the
-// bound inbox itself sent to the owner) would widen the broker and this predicate together.
+// only as an accepted inbound reply event, so that event is the owner proof. Trusting a parent the
+// bound inbox itself sent to the owner would widen the broker and this predicate together.
 // The lane records the reply binding first, which creates the event table, so it always exists here.
 export function trustedOwnerReplyParent(home, parent) {
   const valid =
@@ -57,7 +57,7 @@ const settled = (claim, settle, fields) =>
         retryable: true,
       };
 
-// Decide an email copy before the broker refuses it REPLY_PARENT_UNAUTHORIZED (ac-jfv.55).
+// Decide an email copy before the broker refuses it REPLY_PARENT_UNAUTHORIZED.
 // A trusted parent (or none): reply as before. No owner parent: skip the copy with its reason when
 // another channel delivered the message, wait (release unsent, decide again) while one is still in
 // flight, or send a fresh same-subject root (providerThread null), so nothing is lost.

@@ -11,7 +11,7 @@ import { slackFetch } from "./slack_api.mjs";
 import { readSlackCredentials } from "./slack_credentials.mjs";
 
 // Links to the user's Slack and email thread for one Tightbeam message
-// (ac-3d5.166). The maps live in this layer, so Tightbeam stays unaware of
+// The maps live in this layer, so Tightbeam stays unaware of
 // Slack and email. Read-only: every failure is no link plus one warn.
 
 const PERMALINK_TIMEOUT_MS = 5000;

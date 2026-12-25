@@ -1,4 +1,4 @@
-// `agent sessions --agent <name>` (tldr-27): what each live session of one Academy agent is working on, so a
+// `agent sessions --agent <name>`: what each live session of one Academy agent is working on, so a
 // caller can judge whether its ask belongs in one of them or in a new session (`--to academy:<name>`).
 // Rows come from endpoint.list in the agent's home with the open request each session holds; memory lines
 // (Now/Note) come from Backstory or Subspace observations when they exist. Live (busy/idle) only by default;
@@ -44,7 +44,7 @@ export function compactAge(iso, now) {
   return band ? band[1]() : "?";
 }
 
-// A row with no `request` key came from a daemon that predates tldr-27: unknown, not empty.
+// A row with no `request` key came from an older daemon: unknown, not empty.
 function requestLabel(row) {
   if (!Object.hasOwn(row, "request")) return "(request unknown)";
   if (!row.request) return "(no open request)";
@@ -81,7 +81,7 @@ function header(result) {
     result.hidden > 0
       ? ` · ${result.hidden}${result.hidden_truncated ? "+" : ""} older hidden (--all)`
       : "";
-  // tldr-33: memory that could not be read is unknown, not empty: say so once, and whether it was slow or failed.
+  // Memory that could not be read is unknown, not empty: say so once, and whether it was slow or failed.
   const memory =
     {
       ok: "",

@@ -5,10 +5,12 @@ import {
   publishedChannel,
   syncChannel,
 } from "../../messaging/src/protocol/relay_gates.mjs";
+import { usesLocalClient } from "./agentmail_local_client.mjs";
+import { brokerInboxKey } from "./daemon_broker_inbox_key.mjs";
 import { readOwnerCredentials } from "./owner_credentials.mjs";
 import { readSlackCredentials } from "./slack_credentials.mjs";
 
-// Channel ownership gates (acad-43). Before the connector has seen a lease, or
+// Channel ownership gates. Before the connector has seen a lease, or
 // with no relay, every gate allows, exactly as before. See relay_gates.mjs.
 
 const stderrLog = (entry) => process.stderr.write(`${JSON.stringify(entry)}\n`);
@@ -53,13 +55,14 @@ export const emailChannelKey = (inboxId) =>
 const HASHED_KEY = /^email:[0-9a-f]{16}$/u;
 const lastGoodEmailKey = new Map(); // state root -> the last key read successfully
 
-// The real bound inbox: the configured id, or for the placeholder the inbox id in the local owner
-// credentials (Linux/WSL, no Aegis). On a Mac Aegis holds the inbox and no tldr read exposes its id
-// (status_safe returns a status word, setup_state_safe a masked address), so there is no key and no gate
-// there (pending requester decision, acad-67). { id } on success, { id: null } when there is none,
-// { failed: true } when the credentials exist but cannot be read.
-function realInboxId(inboxId, { readOwner, log }) {
-  if (inboxId !== PLACEHOLDER_INBOX) return { id: inboxId };
+// Before the lease is resolved on a Mac the key is "unresolved": a strict lease denies the poll until the
+// broker answers, because it may be held by another host. A legacy broker is not unresolved: no key, no gate.
+const UNRESOLVED = Symbol("email key unresolved");
+const UNRESOLVED_KEY = "email:unresolved"; // never in leases.json, so a strict lease treats it as missing
+
+// Linux/WSL: the inbox id in the local owner credentials. { id }, { id: null } when absent, { failed }
+// when they exist but cannot be read.
+function ownerInboxId(readOwner, log) {
   try {
     return { id: readOwner({})?.inboxId || null };
   } catch (error) {
@@ -76,41 +79,68 @@ function realInboxId(inboxId, { readOwner, log }) {
   }
 }
 
+// The real bound inbox, by the same platform routing as inbound delivery: on Linux/WSL (no Aegis) the
+// owner credentials; elsewhere the key the broker gave (daemon_broker_inbox_key.mjs), so stray Linux
+// credentials never override it. { id } or { key } on success, { id: null } when there is none,
+// { unresolved } when the broker has not answered, { failed } when the credentials cannot be read.
+function realInboxId(inboxId, { readOwner, log, stateRoot, platform, now }) {
+  if (inboxId !== PLACEHOLDER_INBOX) return { id: inboxId };
+  return usesLocalClient({ platform })
+    ? ownerInboxId(readOwner, log)
+    : brokerInboxKey(stateRoot, (now ?? Date.now)());
+}
+
 // A read error never opens the gate: the last good key, else the one already published, stays in force.
+// With neither, a broker that has not answered is UNRESOLVED (denied under a strict lease).
 function emailKeyFor(inboxId, opts) {
   const read = realInboxId(inboxId, opts);
-  if (read.failed)
+  if (read.failed || read.unresolved)
     return (
       lastGoodEmailKey.get(opts.stateRoot) ??
       [publishedChannel("email:", opts)].find((k) =>
         HASHED_KEY.test(k ?? ""),
       ) ??
-      null
+      (read.unresolved ? UNRESOLVED : null)
     );
-  const key = read.id ? emailChannelKey(read.id) : null;
+  const key = read.key ?? (read.id ? emailChannelKey(read.id) : null);
   if (key) lastGoodEmailKey.set(opts.stateRoot, key);
   else lastGoodEmailKey.delete(opts.stateRoot);
   return key;
 }
 
-/** The email poll gate: publishes email:<hash of the bound inbox> to channels.json, then decides. */
+/**
+ * The email poll gate: publishes email:<hash of the bound inbox> to channels.json, then decides.
+ * inboxKey is the 16 hex the poll child must still see at the broker (macOS placeholder inbox only).
+ */
 export function emailPollGate(
   inboxId,
-  { stateRoot, now, log = stderrLog, readOwner = readOwnerCredentials } = {},
+  {
+    stateRoot,
+    now,
+    log = stderrLog,
+    readOwner = readOwnerCredentials,
+    platform = process.platform,
+  } = {},
 ) {
-  const opts = { stateRoot, now, log, readOwner };
+  const opts = { stateRoot, now, log, readOwner, platform };
   const key = emailKeyFor(inboxId, opts);
-  syncChannel("email:", key, opts); // every call: channels.json repairs itself
-  if (!key) return { allowed: true, deadlineMs: null };
-  const decision = leaseDecision(key, opts);
+  const unresolved = key === UNRESOLVED;
+  if (!unresolved) syncChannel("email:", key, opts); // every call: channels.json repairs itself
+  if (!key) return { allowed: true, deadlineMs: null, inboxKey: null };
+  const decision = leaseDecision(unresolved ? UNRESOLVED_KEY : key, opts);
   gateLogger(log, emailGateLog)(
-    key,
+    unresolved ? UNRESOLVED_KEY : key,
     decision,
     decision.allowed ? "run" : "skip_poll",
   );
+  const bound =
+    inboxId === PLACEHOLDER_INBOX &&
+    !unresolved &&
+    !usesLocalClient({ platform });
   return {
     allowed: decision.allowed,
     deadlineMs: decision.strict ? decision.validUntilMs : null,
+    inboxKey: bound ? key.slice("email:".length) : null,
   };
 }
 

@@ -1,3 +1,5 @@
+import { runtimeFields } from "./identity_runtime_fields.mjs";
+
 function clonePayload(value) {
   if (value === null || value === undefined) return {};
   return JSON.parse(JSON.stringify(value));
@@ -185,6 +187,7 @@ export function publicHistoryEventFromActivity(event) {
     error: event.error || null,
     log_paths: payload.log_paths || null,
     session_id: payload.session_id ?? null,
+    ...runtimeFields(payload),
     resume_command: payload.resume_command ?? null,
     resume_cwd: payload.resume_cwd ?? null,
     resume_confidence: payload.resume_confidence ?? null,

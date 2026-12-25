@@ -1,4 +1,4 @@
-// The one refusal for any agent verb on closed work (ac-2ih35). Closed work is
+// The one refusal for any agent verb on closed work. Closed work is
 // not lost custody: update/complete/park/delegate/cancel on it say who closed
 // it and when, and that nothing is left to recover. recovery_authority_required
 // stays for an open root whose custody this session lost.

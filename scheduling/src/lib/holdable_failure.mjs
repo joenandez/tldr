@@ -1,5 +1,9 @@
 // Classifies a failed agent run's stdout lines as holdable (usage limit / provider outage) or not.
 const USAGE_LIMIT = /usage limit|try again at/i;
+const USAGE_LIMIT_INFO = new Set([
+  "usageLimitExceeded",
+  "usage_limit_exceeded",
+]);
 const OUTAGE_TEXT = /overloaded|server_error|(?:status|http)\D{0,3}5\d\d/i;
 const RETRY_AT =
   /try again at\s+(?:([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s*(?:(\d{4})\s+)?)?(\d{1,2}):(\d{2})\s*([AP]M)/i;
@@ -56,7 +60,10 @@ function execTurnEvent(turn = {}) {
     ? { type: "turn.completed" }
     : {
         type: "turn.failed",
-        error: { message: turn.error?.message ?? `turn ${turn.status}` },
+        error: {
+          message: turn.error?.message ?? `turn ${turn.status}`,
+          codex_error_info: turn.error?.codexErrorInfo,
+        },
       };
 }
 
@@ -129,7 +136,12 @@ function isFailure(event, provider) {
 
 function classifyFailure(event, provider, now) {
   const text = errorText(event);
-  if (provider === "codex" && USAGE_LIMIT.test(text)) {
+  // Codex names the limit itself (app-server codexErrorInfo, rollout codex_error_info); the text is the fallback.
+  const info = event.error?.codex_error_info;
+  if (
+    provider === "codex" &&
+    (USAGE_LIMIT_INFO.has(info) || USAGE_LIMIT.test(text))
+  ) {
     return hold(
       "usage_limit",
       parseRetryAt(text, now),
@@ -173,7 +185,7 @@ export function classifyHoldableFailure(
   { provider, now = Date.now() } = {},
 ) {
   const parsed = parseLines(lines);
-  // The run never reached a runtime, so this holds under any provider reading (tldr-40).
+  // The run never reached a runtime, so this holds under any provider reading.
   if (parsed.some((e) => e.type === "helm.academy_directory_unavailable"))
     return hold(
       "academy_directory_unavailable",

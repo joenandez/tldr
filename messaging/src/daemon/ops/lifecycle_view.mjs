@@ -28,7 +28,7 @@ import { TightbeamError } from '../../protocol/envelope.mjs';
 import { uniqueShortIds } from '../../protocol/ids.mjs';
 import { rootCompletionMode, rootRequesterLineage } from '../lifecycle_transition.mjs';
 import { offerRecipientEndpointIds } from './message_shared.mjs';
-import { HOSTED_LAUNCH_FAILURE_REASONS, hostedAttentionSource } from './resume_fail.mjs';
+import { HOSTED_LAUNCH_FAILURE_REASONS, REFUSAL_SCHEDULED_RESUME_HELD, SCHEDULED_RESUME_HELD_ATTENTION_PREFIX, failureAttention, trackedRootSql } from './resume_fail.mjs';
 import { operatorFacts, withOperatorFlag } from './lifecycle_operator_facts.mjs';
 import { rootResolution, rootsFilter } from './root_resolution.mjs';
 import { openChildWorkField, parentWorkField } from '../parent_work.mjs';
@@ -247,13 +247,16 @@ const CWD_NOT_FOUND_ATTENTION = 'resume.cwd_not_found';
 
 // The latest terminal launch failure in a conversation (plan §2.5): a failed
 // resume request whose endpoint never got a session, or a resume refused
-// because the session's folder is gone. The resumer records the reason when
+// because the session's folder is gone, or a scheduled wake held (its attention
+// source names the hold reason). The resumer records the reason when
 // it surfaces the failure (resumer.mjs surfaceLaunchFailure / failRequest).
 export function launchFailureFor(db, conversationId, handle = sessionHandles(db)) {
   const hostedReasons = HOSTED_LAUNCH_FAILURE_REASONS.map(() => '?').join(',');
   const row = db
     .prepare(
-      `SELECT r.replacement_failure_reason AS reason, e.runtime AS runtime, e.authority_reference AS cwd, e.provider_session_id AS session_id
+      `SELECT r.replacement_failure_reason AS reason, e.runtime AS runtime, e.authority_reference AS cwd, e.provider_session_id AS session_id,
+              (SELECT ra.attention_source FROM root_attention ra
+                WHERE ra.root_obligation_id = (${trackedRootSql('r.message_id')}) AND ra.attention_source GLOB ?) AS held_source
          FROM resume_requests r JOIN endpoints e ON e.id = r.endpoint_id
         WHERE r.conversation_id = ? AND r.state = 'failed'
           AND r.replacement_failure_reason IS NOT NULL
@@ -261,6 +264,7 @@ export function launchFailureFor(db, conversationId, handle = sessionHandles(db)
             OR (r.replacement_failure_reason = ? AND EXISTS (
               SELECT 1 FROM root_attention ra JOIN obligations o ON o.id = ra.root_obligation_id
                WHERE o.conversation_id = r.conversation_id AND ra.attention_source = ?))
+            OR (r.replacement_failure_reason = ? AND held_source IS NOT NULL)
             -- F34: a resume the daemon ended on purpose for a session another
             -- app holds. The message is unread, not failed, so the failure
             -- stands exactly while the session has not read it.
@@ -270,7 +274,7 @@ export function launchFailureFor(db, conversationId, handle = sessionHandles(db)
         ORDER BY r.updated_at DESC, r.id DESC
         LIMIT 1`,
     )
-    .get(conversationId, CWD_NOT_FOUND_REASON, CWD_NOT_FOUND_ATTENTION, ...HOSTED_LAUNCH_FAILURE_REASONS);
+    .get(`${SCHEDULED_RESUME_HELD_ATTENTION_PREFIX}*`, conversationId, CWD_NOT_FOUND_REASON, CWD_NOT_FOUND_ATTENTION, REFUSAL_SCHEDULED_RESUME_HELD, ...HOSTED_LAUNCH_FAILURE_REASONS);
   if (!row) return null;
   const failure = { runtime: row.runtime, cwd: row.cwd, reason: row.reason };
   // A resume the daemon refused (its folder is gone) names the existing
@@ -278,14 +282,13 @@ export function launchFailureFor(db, conversationId, handle = sessionHandles(db)
   // The handle is the one every other session rendering uses, so a session and
   // a same-prefix sibling never read alike in the failure line.
   if (row.session_id === null) return failure;
-  const attentionSource = HOSTED_LAUNCH_FAILURE_REASONS.includes(row.reason) ? hostedAttentionSource(row.reason) : CWD_NOT_FOUND_ATTENTION;
-  return { ...failure, session_id: row.session_id, short_id: handle({ id: null, provider_session_id: row.session_id }), attention_source: attentionSource };
+  return { ...failure, session_id: row.session_id, short_id: handle({ id: null, provider_session_id: row.session_id }), ...failureAttention(row, CWD_NOT_FOUND_ATTENTION) };
 }
 
 /** Whether a launch-failure projection is one the daemon ended on purpose for a session another app holds. */
 export const isHostedLaunchFailure = (failure) => HOSTED_LAUNCH_FAILURE_REASONS.includes(failure?.reason);
 
-function projectionForRoot(db, root, { operator = false } = {}) {
+function projectionForRoot(db, root, { operator = false, logger } = {}) {
   const nodes = chainNodes(db, root.id);
   const watches = chainWatches(db, root.id);
   const attention = db.prepare('SELECT attention_source, stop_block_count, first_marked_at, last_block_at FROM root_attention WHERE root_obligation_id = ?').get(root.id) ?? null;
@@ -350,7 +353,7 @@ function projectionForRoot(db, root, { operator = false } = {}) {
     notification: notificationProjection(db, root.id),
     attention,
     launch_failure: root.status === 'open' ? launchFailureFor(db, root.conversation_id) : null,
-    ...requesterProjection(db, root.id), ...parentWorkField(db, root.id), ...openChildWorkField(db, root), ...(operator ? { operator: operatorFacts(db, { root, nodes, attention }) } : {}),
+    ...requesterProjection(db, root.id), ...parentWorkField(db, root.id), ...openChildWorkField(db, root), ...(operator ? { operator: operatorFacts(db, { root, nodes, attention, logger }) } : {}),
   };
 }
 
@@ -359,9 +362,9 @@ function projectionForRoot(db, root, { operator = false } = {}) {
  * application (isolation rides the root's accountable principal, the same
  * rule close.cancelled and recovery admit under). Pure reads: byte-stable
  * ordering everywhere, zero writes, zero inferred effects. root_obligation_id
- * may be any work id; it resolves up parent_id to its root (ac-jfv.28).
+ * may be any work id; it resolves up parent_id to its root.
  */
-export function buildLifecycleView(db, appId, payload) {
+export function buildLifecycleView({ db, logger }, appId, payload) {
   const request = validateViewRequest(payload);
   const { where, params } = rootsFilter(db, appId, request);
   const roots = db
@@ -371,7 +374,7 @@ export function buildLifecycleView(db, appId, payload) {
        ORDER BY o.created_at ASC, o.id ASC`,
     )
     .all(...params);
-  return { chains: roots.map((root) => projectionForRoot(db, root, { operator: request.operator === true })) };
+  return { chains: roots.map((root) => projectionForRoot(db, root, { operator: request.operator === true, logger })) };
 }
 
 export const lifecycleViewOp = {
@@ -382,6 +385,6 @@ export const lifecycleViewOp = {
   // stays behind the vocabulary that always governed it.
   permission: 'manage_obligations',
   handler(context, payload, connection) {
-    return { result: buildLifecycleView(context.db, connection.appId, payload) };
+    return { result: buildLifecycleView(context, connection.appId, payload) };
   },
 };

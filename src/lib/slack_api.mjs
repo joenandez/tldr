@@ -40,7 +40,7 @@ export class SlackApiError extends Error {
     this.retryable = retryable;
     this.permanent = !retryable;
     this.retryAfterMs = retryAfterMs;
-    // The request left this process and no answer came: Slack may hold it (ac-jfv.59).
+    // The request left this process and no answer came: Slack may hold it.
     this.maybeSent = maybeSent;
   }
 }
@@ -51,7 +51,7 @@ const KEY_FOR_KIND = {
   config: "configToken",
 };
 // The default for a read or a setup call. A chat.postMessage sets its own (slack_post_parts):
-// under load this limit, not the outbound tick's deadline, would decide it (ac-jfv.59).
+// under load this limit, not the outbound tick's deadline, would decide it.
 export const REQUEST_TIMEOUT_MS = 10_000;
 
 function resolveToken({ method, token, home, credentials }) {
@@ -249,7 +249,7 @@ export async function authTest(opts) {
 }
 
 // marker (a short string) rides in the post's metadata so findMarkedPost can find the post
-// again when Slack took it but the answer never came back (ac-jfv.59).
+// again when Slack took it but the answer never came back.
 export async function postMessage({ channel, text, thread_ts, marker }, opts) {
   const metadata = marker
     ? JSON.stringify({ event_type: "tldr_post", event_payload: { marker } })

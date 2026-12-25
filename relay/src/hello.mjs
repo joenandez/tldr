@@ -54,9 +54,35 @@ function admit(s, h) {
   });
 }
 
+const claimsOf = (s, f) => {
+  try {
+    return s.ctx.issuers.verifyToken(f.token ?? "");
+  } catch {
+    return null;
+  }
+};
+
+// A host enrolled by a signed issuer must present a live token for its own subject.
+function tokenRefusal(h, s, f) {
+  const c = claimsOf(s, f);
+  const code = s.ctx.store.acceptToken(h, c);
+  if (!code) s.tokenIat = c.iat;
+  return code;
+}
+
 function helloRefusal(h, s, f) {
   if (!h || !verifyHello(h, s.nonce, f.sig)) return "auth_failed";
-  return h.revoked_at ? "revoked" : null;
+  if (h.revoked_at) return "revoked";
+  return h.issuer ? tokenRefusal(h, s, f) : null;
+}
+
+// Why a live socket must go now: its host was retired, or its token was revoked since hello.
+export function staleCode(s) {
+  const h = s.ctx.store.getHost(s.hostId);
+  if (h?.revoked_at) return "revoked";
+  const dead =
+    h?.issuer && s.ctx.store.tokenRevoked(h.issuer, h.subject, s.tokenIat);
+  return dead ? "token_revoked" : null;
 }
 
 function replaceStale(cur, s, h) {

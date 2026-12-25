@@ -234,6 +234,22 @@ export function clearHeldOnSuccess(job) {
   return true;
 }
 
+/** The agent a real fallback switched to (it launched), else null. */
+export function fallbackAgentOf(fb) {
+  const ran =
+    fb?.fallback_triggered && !neverLaunched(fb.fallback_failure_summary);
+  return (ran && fb.selected_agent) || null;
+}
+
+/** INVARIANT H: the runtime that decides a hold, probe or notice. An agent a real fallback switched
+ * to outranks the runtime the attempt captured, which outranks the outer/selected agent. */
+export function decidingRuntime({ fb = null, agent = null, captured = null }) {
+  return (
+    [fallbackAgentOf(fb), agent, captured, decidingAgent(fb)].find(Boolean) ??
+    null
+  );
+}
+
 /** The agent whose output decides the hold; history records it as `payload.agent` for the start sweep. */
 export function decidingAgent(fb) {
   const unlaunched =
@@ -244,15 +260,20 @@ export function decidingAgent(fb) {
 /** Seam entry for every way a run ends (classic, Skyhook pre-start, post-handoff, superseded).
  * `run` is {runId, scheduledAt, logPaths, finishedAt} or a pending marker
  * {run_id, scheduled_at, log_paths, agent?} plus finishedAt; success clears the hold, anything else is classified.
- * The agent that finally ran (AC-15) is `terminal.agent_fallback.selected_agent` (which also carries
- * tool-call evidence) or the marker's `agent`; else the job's provider. A fallback that never spawned
+ * The runtime that decides (AC-15, invariant H) is decidingRuntime: a real fallback's agent (`terminal.agent_fallback`, which also
+ * carries tool-call evidence, or the marker's `agent`), then the captured `actual_runtime`; else the job's provider. A fallback that never spawned
  * (ENOENT) produced no outcome, so the primary stays the deciding agent. @returns decision object|null */
 export function holdAtExit(job, terminal, run) {
   if (terminal.status === "success") return (clearHeldOnSuccess(job), null);
   const slot = Date.parse(run.scheduledAt ?? run.scheduled_at);
   if (!Number.isFinite(slot)) return null;
   const fb = terminal.agent_fallback;
-  const agent = decidingAgent(fb) || run.agent || terminal.held_provider;
+  const agent =
+    decidingRuntime({
+      fb,
+      agent: run.agent, // a pending marker keeps it only for a real fallback
+      captured: run.actual_runtime || terminal.actual_runtime,
+    }) || terminal.held_provider; // held_provider: the run never reached a runtime
   return holdOnFailure(job, {
     runId: run.runId ?? run.run_id,
     slot,

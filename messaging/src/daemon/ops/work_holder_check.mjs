@@ -1,4 +1,4 @@
-// work.holder_check (acad-48 review M2): the caller-scoped, read-only answer to "do I hold this work?",
+// work.holder_check: the caller-scoped, read-only answer to "do I hold this work?",
 // which the CLI asks before `agent request --parent-work` registers a placeholder agent or opens a
 // conversation. Same rule as the commit-time gate (parent_work.mjs heldOpenRoots, resume lineage
 // included), which stays the authority. Never writes a row.

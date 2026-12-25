@@ -1,7 +1,7 @@
-// A usage limit that cuts a launch off AFTER it took its message (ac-4p2j0).
+// A usage limit that cuts a launch off AFTER it took its message.
 //
 // The launch's own message.receive completed its resume request and released
-// the claim, so ac-jfv.165's hold (which needs a claimed request) never sees
+// the claim, so the hold (which needs a claimed request) never sees
 // the refusal, and a nonzero exit reads as the holder's death. It is not one:
 // the provider refused the turn. The read request is left exactly as the
 // receipt made it (completed, its delivery read, its admission stamped), so the

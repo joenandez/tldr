@@ -37,8 +37,8 @@ function canWake(mode) {
  * three validated slots (agent name, session UUID, bodyless brief); the
  * caller checks them first, and this refuses a mode with no entry. `briefFile`
  * is the full brief with the message body, or null: the caller writes it to a
- * private file and names it to Academy in ACADEMY_PROMPT_FILE (tldr-42:
- * a body never rides argv). Version skew: an old Academy ignores that env and
+ * private file and names it to Academy in ACADEMY_PROMPT_FILE
+ * (a body never rides argv). Version skew: an old Academy ignores that env and
  * shows the bodyless `-p` brief; an old tldr sets none and a new Academy uses `-p`.
  * `--runtime-once`, not `--agent`: Academy persists an `--agent` choice and
  * re-registers the agent's jobs, so a wake of an old Copilot session would

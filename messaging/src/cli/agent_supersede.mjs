@@ -1,4 +1,4 @@
-// `agent supersede --work <old> --by <new> --operator [--timeout <ms>]` (acad-48 T3): from outside any
+// `agent supersede --work <old> --by <new> --operator [--timeout <ms>]`: from outside any
 // session, the operator links closed work to the open work that replaces it, so the old requester's
 // `agent send --thread <old thread>` reaches the new holder. Same trust and shape as `agent cancel --operator`.
 

@@ -1,4 +1,4 @@
-// tldr-41 AC4: a user's top-level channel post is a request, like each reply in
+// A user's top-level channel post is a request, like each reply in
 // its thread (channel_reply_publish.mjs). When it reaches exactly one session and
 // no open request already holds the thread, it opens work that session holds, so
 // the wake can name the work id and the first ack resolves. Otherwise it stays

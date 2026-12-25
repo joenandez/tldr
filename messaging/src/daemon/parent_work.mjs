@@ -1,4 +1,4 @@
-// Parent work (acad-48 T1/T2): `agent request --parent-work <work>` names the work the requester holds
+// Parent work: `agent request --parent-work <work>` names the work the requester holds
 // that the new work is part of. The daemon accepts it only from the session holding that work (its open
 // attempt, or an open accepted delegation under it, through resume lineage), records it in the open
 // effect's declaration, and reads it back (`parentWorkOf`). tldr knows nothing of Academy here.

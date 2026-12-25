@@ -39,7 +39,8 @@ export async function resolveSessionOrigin(
     session_id: sessionId,
     cwd,
     source,
-    runtime,
+    runtime: runtime ?? helm?.actual_runtime ?? null,
+    ...(helm?.provider ? { provider: helm.provider } : {}),
     job_id: helm?.origin_job_id ?? null,
     run_id: helm?.origin_run_id ?? null,
   });

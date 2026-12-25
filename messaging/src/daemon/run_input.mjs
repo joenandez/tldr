@@ -117,7 +117,7 @@ export function sendRunInput(
   });
 }
 
-// An unread limit-recover note (tldr-7, agent-origin) also qualifies: the resumer leaves a request whose session
+// An unread limit-recover note (agent-origin) also qualifies: the resumer leaves a request whose session
 // has a live run host (run_host_live), so this push is how an alive idle run takes it.
 // A live, daemon/Helm-launched owner only (the token; launch_mode describes the
 // SESSION, so an interactive session resumed headless still qualifies), and never while a resume launch is in
@@ -157,7 +157,7 @@ function unreadDeliveries(db, endpointId) {
       ORDER BY ${receiveOrderBy("d")}`,
     )
     .all(endpointId);
-  // Admission order (ac-jfv.217): closed work after what still asks something.
+  // Admission order: closed work after what still asks something.
   return [
     ...rows.filter((row) => !row.asks_nothing),
     ...rows.filter((row) => row.asks_nothing),

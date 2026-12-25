@@ -312,7 +312,7 @@ export function createProductionInstallLifecycle(dependencies = {}) {
           await sourceLifecycle.activatePreparedUpdate(prepared);
         },
         restorePriorPair: async () => {
-          // tldr-9: a failed activation leaves the daemon running; stop it
+          // A failed activation leaves the daemon running; stop it
           // before its source tree is swapped, and always start it again.
           try {
             // One retry: launchd SIGKILLs a draining daemon after 20 s.

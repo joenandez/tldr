@@ -66,37 +66,33 @@ export function resolveLatestNvmNodeExecutable(homePath = homedir()) {
   return null;
 }
 
-export function resolveNodeExecutable() {
-  const candidates = [
-    process.execPath,
-    process.argv0 && process.argv0 !== "node" ? process.argv0 : null,
-    resolveExecutable("node"),
-  ]
-    .filter(Boolean)
-    .map((value) => (value.startsWith("/") ? value : resolve(value)));
-
-  for (const candidate of candidates) {
-    if (usable(candidate)) return candidate;
+// Looks a candidate up only when every earlier one is unusable: the PATH lookup
+// is a blocking login shell (68-87 s measured on a saturated host), and the
+// daemon asks for this path before each child it starts.
+function firstUsable(lookups) {
+  for (const lookup of lookups) {
+    const value = lookup();
+    const path = value && !value.startsWith("/") ? resolve(value) : value;
+    if (usable(path)) return path;
   }
-
   return process.execPath;
 }
 
+const runningNode = () => process.execPath;
+const invokedNode = () => (process.argv0 === "node" ? null : process.argv0);
+const nodeOnPath = () => resolveExecutable("node");
+
+export function resolveNodeExecutable() {
+  return firstUsable([runningNode, invokedNode, nodeOnPath]);
+}
+
 export function resolveServiceNodeExecutable() {
-  const candidates = [
-    process.execPath,
-    process.argv0 && process.argv0 !== "node" ? process.argv0 : null,
-    resolveLatestNvmNodeExecutable(),
-    resolveExecutable("node"),
-  ]
-    .filter(Boolean)
-    .map((value) => (value.startsWith("/") ? value : resolve(value)));
-
-  for (const candidate of candidates) {
-    if (usable(candidate)) return candidate;
-  }
-
-  return process.execPath;
+  return firstUsable([
+    runningNode,
+    invokedNode,
+    resolveLatestNvmNodeExecutable,
+    nodeOnPath,
+  ]);
 }
 
 const UNIFIED_PACKAGE_NAME = "@joenandez/tldr";
@@ -348,7 +344,7 @@ export function assertNodeRuntimeContract({
 }
 
 /**
- * The service PATH: the given executables' directories, then the daemon PATH (ac-wp3la, ac-z7drh).
+ * The service PATH: the given executables' directories, then the daemon PATH.
  * The installer's own PATH is not used: an install from a dev worktree's `npm run` would otherwise
  * bake its node_modules/.bin into the plist, and one on a trimmed PATH would lose /opt/homebrew/bin.
  */

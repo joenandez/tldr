@@ -45,11 +45,12 @@ import { recordRunSessionOutcome } from "./run_session_outcome.mjs";
 import {
   appendHeld,
   countable,
-  decidingAgent,
+  decidingRuntime,
   holdAtExit,
 } from "./held_at_exit.mjs";
 import {
   finalizeProviderRunOutcome,
+  markerRuntimeArgs,
   recordPendingProviderRun,
   sweepProviderRunOutcomes,
 } from "./provider_run_outcome.mjs";
@@ -75,6 +76,7 @@ import {
 } from "./runtime_store_retry.mjs";
 import { assignmentRunContract } from "./assignment_completion_delivery.mjs";
 import { persistCompletionPatch } from "./dispatch_runtime_persistence.mjs";
+import { runtimeFields } from "./identity_runtime_fields.mjs";
 import {
   clearActiveRunBestEffort,
   pidStartTimeOf,
@@ -133,10 +135,11 @@ export function readAndConsumeReportSidecar(cwd, runId) {
   return parsed;
 }
 
-function mergeAdapterAndReportFields(result, report) {
+export function mergeAdapterAndReportFields(result, report) {
   // Adapter capture wins for session/resume; side-car wins for agent_*.
   const fields = {
     session_id: result?.session_id ?? report?.session_id ?? null,
+    ...runtimeFields(result),
     resume_command: result?.resume_command ?? report?.resume_command ?? null,
     resume_cwd: result?.resume_cwd ?? null,
     resume_confidence: result?.resume_confidence ?? null,
@@ -223,7 +226,10 @@ function historyCompleteEvent(
       memory: result.memory || result.wrapper?.memory || null,
       output: result.output || null,
       notification_results: notificationResults || [],
-      agent: decidingAgent(result.agent_fallback),
+      agent: decidingRuntime({
+        fb: result.agent_fallback,
+        captured: result.actual_runtime,
+      }),
     },
   };
 }
@@ -1168,6 +1174,7 @@ async function executeAndFinalizeSkyhookAgent(
     data: {
       metadata: isPlainObject(job.metadata) ? job.metadata : {},
       session_id: result.session_id || null,
+      ...runtimeFields(result),
       signal_source: result.signal_source || null,
       startup_window_ms: result.startup_window_ms || null,
       memory: startedMemory,
@@ -1210,6 +1217,7 @@ async function executeAndFinalizeSkyhookAgent(
     memory: startedMemory,
     payload: {
       session_id: result.session_id || null,
+      ...runtimeFields(result),
       signal_source: result.signal_source || null,
       startup_window_ms: result.startup_window_ms || null,
       memory: startedMemory,
@@ -1241,9 +1249,9 @@ async function executeAndFinalizeSkyhookAgent(
       pidStartTime: pidStartTimeOf(result.pid || liveChild?.pid),
       pgid: result.pgid || null,
       sessionId: result.session_id || null,
+      ...markerRuntimeArgs(result),
       logPaths,
       outcomeCwds: [job.process?.cwd || scope.cwd],
-      agent: result.agent_fallback?.selected_agent || null,
       runSchedule: job.schedule,
     });
     if (spawned) clearActiveRun(scope, job.id);
@@ -1286,6 +1294,7 @@ async function executeAndFinalizeSkyhookAgent(
         memory: result.memory || result.wrapper?.memory || null,
         output: result.output || null,
         session_id: result.session_id || null,
+        ...runtimeFields(result),
         signal_source: result.signal_source || null,
         startup_window_ms: result.startup_window_ms || null,
         skyhook: true,

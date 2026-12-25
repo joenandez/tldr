@@ -1,4 +1,4 @@
-// work.sibling_check (acad-48 T2): the caller-scoped, read-only answer to "is this session a sibling of
+// work.sibling_check: the caller-scoped, read-only answer to "is this session a sibling of
 // mine?", which the CLI asks before it refuses a message to a session in an Academy home that shares no
 // thread. Siblings hold open work under one parent work (parent_work.mjs). Identity and gate are
 // thread.list's: the caller passes its loaded session tuple, the daemon validates it, and the target is

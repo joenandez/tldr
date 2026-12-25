@@ -1,4 +1,4 @@
-// tldr-7 `recovery limit-ended`, phase 1: the read-only survey (no transaction, so fs reads happen here).
+// `recovery limit-ended`, phase 1: the read-only survey (no transaction, so fs reads happen here).
 // Every candidate endpoint is probed (its open work and its transcript's last limit stop), the limit
 // episode is fixed from those stops and tldr's own refusal records, then each probe becomes a verdict.
 

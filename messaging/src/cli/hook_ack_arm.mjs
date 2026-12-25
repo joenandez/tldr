@@ -1,4 +1,4 @@
-// Where the ack-first gate arms (ac-jfv.156): each entry path that shows the
+// Where the ack-first gate arms: each entry path that shows the
 // user's own message to the agent records it as armed through here. Arming is
 // best effort and never blocks the notice being shown. Eligibility: only a
 // user-origin, non-typed notice arms (`isUserNotice`, the `typed=` tag attribute,

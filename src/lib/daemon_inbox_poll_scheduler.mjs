@@ -108,3 +108,12 @@ export function emitInboxPollSchedulerSkip({
     },
   });
 }
+
+// One poll phase per scheduler at a time, reserved synchronously before any await (the shared key read
+// can take seconds), so concurrent ticks launch at most one child. Returns the release, or null.
+const reserved = new WeakSet();
+export function reservePollPhase(scheduler) {
+  if (reserved.has(scheduler)) return null;
+  reserved.add(scheduler);
+  return () => reserved.delete(scheduler);
+}

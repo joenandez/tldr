@@ -1,4 +1,4 @@
-// Remote agent addresses (acad-33, design §3 + §15 address rule): `session:<id>@<host>`
+// Remote agent addresses (design §3 + §15 address rule): `session:<id>@<host>`
 // and `agent:<runtime>:<cwd>@<host>`. Parsing is a no-op until the machine is enrolled
 // (`<state-root>/relay/host.json` exists). Resolution registers a local proxy
 // principal+endpoint in authority `relay`; it never touches the network.

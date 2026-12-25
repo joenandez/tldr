@@ -169,6 +169,7 @@ export const TABLE_COLUMNS = Object.freeze({
     // Schema 26 records the session host a session was spawned under.
     'host_name',
     'host_ref', 'academy_permission_mode', // Schema 29: the Academy mode a Copilot owner launched under
+    'helm_run_id', 'helm_job_id', // (additive, ensureHelmRunColumns): the Helm run and job that created the session
   ],
   channel_routes: [
     'id',
@@ -234,7 +235,7 @@ export const TABLE_COLUMNS = Object.freeze({
     'admission_owner_launch_token',
     'admitted_at',
     'retry_armed_at',
-    'takeover_decided_at', 'brief_launch_token', 'failure_cause', // Schema 31: the launch whose stdin brief showed the body; 32: a failed copy's cause (ac-jfv.239)
+    'takeover_decided_at', 'brief_launch_token', 'failure_cause', // Schema 31: the launch whose stdin brief showed the body; 32: a failed copy's cause
   ],
   // The forward canonical work graph only (schema 7 rebuild). Legacy
   // columns (kind/state/ack_state/durable satisfaction/registration keys/

@@ -1,4 +1,4 @@
-// tldr-7 `recovery limit-ended`: after a provider usage limit (or an account switch) one admin call
+// `recovery limit-ended`: after a provider usage limit (or an account switch) one admin call
 // brings back what the limit stopped on the daemon's side: (1) wakes held or failed for the limit (the
 // `recovery rewake` logic, optionally for one runtime) and (2) sessions the limit cut off mid-turn that
 // still hold open tldr work, each given one note. Held Helm runs are Helm's own (`tasks release-held`);

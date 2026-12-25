@@ -1,4 +1,4 @@
-// tldr-27: where session memory lives. Backstory: $BACKSTORY_HOME or ~/.backstory,
+// Where session memory lives. Backstory: $BACKSTORY_HOME or ~/.backstory,
 // projects/<project>/contexts/<context>/memory/observations. Subspace: ~/.subspace/<project>/<workspace>/memory/observations.
 
 import fs from "node:fs";

@@ -10,6 +10,7 @@ import { withTransaction } from '../db.mjs';
 import { replayHashes, withoutProviderReceivedAt } from './replay_identity.mjs';
 import { createDerivedInboundDelivery, insertMessage, newestLineageEndpointId, payloadHash, pushLiveDeliveryEvents, validateBody } from './message_shared.mjs';
 import { activeListenerForEndpoint, createPendingPresentation, pendingReplyWaitForBinding, publishPresentation } from './listener_operations.mjs';
+import { noteRouteInbound } from '../channel_consumer_liveness.mjs';
 import { mirrorToHolderRoutes } from './channel_reply_mirror.mjs';
 import { publishRoutedDelivery } from './session_notice.mjs';
 import { agentSideOwner } from './thread_owners.mjs';
@@ -116,7 +117,7 @@ function resolveBinding(db, { tokenDigest, appId, logger }) {
 // lineage replacement (plan §2.2): custody, delivery, and any wake land
 // there. A closed newest replacement keeps the existing closed-target
 // refusal; the superseded predecessor is never a fallback.
-// On a thread whose agent side has an owner (ac-32qki), the owner is the target and `owned` marks
+// On a thread whose agent side has an owner, the owner is the target and `owned` marks
 // that it also wins over the holder of open work, so a reply never lands on a non-owner.
 function routeToNewestLineage(db, row, logger) {
   const owner = agentSideOwner(db, row.conversation_id, logger);
@@ -304,7 +305,7 @@ export const channelReplyPublishOp = {
         deliveryId: delivery.delivery_id,
         logger: context.logger,
       });
-      const mirrorCount = mirrorToHolderRoutes(context.db, { binding, messageId, conversationId: binding.conversation_id });
+      const mirrorCount = mirrorToHolderRoutes(context, { binding, messageId, conversationId: binding.conversation_id });
       const result = {
         message_id: messageId,
         conversation_id: binding.conversation_id,
@@ -321,11 +322,13 @@ export const channelReplyPublishOp = {
         result,
         presentation,
         live: Boolean(listener),
+        originRouteId: binding.channel_route_id,
         mirror: { origin_selector: binding.route_selector, mirror_count: mirrorCount },
         liveDeliveries: [{ principal_id: endpoint.principal_id, endpoint_id: endpoint.id, message_id: messageId, delivery_id: delivery.delivery_id }],
       };
     });
     if (!outcome.result.idempotent_replay) {
+      noteRouteInbound(context.db, outcome.originRouteId); // the user just wrote through it
       context.logger?.info?.({
         event: 'channel_reply_mirror',
         params: { message_id: outcome.result.message_id, origin_selector: outcome.mirror.origin_selector },

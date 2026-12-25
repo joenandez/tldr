@@ -1,5 +1,5 @@
-// What the ack gate reclaims on read and after every write (ac-jfv.156 review
-// rounds 3, 4, 9 and 15): abandoned temporaries, old escaped, read and replied
+// What the ack gate reclaims on read and after every write:
+// abandoned temporaries, old escaped, read and replied
 // markers, marker directories over their cap, and refusal slots once old,
 // never an armed id's.
 // File times are real, so this module reads the real clock. Nothing here deletes recursively:

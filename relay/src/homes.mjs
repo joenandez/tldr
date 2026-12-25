@@ -1,7 +1,7 @@
-// Agent homes (acad-43): agent_id -> home host. The first claim of an (id, uid) pins it; a claim by the
+// Agent homes: agent_id -> home host. The first claim of an (id, uid) pins it; a claim by the
 // same host+uid is idempotent; every other claim is "elsewhere". The epoch is an integer per agent: 1 at the
-// first pin, +1 whenever the home changes (a re-claim after release; acad-46 moves and reassign). Connectors only claim, and release their own; moves and reassign
-// (acad-46) extend this table, which is why state is free text.
+// first pin, +1 whenever the home changes (a re-claim after release; later move and reassign work). Connectors only claim, and release their own; moves and reassign
+// extend this table, which is why state is free text.
 export function homesApi({ db, iso, tx, nextEpoch }) {
   const get = (sql, ...a) => db.prepare(sql).get(...a);
   const all = (sql, ...a) => db.prepare(sql).all(...a);

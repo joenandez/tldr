@@ -14,17 +14,17 @@ import {
   recordProviderReplyBinding,
 } from "./tightbeam_email_provider_map.mjs";
 import { trustedOwnerReplyParent } from "./tightbeam_email_reply_parent.mjs";
-import { inProcessRequest } from "./tightbeam_inprocess_request.mjs";
+import {
+  daemonBusy,
+  inProcessRequest,
+  noAnswer,
+} from "./tightbeam_inprocess_request.mjs";
 
 const REPLY_BINDING_CAPABILITY = "channels.reply-binding.v1";
 const LISTENER_CAPABILITY = "listener.v1";
 // The delivery.release outcome tightbeam excludes from attempt counting (as in the Slack settle).
 const UNSENT_OUTCOME = "aborted_unsent";
 const TIGHTBEAM_CODE = /^[a-z][a-z_]{0,63}$/u;
-
-// A call that hit its own deadline says nothing about the identity or route (ac-jfv.266).
-const isTimeout = (result) =>
-  result?.error?.code === "TIGHTBEAM_REQUEST_TIMEOUT";
 
 // Item 49: an idle auto-select claim returns `claim_held` and takes no lease
 // (item 41), so only that refusal means the queue is empty. Any other
@@ -49,8 +49,8 @@ export function claimFailure(claimed, latencyMs = null) {
     ok: false,
     code: "claim_failed",
     tightbeam_code: tightbeamCode,
-    // A deadline miss says nothing about the setup; the notice child keeps it (ac-jfv.266).
-    ...(isTimeout(claimed) && { timed_out: true }),
+    // No answer says nothing about the setup: the notice child keeps it, and its lane asks again.
+    ...(daemonBusy(claimed) && { timed_out: true }),
   });
 }
 
@@ -84,7 +84,7 @@ export function createTightbeamEmailDeliveryChannel({
   endpointSession,
   reportedCapabilities = () => null,
   // The claim, complete, release and route resolve run in process over the daemon socket
-  // (ac-jfv.266); `requestTimeoutMs` bounds each call as the CLI runner's timeout did.
+  // `requestTimeoutMs` bounds each call as the CLI runner's timeout did.
   request = inProcessRequest,
   requestTimeoutMs,
 } = {}) {
@@ -170,7 +170,7 @@ export function createTightbeamEmailDeliveryChannel({
     return resolved;
   }
 
-  // tier (ac-jfv.74.1): 0 busy and resume_failed notices, 1 answers to the user, 2 the rest, each
+  // tier: 0 busy and resume_failed notices, 1 answers to the user, 2 the rest, each
   // its own lane; claim_held when its tier has none. No tier: all tiers.
   async function claimEmailDelivery({ tier } = {}) {
     if (tier !== undefined && tierEchoHeld(tierEchoBackoffPath(home, tier)))
@@ -203,9 +203,9 @@ export function createTightbeamEmailDeliveryChannel({
             release: releaseEmailDelivery,
           });
     const failure = claimFailure(claimed, Date.now() - startedAt);
-    // Anything but an idle claim may mean a stale identity or route: resolve again next time. A
-    // deadline miss is no such signal and keeps the target (ac-jfv.266).
-    if (failure.code !== "claim_unavailable" && !isTimeout(claimed))
+    // Anything but an idle claim may mean a stale identity or route: resolve again next time. No
+    // answer from the daemon is no such signal and keeps the target.
+    if (failure.code !== "claim_unavailable" && !noAnswer(claimed))
       resolved = null;
     return failure;
   }
@@ -355,7 +355,7 @@ export function createTightbeamEmailDeliveryChannel({
         }
       : null;
   }
-  // The broker's reply-parent rule, read from this map (ac-jfv.55).
+  // The broker's reply-parent rule, read from this map.
   async function isOwnerReplyParent(parent) {
     return trustedOwnerReplyParent(home, parent);
   }

@@ -12,6 +12,7 @@ import { TightbeamError } from '../../protocol/envelope.mjs';
 import { withTransaction } from '../db.mjs';
 import { releaseClaim, verifyClaimToken } from './claims_shared.mjs';
 import { classifyHoldableFailure } from '../../../../scheduling/src/lib/holdable_failure.mjs';
+import { canonical } from '../../runtimes/limit_transcript_records.mjs';
 
 export const MAX_RESUME_ATTEMPTS = 8;
 // Closed adapter taxonomy. This is positive adapter evidence, never a
@@ -26,6 +27,25 @@ export const CODEX_QUEUE_FAILED = 'codex_queue_failed';
 export const HOSTED_LAUNCH_FAILURE_REASONS = Object.freeze([CODEX_HOST_UNKNOWN, CODEX_QUEUE_REFUSED, CODEX_QUEUE_FAILED]);
 /** The attention source the resumer marks a root with for a daemon-ended hosted resume. */
 export const hostedAttentionSource = (reason) => `resume.${reason}`;
+/** The typed refusal a held scheduled-resume wake ends with; the plan's hold reason rides the attention source. */
+export const REFUSAL_SCHEDULED_RESUME_HELD = 'scheduled_resume_held';
+/**
+ * The open root a message's work belongs to: from any non-`none` effect of the message up `parent_id` (the root the
+ * resumer marks when it surfaces a launch failure). `messageRef` is a `?` or a column of the enclosing query.
+ */
+export const trackedRootSql = (messageRef) => `WITH RECURSIVE chain(id, parent_id, role, status) AS (
+       SELECT o.id, o.parent_id, o.role, o.status
+         FROM message_effects me JOIN obligations o ON o.id = me.obligation_id
+        WHERE me.message_id = ${messageRef} AND me.effect != 'none'
+       UNION ALL
+       SELECT p.id, p.parent_id, p.role, p.status FROM obligations p JOIN chain c ON p.id = c.parent_id)
+     SELECT id FROM chain WHERE role = 'root' AND status = 'open' LIMIT 1`;
+export const SCHEDULED_RESUME_HELD_ATTENTION_PREFIX = `${hostedAttentionSource(REFUSAL_SCHEDULED_RESUME_HELD)}.`;
+/** The attention source (and, for a held scheduled wake, the hold reason) a failed resume's launch_failure names. */
+export function failureAttention({ reason, held_source: heldSource }, cwdNotFoundSource) {
+  if (reason === REFUSAL_SCHEDULED_RESUME_HELD) return { attention_source: heldSource, hold_reason: heldSource.slice(SCHEDULED_RESUME_HELD_ATTENTION_PREFIX.length) };
+  return { attention_source: HOSTED_LAUNCH_FAILURE_REASONS.includes(reason) ? hostedAttentionSource(reason) : cwdNotFoundSource };
+}
 
 export const resumeFailOp = {
   name: 'resume.fail',
@@ -72,7 +92,7 @@ export const resumeFailOp = {
   },
 };
 
-// ac-jfv.165: a wake refused by a provider usage limit waits for the limit
+// A wake refused by a provider usage limit waits for the limit
 // instead of spending MAX_RESUME_ATTEMPTS. The reset time comes from Helm's
 // own parser, so there is one reading of a `rate_limit_event`.
 
@@ -93,9 +113,10 @@ export const LIMIT_HORIZON_MS = 24 * 3_600_000;
 // What a whole captured stream says, by the shared parser's recovery ordering
 // (a limit a later successful turn recovered from does not count): null when
 // no usage limit is current at exit, else the provider result of one,
-// `{ error: 'rate_limit', resets_at? }` (reset in ms).
-export function usageLimitFromLines(lines) {
-  const found = classifyHoldableFailure(lines, { provider: 'claude' });
+// `{ error: 'rate_limit', resets_at? }` (reset in ms). The runtime picks the
+// parser the way Helm's providerOf does: Codex output is Codex's, the rest read as Claude's.
+export function usageLimitFromLines(lines, runtime) {
+  const found = classifyHoldableFailure(lines, { provider: canonical(runtime) === 'codex' ? 'codex' : 'claude' });
   if (!found.holdable || found.reason !== USAGE_LIMIT_REASON) return null;
   return { error: 'rate_limit', ...(found.until ? { resets_at: found.until } : {}) };
 }
@@ -130,7 +151,7 @@ export function limitHoldFor({ nowMs, firstAt, resetsAtMs = null }) {
   return { delayMs: Math.min(Math.max(nowMs - firstMs, LIMIT_MIN_DELAY_MS), LIMIT_MAX_RAMP_MS) };
 }
 
-// The earliest limit refusal of the holder endpoint's current unbroken limit episode (ac-4p2j0 r27):
+// The earliest limit refusal of the holder endpoint's current unbroken limit episode:
 // across every request for that endpoint, whichever one a launch happens to be for. The 24 h clock
 // only bounds time with no requester-visible progress, so the episode ends on (1) an earlier launch
 // (claimed before this one) that completed and was never stamped by a limit exit, or (2) a

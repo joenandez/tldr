@@ -1,4 +1,4 @@
-// acad-71: runs a job's schedule.next_work_check for `next-due --host-pause`: argv, no
+// Runs a job's schedule.next_work_check for `next-due --host-pause`: argv, no
 // shell, parallel, bounded by a deadline from process start. Every failure is an
 // error result (the plain slot), never a throw.
 import { spawn } from "node:child_process";

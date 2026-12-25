@@ -2,7 +2,7 @@
 // must not pass on. The daemon is started by whichever client reaches it
 // first, often a Helm run or a Subspace or Claude Code session; without this
 // every session it later wakes would run as that one session: its Helm job
-// and report duty, its Subspace topic, its Claude Code wiring (ac-jfv.10).
+// and report duty, its Subspace topic, its Claude Code wiring.
 // Shared by ensureDaemon (src/cli/bootstrap.mjs) and the resumer's child env.
 //
 // The runtime session ids: the child's runtime stamps its own, and an
@@ -14,7 +14,7 @@
 // genuine Academy resume goes through `academy run`, which sets it itself; that
 // includes BACKSTORY_AGENT, which Backstory stamps on each captured turn.
 // The Academy run flags (owner heartbeat, nightly) and BEADS_ACTOR name one run too: a leaked
-// ACADEMY_OWNER_RUN=heartbeat made woken Principals skip their work and exit 0 (sub-442).
+// ACADEMY_OWNER_RUN=heartbeat made woken Principals skip their work and exit 0.
 //
 // Claude Code names are exact because CLAUDE_CODE_* also holds user
 // configuration; HELM_, GROVE_ and SUBSPACE_AGENT_ are per-launch only.
@@ -42,8 +42,8 @@ export function withoutSessionEnv(env) {
     !SESSION_ENV_NAMES.has(name) && !SESSION_ENV_PREFIXES.some((prefix) => name.startsWith(prefix))));
 }
 
-// The one PATH every long-lived daemon and every run it spawns gets, whoever started it (ac-wp3la,
-// ac-z7drh). The starter's PATH is not used at all: nested `npm run` prefixes put a dev worktree's
+// The one PATH every long-lived daemon and every run it spawns gets, whoever started it.
+// The starter's PATH is not used at all: nested `npm run` prefixes put a dev worktree's
 // node_modules/.bin first (a shadow bd, wrong tools), and a trimmed one lost /opt/homebrew/bin.
 // Order: the daemon's own node runtime; the user bins Subspace and installers use (~/.subspace/bin
 // holds the claude/codex wrappers Subspace sessions run); Homebrew; macOS path_helper's /etc/paths and
@@ -77,7 +77,7 @@ function loginPath() {
 export function isRealStateRoot(stateRoot) {
   if (!stateRoot) return true;
   const home = accountHome();
-  // Canonical paths: a symlink or case alias of the real root is the real root (tldr-24 review).
+  // Canonical paths: a symlink or case alias of the real root is the real root.
   return [defaultStateRoot(home), legacyStateRoot(home)].map(canonicalPath).includes(canonicalPath(stateRoot));
 }
 
@@ -92,10 +92,10 @@ function pinnedPath(env, stateRoot) {
 }
 
 // npm run-script's env describes the starter's `npm run`, not the daemon: the launchd job carried 21
-// npm_* vars from an install (ac-z7drh).
+// npm_* vars from an install.
 const fromNpmRun = (name) => /^npm_/i.test(name) || name === 'INIT_CWD';
 
-// The real daemon's env is this allowlist, never the starter's whole env (tldr-24): a deny list
+// The real daemon's env is this allowlist, never the starter's whole env: a deny list
 // missed names twice, and an install from an agent shell put its run flags, pane ids, host gate,
 // provider routing and user API keys into the launchd plist and every woken run. Only account,
 // locale, network and tool-home configuration passes; PATH is rebuilt below.
@@ -133,6 +133,50 @@ function readDaemonPath({ home = accountHome(), runtimeBin = path.dirname(proces
   const login = [...lines('/etc/paths'), ...parts.flatMap((name) => lines(path.join('/etc/paths.d', name)))];
   return [...new Set([runtimeBin, ...ALLOWLIST(home), ...login, ...SYSTEM_BINS, ...TOOL_BINS(home)])]
     .filter((dir) => dir && exists(dir));
+}
+
+// The operator's env file for woken runs: the systemd units load it (EnvironmentFile in
+// scheduling/src/lib/systemd_units.mjs) and the allowlist above then dropped it, so a host whose runtime
+// authenticates by env (API key, gateway, Bedrock, Vertex) never answered a wake. Read here so every
+// platform and runtime gets it from one place; never put in a launchd job file. A test root reads only
+// the file TIGHTBEAM_DAEMON_ENV_FILE names, never the account's.
+export function operatorEnvFile(env, stateRoot) {
+  if (!isRealStateRoot(stateRoot)) return env.TIGHTBEAM_DAEMON_ENV_FILE || null;
+  return path.join(accountHome(), '.config', 'tldr-agents', 'daemon.env');
+}
+
+// systemd EnvironmentFile lines (LF or CRLF): NAME = value, # comments, single quotes literal, double
+// quotes with \" \\ \$ escapes. PATH stays the daemon PATH; session identity and the principal never pass.
+const OPERATOR_DROPPED = new Set(['PATH', 'TIGHTBEAM_PRINCIPAL_REF']);
+const ENV_LINE = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/;
+const unquote = (raw) => {
+  const quoted = /^(["'])(.*)\1$/.exec(raw);
+  if (!quoted) return raw;
+  return quoted[1] === "'" ? quoted[2] : quoted[2].replace(/\\(["\\$`])/g, '$1');
+};
+
+export function operatorEnv(file) {
+  const pairs = readOperatorFile(file).split(/\r?\n|\r/).map((line) => ENV_LINE.exec(line)).filter(Boolean)
+    .map(([, name, raw]) => [name, unquote(raw)]);
+  return withoutSessionEnv(Object.fromEntries(pairs.filter(([name]) => !OPERATOR_DROPPED.has(name))));
+}
+
+// A missing file adds nothing; any other read error is reported (path and code only) so a wake that
+// then fails auth has a cause in the daemon log.
+function readOperatorFile(file) {
+  try {
+    return file ? fs.readFileSync(file, 'utf8') : '';
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      process.stderr.write(`${JSON.stringify({ event: 'operator_env_unreadable', status: 'warn', params: { file, code: error.code } })}\n`);
+    }
+    return '';
+  }
+}
+
+/** A woken run's base env (resumer childEnv, every runtime): the daemon env plus the operator's daemon.env. */
+export function wokenRunEnv(env, stateRoot) {
+  return { ...daemonEnv(withoutSessionEnv(env), stateRoot), ...operatorEnv(operatorEnvFile(env, stateRoot)) };
 }
 
 /** The env ensureDaemon starts the `stateRoot` daemon with: no session identity, then daemonEnv. */

@@ -7,17 +7,22 @@ import { readFileSync, statSync } from "node:fs";
 const PREFIX = "v1:";
 const bad = (msg) => Object.assign(new Error(msg), { exitCode: 2 });
 
-// Never echoes key bytes.
-export function loadKey(path) {
+// A regular file nobody but the owner can read; `flag` names it in the error.
+export function secretFile(path, flag) {
   let st;
   try {
     st = statSync(path);
   } catch {
-    throw bad(`--key-file: cannot read ${path}`);
+    throw bad(`${flag}: cannot read ${path}`);
   }
-  if (!st.isFile()) throw bad(`--key-file: ${path} is not a file`);
+  if (!st.isFile()) throw bad(`${flag}: ${path} is not a file`);
   if (st.mode & 0o077)
-    throw bad(`--key-file: ${path} is readable by group or other (chmod 600)`);
+    throw bad(`${flag}: ${path} is readable by group or other (chmod 600)`);
+}
+
+// Never echoes key bytes.
+export function loadKey(path) {
+  secretFile(path, "--key-file");
   const key = readFileSync(path);
   if (key.length !== 32)
     throw bad(`--key-file: ${path} must be exactly 32 raw bytes`);

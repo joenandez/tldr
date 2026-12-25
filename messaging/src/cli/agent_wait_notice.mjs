@@ -1,4 +1,4 @@
-// What the ack gate needs from agent commands (ac-jfv.156).
+// What the ack gate needs from agent commands.
 //
 // `agent wait`: whether the message the wait returned is a user's own notice.
 // The wait records it beside its message id in ONE action-store mutation

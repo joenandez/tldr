@@ -64,7 +64,7 @@ export const DELIVERY_RETRY_MAX_MS = 15 * 60 * 1000;
 
 // A claimant cut off before it sent anything (a daemon phase abort on an
 // overloaded host) releases with this outcome: the claim gives its attempt
-// back and auto-select offers the delivery again at once (ac-jfv.87). Only
+// back and auto-select offers the delivery again at once. Only
 // delivery.release accepts it; a claimant that may have sent keeps the
 // plain release, which counts.
 export const UNSENT_ABORT_OUTCOME = 'aborted_unsent';
@@ -75,13 +75,13 @@ export const unsentRun = (outcome) => (isUnsentOutcome(outcome) ? Number(outcome
 // A delivery whose claimants abort unsent this many times in a row is logged (never failed).
 export const UNSENT_ABORT_WARN_EVERY = 10;
 
-// ac-jfv.239: a failed delivery's cause is `deliveries.failure_cause`, set in the same UPDATE by
+// A failed delivery's cause is `deliveries.failure_cause`, set in the same UPDATE by
 // every writer that ends a channel copy, and carried by state export (claims are not). Values:
-// consumer_failed[:<cause>], skipped:<reason> (ac-jfv.55), channel_consumer_absent, channel_route_retired
-// (ac-uc6tr), claim_attempts_exhausted[:<cause>] (ac-votvj, ac-9glj); legacy:<outcome> from the schema-32 backfill.
+// consumer_failed[:<cause>], skipped:<reason>, channel_consumer_absent, channel_route_retired
+// claim_attempts_exhausted[:<cause>]; legacy:<outcome> from the schema-32 backfill.
 // NULL on a failed row: an endpoint delivery, or unknown. Claims keep history only.
 export const CONSUMER_FAILED = 'consumer_failed';
-// ac-9glj: the short code a consumer gives for a claim it releases or fails (a broker code such as
+// The short code a consumer gives for a claim it releases or fails (a broker code such as
 // PROVIDER_UNAVAILABLE). A release keeps it in the claim outcome (released:<cause>); a budget spent on
 // such a release carries the last one into failure_cause, so the sender sees why the copy failed.
 const CAUSE_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
@@ -103,18 +103,18 @@ export const CHANNEL_ROUTE_RETIRED = 'channel_route_retired';
 // it), and none is an abandoned endpoint delivery (abandonBlocks).
 export const CHANNEL_COPY_CAUSES = new Set([CHANNEL_CONSUMER_ABSENT, CHANNEL_ROUTE_RETIRED]);
 
-// SQL: delivery `alias` was skipped by policy (ac-jfv.55). The one reading every state reader shares.
+// SQL: delivery `alias` was skipped by policy. The one reading every state reader shares.
 // Both predicates are 0 or 1, never NULL: a NULL inside NOT or SUM would drop the row from a count.
 export const skippedDeliverySql = (alias) => `(${alias}.state = 'failed' AND COALESCE(${alias}.failure_cause, '') LIKE 'skipped:%')`;
 
 // SQL: channel copy `alias` ended without a fault anyone could fix on that channel, so a staged
-// root counts it resolved beside a delivered copy (ac-jfv.243): skipped by policy, no consumer
+// root counts it resolved beside a delivered copy: skipped by policy, no consumer
 // ever drained the channel, or its route is gone. A consumer's failure, a spent claim budget, a
 // legacy or unknown cause stay unresolved: the user may have missed the message where they read.
 export const resolvedCopySql = (alias) =>
   `(${alias}.state = 'failed' AND (COALESCE(${alias}.failure_cause, '') LIKE 'skipped:%' OR COALESCE(${alias}.failure_cause, '') IN ('${CHANNEL_CONSUMER_ABSENT}', '${CHANNEL_ROUTE_RETIRED}')))`;
 
-// ac-jfv.161: mail abandoned on a dead holder is never delivered late, by any path. An abandoned
+// Mail abandoned on a dead holder is never delivered late, by any path. An abandoned
 // delivery leaves a released delivery claim with this outcome (no schema change); every writer
 // that creates a delivery of an EXISTING message goes through routeExistingMessage (the one
 // exception: channel_reply_mirror's backfillMirrors writes channel-route deliveries, which the
@@ -124,7 +124,7 @@ export const ABANDONED_DELIVERY_OUTCOME = 'dead_holder_abandoned';
 // One scope for every check (retire, route, refuse, inherit), so they can never disagree. For each
 // abandoned copy of the message, on endpoint E at time `at`, `endpointId` is blocked when it is in
 // E's replacement lineage (both directions), or when it takes custody of the work from E AFTER the
-// abandon (E held an attempt of the root the message opened). An endpoint that already held an
+// abandon (E or its lineage holds an attempt of the root the message opened; a runtime switch moves it in place). An endpoint that already held an
 // attempt of that root BEFORE the abandon (a switch gave it the work earlier) is not blocked: its
 // mail is not a pile-up. `prospective` asks the question of a recovery about to admit its attempt:
 // the target counts as holding it now, so a check before the insert answers like one after it.
@@ -140,7 +140,7 @@ const BLOCKED_BY_COPY = `
   SELECT 1 FROM lineage WHERE id = ?
   UNION ALL
   SELECT 1 FROM message_effects me
-    JOIN obligations before ON before.parent_id = me.obligation_id AND before.role = 'attempt' AND before.custodian_endpoint_id = ?
+    JOIN obligations before ON before.parent_id = me.obligation_id AND before.role = 'attempt' AND before.custodian_endpoint_id IN (SELECT id FROM lineage)
    WHERE me.effect = 'open' AND me.message_id = ?
      AND (? = 1 OR EXISTS (SELECT 1 FROM obligations after WHERE after.parent_id = me.obligation_id AND after.role = 'attempt' AND after.custodian_endpoint_id = ? AND after.created_at >= ?))
      AND NOT EXISTS (SELECT 1 FROM obligations own WHERE own.parent_id = me.obligation_id AND own.role = 'attempt' AND own.custodian_endpoint_id = ? AND own.created_at < ?)
@@ -149,7 +149,7 @@ const BLOCKED_BY_COPY = `
 export function abandonBlocks(db, { messageId, endpointId, prospective = false }) {
   const copies = db.prepare(ABANDONED_COPIES).all(ABANDONED_DELIVERY_OUTCOME, messageId);
   const blocked = db.prepare(BLOCKED_BY_COPY);
-  return copies.some((copy) => blocked.get(copy.endpoint_id, endpointId, copy.endpoint_id, messageId, Number(prospective), endpointId, copy.at, endpointId, copy.at) !== undefined);
+  return copies.some((copy) => blocked.get(copy.endpoint_id, endpointId, messageId, Number(prospective), endpointId, copy.at, endpointId, copy.at) !== undefined);
 }
 
 /**

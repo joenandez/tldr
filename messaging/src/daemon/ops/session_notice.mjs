@@ -97,7 +97,7 @@ export function trimNoticeFile(file, watermarkFile) {
 const noticeAttempt = (delivery) =>
   delivery.retry_armed_at ? "retry" : "initial";
 
-// ac-kf9rt review v2: a body is presented only to an endpoint whose owning app holds read_inbox.
+// A body is presented only to an endpoint whose owning app holds read_inbox.
 export const endpointReadsInbox = (db, endpointId) =>
   Boolean(
     db

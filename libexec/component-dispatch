@@ -13,7 +13,7 @@
 # sha256 runs once per payload: the verified result is recorded under
 # runtimes/.verified-payloads with the file identity (device, inode, size,
 # mtime and ctime to the nanosecond, mode) of the manifest and the payload, and a
-# later run trusts it only while both identities are unchanged (ac-jfv.152).
+# later run trusts it only while both identities are unchanged.
 # Any write to either file changes its ctime, so it is digested again. On
 # macOS there is no fallback to PATH or to the lifecycle runtime under
 # install/, which the bootstrap owns. Linux has no payload; it runs the system
@@ -58,7 +58,7 @@ case "$component" in
   *) fail 64 RUNTIME_COMPONENT_UNKNOWN "unknown component: $component" ;;
 esac
 
-# Parameter expansion, not dirname: this runs on every CLI call (ac-jfv.152).
+# Parameter expansion, not dirname: this runs on every CLI call.
 case "$0" in
   */*) script_dir=${0%/*} ;;
   *) script_dir=. ;;
@@ -346,7 +346,7 @@ extract_runtime() {
     fail 69 RUNTIME_EXTRACT_FAILED "${runtime} is incomplete after extraction"
 }
 
-# One extraction per runtime, whoever calls first (ac-3i7h7). Clients run a
+# One extraction per runtime, whoever calls first. Clients run a
 # cold first call under a deadline and kill it (SIGKILL included) on a loaded
 # host. So each caller hands the work to a background child in its own process
 # group that ignores HUP, INT and TERM (tar inherits that) and writes to the

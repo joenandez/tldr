@@ -151,8 +151,8 @@ const ERROR_CODES = new Set([
 ]);
 // Why an inbox read failed (item 41; set by inboxListFailureCause), or why
 // the outbound claim failed (item 49; set by the private poll runner), or why
-// the Slack listener stopped (credentials_changed, removed, shutdown; ac-jfv.34),
-// or why a Slack inbound drain stopped early (aborted, phase_timeout; ac-jfv.74).
+// the Slack listener stopped (credentials_changed, removed, shutdown),
+// or why a Slack inbound drain stopped early (aborted, phase_timeout).
 const CAUSES = new Set([
   "aborted",
   "bridge_exit_nonzero",

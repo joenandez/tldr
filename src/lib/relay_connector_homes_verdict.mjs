@@ -1,4 +1,4 @@
-// Pure rules of the agent home sync (acad-43): what a relay answer means, which homes are stale, and the
+// Pure rules of the agent home sync: what a relay answer means, which homes are stale, and the
 // shape of R/homes.json. The relay says who holds an (id, uid) at which epoch; this host's own history
 // (max_mine_epoch) decides whether an "elsewhere" fences it or is relay data loss.
 
@@ -66,7 +66,7 @@ export function homesBody({ homes, agents, hostId, relay, lastClaimOk }) {
 }
 
 // The persisted half of homes.json, read back at start: epochs and max_mine_epoch. The verdict is "pending"
-// until the first claim answer of this run (acad-43 review 1).
+// until the first claim answer of this run.
 export function loadHomes(file) {
   const homes = new Map();
   for (const [id, h] of Object.entries(file?.homes ?? {}))

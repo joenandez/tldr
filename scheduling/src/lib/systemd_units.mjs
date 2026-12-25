@@ -22,7 +22,7 @@ import { resolveServiceNodeExecutable, runtimePath } from "./node_exec.mjs";
 import { tightbeamStateRoot } from "./tightbeam_sessions.mjs";
 
 // The tldr-tightbeam and tldr-relay-connector systemd user units that `service install|update`
-// writes beside helm-tasks.service on Linux (acad-35). Every step here is best-effort: Helm's own
+// writes beside helm-tasks.service on Linux. Every step here is best-effort: Helm's own
 // unit is installed and started first, and nothing here throws into that path.
 
 export { RELAY_CONNECTOR_UNIT, TIGHTBEAM_UNIT };

@@ -17,7 +17,7 @@ const HOST_SESSIONS_PERMISSION = 'host_sessions';
 // notice) plus the informational opt-out: a message whose whole effect is a
 // bare `none` (`agent send --no-reply`) asks nothing of the session, so it
 // never prompts a host. A requester's reply-required reply to its delegate is
-// a `none` that asks (metadata.reply_expected, ac-jfv.158), so it wakes. The
+// a `none` that asks (metadata.reply_expected), so it wakes. The
 // resumer still launches for any of them today; only the host push is narrower.
 const hostWakingDeliverySql = (alias) => `${alias}.state != 'failed' AND ${alias}.read_at IS NULL
   AND NOT ${closedWorkNoticeSql(alias)}

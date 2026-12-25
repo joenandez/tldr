@@ -1,5 +1,5 @@
 /* eslint-disable no-await-in-loop -- ops ride the link one at a time by design */
-// Relay calls of the agent home sync (acad-43): claim, release, and what each answer does to the state.
+// Relay calls of the agent home sync: claim, release, and what each answer does to the state.
 // `e` is { io, st }: the shared io (clock, log, files) and the sync's state.
 import { judge } from "./relay_connector_homes_verdict.mjs";
 

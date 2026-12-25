@@ -1,4 +1,4 @@
-// ac-jfv.116: what a live owner process is doing, read from the process
+// What a live owner process is doing, read from the process
 // snapshot the owner reconciler already takes each pass (process_table.mjs).
 // Pure functions over that snapshot; no ps, no database. The snapshot holds
 // each process's executable (`comm`) only; the few descendants whose argv

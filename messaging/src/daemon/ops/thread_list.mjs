@@ -234,9 +234,10 @@ export function heldWork(db, conversationId, endpointId, { messageId = null } = 
 }
 
 function heldWorkOf(root, nodes, endpointId) {
-  const holds = nodes.some((node) => node.role !== 'root' && node.status === 'open' && node.custodian_endpoint_id === endpointId);
-  if (!holds) return null;
-  const ackPending = Boolean(root.ack_due_at) && !root.ack_accepted_at && Boolean(root.ack_message_id);
+  const held = nodes.filter((node) => node.role !== 'root' && node.status === 'open' && node.custodian_endpoint_id === endpointId);
+  if (held.length === 0) return null;
+  // Only the request's own holder owes the user the ack, never a delegate.
+  const ackPending = held.some((node) => node.role === 'attempt') && Boolean(root.ack_due_at) && !root.ack_accepted_at && Boolean(root.ack_message_id);
   return { work_id: root.id, ...(ackPending ? { ack_pending: true } : {}) };
 }
 
@@ -487,7 +488,7 @@ function listThreads(context, connection, request) {
   const db = context.db;
   validatedEndpoint(db, connection, request);
   const predecessors = predecessorEndpointIds(db, connection.appId, request.endpointId);
-  const caller = { principalId: request.principalId, endpointId: request.endpointId, endpointIds: [request.endpointId, ...predecessors], logger: context.logger, handle: sessionHandles(db) }; // one handle table per call (ac-dsts3)
+  const caller = { principalId: request.principalId, endpointId: request.endpointId, endpointIds: [request.endpointId, ...predecessors], logger: context.logger, handle: sessionHandles(db) }; // one handle table per call
   const linksByConversation = Map.groupBy(participationLinks(db, connection.appId, caller.endpointIds), (link) => link.conversation_id);
   const wanted = request.waitingOn === null ? null : WAITING_ON_FILTERS[request.waitingOn];
   const summaries = [...linksByConversation]

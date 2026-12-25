@@ -47,7 +47,7 @@ import { runWatchReconciliation } from './watch_reconciler.mjs';
 import { reconcileCustodyLoss } from './custody_reconciler.mjs';
 import { sweepStaleChannelCopies } from './channel_copy_sweep.mjs';
 import { acquireClaim, reapExpired, releaseClaim, resolveLeaseMs, retireAbandonedRequest, routeExistingMessage, DEFAULT_LEASE_MS } from './ops/claims_shared.mjs';
-import { MAX_RESUME_ATTEMPTS, USAGE_LIMIT_NOTICE, USAGE_LIMIT_REASON, holdClaimForLimit, holdIfLimited, limitOutcome, jsonLine, limitRefused, usageLimitFromLines, withoutLimitEvidence, EXACT_SESSION_UNAVAILABLE, CODEX_HOST_UNKNOWN, CODEX_QUEUE_REFUSED, CODEX_QUEUE_FAILED, hostedAttentionSource } from './ops/resume_fail.mjs';
+import { MAX_RESUME_ATTEMPTS, USAGE_LIMIT_NOTICE, USAGE_LIMIT_REASON, holdClaimForLimit, holdIfLimited, limitOutcome, jsonLine, limitRefused, usageLimitFromLines, withoutLimitEvidence, EXACT_SESSION_UNAVAILABLE, CODEX_HOST_UNKNOWN, CODEX_QUEUE_REFUSED, CODEX_QUEUE_FAILED, hostedAttentionSource, trackedRootSql } from './ops/resume_fail.mjs';
 import { selectablePendingSql, selectableRuntimes } from './resume_candidate.mjs';
 import { prepareResumeDebugLog, stderrTail } from './resume_debug_log.mjs';
 export { RESUME_DEBUG_RETAINED_BYTES, RESUME_DEBUG_RETAINED_LOGS } from './resume_debug_log.mjs';
@@ -66,14 +66,13 @@ import { replacementComing, settleStalledHolders } from './holder_stall.mjs';
 import { decideSupervisedExit, NOT_SUPERSEDED_ENDPOINT } from './supervised_exit.mjs';
 import { hasUnreadScheduledWake } from './scheduled_wakes.mjs';
 import { endpointHasWakingUnreadSql, RECOVERY_REPLACEMENT_ROUTE_REASON, stageTerminalResumeFailureNotice } from './lifecycle_transition.mjs';
-import { stageCwdGoneSenderNotice } from './cwd_gone_notice.mjs';
+import { logGoneCwdNotice, noticeSenderOfGoneCwd, tellSendersNotWoken } from './cwd_gone_notice.mjs';
 import { DEAD_HEADLESS_EXIT_SQL, successorBranchFor } from './listener_owner_loss.mjs';
 import { DEFAULT_RESUME_STALE_AFTER_MS, ELIGIBLE_SUCCESSOR_DELIVERY_SQL, pushLiveDeliveryEvents } from './ops/message_shared.mjs';
-import { publishPresentation } from './ops/listener_operations.mjs';
 import { maybeRequestHostWake } from './session_host.mjs';
 import { runBusyLineSweep } from './busy_line.mjs';
 import { renderNotification } from '../cli/arrival_notification.mjs';
-import { daemonEnv, withoutSessionEnv } from '../protocol/session_env.mjs';
+import { wokenRunEnv } from '../protocol/session_env.mjs';
 import { notificationContext } from './ops/notification_context.mjs';
 import { endpointReadsInbox } from './ops/session_notice.mjs';
 import { processObserverFor } from './process_table.mjs';
@@ -86,6 +85,7 @@ import { asksNothingSql, earlierWorkExistsSql } from './ops/delivery_admission.m
 import { budgetedCandidates } from './resume_tick_budget.mjs';
 import { UNRESOLVABLE_HOME, academyPrincipalRef, checkHomeRuntime, runtimeSwitchWake } from './runtime_follows_home.mjs';
 import { homeAwareTick, homeKeepsRuntime } from './runtime_home_lookup.mjs';
+import { scheduledResumeDecide, scheduledResumeRender } from './scheduled_resume_seam.mjs';
 
 // One indexed query per second against the pending queue. Not a schedule:
 // nothing is planned for a future time, the tick only asks whether the
@@ -392,9 +392,9 @@ function unreadDeliveriesForEndpoint(db, endpointId) {
 }
 
 /**
- * ac-kf9rt: the unread user messages whose body rides the brief (id -> body).
- * Only a leading run of them, in admission order (live work, then closed work;
- * ac-jfv.254.2.4): the busy mark receipts so, and a body shown behind a bodiless
+ * The unread user messages whose body rides the brief (id -> body).
+ * Only a leading run of them, in admission order (live work, then closed work):
+ * the busy mark receipts so, and a body shown behind a bodiless
  * unread one could never be marked read. A typed notice, a takeover-decided
  * delivery and every takeover-relaunch delivery carry none (no receipt path
  * could mark them from a shown body), and they end the run.
@@ -411,7 +411,7 @@ export function briefBodies(unread, { pendingContext = new Map(), takeover = fal
 }
 
 /**
- * ac-kf9rt v2: the ids whose body this launch's stdin brief shows (its rendered
+ * V2: the ids whose body this launch's stdin brief shows (its rendered
  * `bodies=`, so the cap is respected) carry the launch token; that launch's
  * own busy mark receipts them (ops/endpoint_state_set.mjs). A Copilot wake stamps its
  * brief file's text. An argv or queue brief has no body, so nothing is stamped. Never a read.
@@ -440,13 +440,14 @@ function endpointHasWakingUnread(db, endpointId) {
 // Item 42 B/C adds two sources beside the terminated retirement: a dead
 // interactive/unknown endpoint whose owner exit was observed, and a
 // non_interactive endpoint that went idle because its owner exited mid-turn
-// (a `codex exec` whose Stop never reached the daemon). ac-jfv.155 adds a fourth
+// (a `codex exec` whose Stop never reached the daemon). adds a fourth
 // (dead_headless_exit): see listener_owner_loss.mjs.
 //
 // Item 44's guarantees hold here as they do at routing time:
 //   - a message that already has a resume request on ANY endpoint, or that
 //     any endpoint has already read, never wakes a second one — a
-//     principal-addressed message resumes at most one endpoint, and a reply
+//     principal-addressed message resumes at most one endpoint (a request that
+//     ended only because its mail moved to a replacement does not count, there), and a reply
 //     bound to its requester has its only row on that requester;
 //   - an endpoint idle past the stale window (TIGHTBEAM_RESUME_STALE_AFTER_DAYS)
 //     is never resumed, and neither is a delivery older than that window.
@@ -474,9 +475,9 @@ function materializeSuccessorRequests(db, now, { staleAfterMs = DEFAULT_RESUME_S
   const staleBefore = new Date(nowMs - staleAfterMs).toISOString();
   const endpointIds = db
     .prepare(
-      // Driven by the few endpoints holding an eligible delivery, not a walk of every endpoint (ac-srg29), and the
-      // unread window is cut to deliveries whose endpoint could be eligible before the per-message checks run
-      // (ac-srg29.5): most unread mail waits on endpoints with no owner exit (a live or placeholder session), and each
+      // Driven by the few endpoints holding an eligible delivery, not a walk of every endpoint, and the
+      // unread window is cut to deliveries whose endpoint could be eligible before the per-message checks run:
+      // most unread mail waits on endpoints with no owner exit (a live or placeholder session), and each
       // of its copies cost two seeks to reject. The MATERIALIZED stage (unread_window) fixes that order, and it is a
       // loose index scan: `ep` walks the distinct endpoints holding unread mail, one seek each, then the endpoint test
       // runs, then only a survivor's window rows are read (endpoint_id = ?, created_at >= ?). Bridge endpoints
@@ -1084,7 +1085,7 @@ export function resumeBrief({ messageId, messageIds = [messageId], externalMessa
  */
 export function buildChildInvocation({ record, sessionId, messageId, messageIds = [messageId], academyAgentName = null, externalMessageIds = new Set(), pendingContext = new Map(), bodies = new Map(), debugFile = null, briefLead = '' }) {
   if (!record || record.resumeStrategy !== 'daemon') return null;
-  // tldr-42: a brief on stdin shows user bodies on every runtime; the launch's own busy mark (its first
+  // A brief on stdin shows user bodies on every runtime; the launch's own busy mark (its first
   // UserPromptSubmit pass, which every adapter must send with TIGHTBEAM_LAUNCH_TOKEN) receipts them.
   // An argv brief never has one: it would put untrusted text in a process listing.
   const argvBrief = briefLead + resumeBrief({ messageId, messageIds, externalMessageIds, pendingContext });
@@ -1197,9 +1198,9 @@ function childEnv(context, launchToken, { placeholderEndpointId = null, principa
   const { stateRoot } = context;
   // Also covers a daemon that an older client or another starter launched with its own session env.
   // Whoever started the daemon, a woken run gets the daemon env: the daemon PATH, never the starter's
-  // PATH or npm run env (ac-wp3la, ac-z7drh).
-  const env = { ...daemonEnv(withoutSessionEnv(process.env), stateRoot), TIGHTBEAM_LAUNCH_MODE: 'non_interactive' };
-  // ac-jfv.254: a headless run shows no one a diff, but in bypass mode Claude Code
+  // PATH or npm run env.
+  const env = { ...wokenRunEnv(process.env, stateRoot), TIGHTBEAM_LAUNCH_MODE: 'non_interactive' };
+  // A headless run shows no one a diff, but in bypass mode Claude Code
   // git-snapshots the cwd before each Bash call (18-105 s live in a large untracked tree).
   env.CLAUDE_CODE_BASH_EDIT_DIFF = '0';
   if (stateRoot) env.TIGHTBEAM_STATE_ROOT = stateRoot;
@@ -1239,6 +1240,7 @@ function recoveryRoot(db, request) {
       failure_reason: request.replacement_failure_reason,
       conversation_id: request.conversation_id,
       message_id: request.message_id,
+      principal_id: request.principal_id,
     }, { allowUnboundReplacement: true });
     return db.prepare('SELECT id, conversation_id FROM obligations WHERE id = ?').get(rootId);
   } catch {
@@ -1299,7 +1301,7 @@ function admitReplacement(db, { requestId, now, logger }) {
     request.replacement_endpoint_id !== null ||
     request.replacement_failure_reason !== EXACT_SESSION_UNAVAILABLE ||
     endpointSuperseded(db, request.endpoint_id) ||
-    retireAbandonedRequest(db, { request, now, logger }) // ac-jfv.161: an abandoned message never seeds a replacement
+    retireAbandonedRequest(db, { request, now, logger }) // An abandoned message never seeds a replacement
   );
   const root = eligible ? recoveryRoot(db, request) : null;
   if (!root) {
@@ -1310,8 +1312,8 @@ function admitReplacement(db, { requestId, now, logger }) {
   const replacementId = generateId('resume_request');
   db.prepare(
     `INSERT INTO endpoints
-      (id, principal_id, authority_name, provider_session_id, state, runtime, launch_mode, authority_reference, created_by_app_id, created_at, updated_at)
-     SELECT ?, principal_id, authority_name, NULL, 'dead', runtime, launch_mode, authority_reference, created_by_app_id, ?, ?
+      (id, principal_id, authority_name, provider_session_id, state, runtime, launch_mode, authority_reference, academy_agent_name, academy_permission_mode, created_by_app_id, created_at, updated_at)
+     SELECT ?, principal_id, authority_name, NULL, 'dead', runtime, launch_mode, authority_reference, academy_agent_name, academy_permission_mode, created_by_app_id, ?, ?
        FROM endpoints WHERE id = ?`,
   ).run(endpointId, now, now, request.endpoint_id);
   // retireAbandonedRequest asked the same scope question first, so a null here cannot happen; if it ever did, drop the half-built replacement rather than throw on a daemon tick.
@@ -1410,7 +1412,7 @@ function supersedePredecessorWork(db, { request, replacementEndpointId, now }) {
 const REFUSAL_CWD_NOT_FOUND = 'cwd_not_found';
 
 function failRequest(db, { requestId, now = new Date(), admitReplacement: shouldAdmitReplacement = false, refusal = null, logger } = {}) {
-  withTransaction(db, () => {
+  return withTransaction(db, () => {
     db.prepare(
       "UPDATE claims SET state = 'released', outcome = 'failed', released_at = ? WHERE resource_type = 'resume_request' AND resource_id = ? AND state = 'claimed'",
     ).run(now.toISOString(), requestId);
@@ -1421,11 +1423,15 @@ function failRequest(db, { requestId, now = new Date(), admitReplacement: should
               updated_at = ?
         WHERE id = ? AND state IN ('pending', 'claimed')`,
     ).run(shouldAdmitReplacement ? 1 : 0, EXACT_SESSION_UNAVAILABLE, now.toISOString(), requestId);
-    if (shouldAdmitReplacement) admitReplacement(db, { requestId, now: now.toISOString(), logger });
-    if (refusal) {
+    const refused = () => db.prepare('SELECT conversation_id, message_id FROM resume_requests WHERE id = ?').get(requestId);
+    // The daemon's own refusal is the root's evidence a replacement needs (as a custody loss is): marked first and kept (the replacement's recovery.context re-checks it); the refusal stands only when no replacement took the message.
+    if (refusal && shouldAdmitReplacement) markRootAttention(db, refused(), { source: refusal.attentionSource, now: now.toISOString() });
+    const replacement = shouldAdmitReplacement ? admitReplacement(db, { requestId, now: now.toISOString(), logger }) : null;
+    if (refusal && !replacement) {
       db.prepare('UPDATE resume_requests SET replacement_failure_reason = ? WHERE id = ?').run(refusal.reason, requestId);
-      markRootAttention(db, db.prepare('SELECT conversation_id, message_id FROM resume_requests WHERE id = ?').get(requestId), { source: refusal.attentionSource, now: now.toISOString() });
+      markRootAttention(db, refused(), { source: refusal.attentionSource, now: now.toISOString() });
     }
+    return replacement;
   });
 }
 
@@ -1439,15 +1445,7 @@ function failRequest(db, { requestId, now = new Date(), admitReplacement: should
 const LAUNCH_FAILED_ATTENTION = 'resume.launch_failed';
 
 function trackedRootFor(db, messageId) {
-  return db.prepare(
-    `WITH RECURSIVE chain(id, parent_id, role, status) AS (
-       SELECT o.id, o.parent_id, o.role, o.status
-         FROM message_effects me JOIN obligations o ON o.id = me.obligation_id
-        WHERE me.message_id = ? AND me.effect != 'none'
-       UNION ALL
-       SELECT p.id, p.parent_id, p.role, p.status FROM obligations p JOIN chain c ON p.id = c.parent_id)
-     SELECT id FROM chain WHERE role = 'root' AND status = 'open' LIMIT 1`,
-  ).get(messageId)?.id ?? null;
+  return db.prepare(trackedRootSql('?')).get(messageId)?.id ?? null;
 }
 
 // `sessionBound` is a failure of a resume the daemon ended on purpose for an
@@ -1517,6 +1515,7 @@ function endHostedRequest(context, { request, token = null, reason, now }) {
   failRequest(db, { requestId: request.id, now });
   surfaceLaunchFailure(context, { requestId: request.id, reason, attentionSource: hostedAttentionSource(reason), sessionBound: true });
   stageTerminalFailureNotice(context, { requestId: request.id });
+  tellSendersNotWoken(context, request, { reason, cause: `its session could not be reached (reason: ${reason})` });
   return true;
 }
 
@@ -1565,7 +1564,7 @@ function failSupervisedAttempt(db, { requestId, token, unavailable = false, auth
 function carriedSequence(db, { requestId, messageIds }) {
   const request = db.prepare('SELECT id, endpoint_id, conversation_id FROM resume_requests WHERE id = ?').get(requestId);
   const siblings = messageIds.length === 0 ? [] : db.prepare(
-    `SELECT id, conversation_id FROM resume_requests
+    `SELECT id, conversation_id, message_id FROM resume_requests
       WHERE endpoint_id = ? AND id != ? AND state = 'pending' AND reason != 'availability_takeover'
         AND recovery_mode IS NULL AND message_id IN (${messageIds.map(() => '?').join(',')})
       ORDER BY created_at ASC, id ASC`,
@@ -1643,54 +1642,20 @@ function stageTerminalFailureNotice(context, { requestId }) {
 // sending agent, who is otherwise never told, gets one notice. Reached from the
 // cwd check and from a spawn that fails after the folder vanished. Never
 // relaunches. A session an app-server still hosts (F34) keeps its old
-// handling: the delivery stays unread and nobody is told.
+// handling: the delivery stays unread, and its sender is told so.
 function endForGoneCwd(context, { request, hosted = false }) {
   const failed = surfaceLaunchFailure(context, { requestId: request.id, reason: REFUSAL_CWD_NOT_FOUND, attentionSource: 'resume.cwd_not_found', cwdGone: !hosted });
   stageTerminalFailureNotice(context, { requestId: request.id });
-  if (hosted) return;
-  if (failed) noticeSenderOfGoneCwd(context, request);
-  else logGoneCwdNotice(context, request, { status: 'skipped', reason: 'delivery_not_failed_here' });
+  if (hosted) return tellSendersNotWoken(context, request, { reason: REFUSAL_CWD_NOT_FOUND, cause: 'its folder no longer exists' });
+  if (!failed) return logGoneCwdNotice(context, request, { status: 'skipped', reason: 'delivery_not_failed_here' });
+  noticeSenderOfGoneCwd(context, request);
+  tellSendersNotWoken(context, request, { reason: REFUSAL_CWD_NOT_FOUND, cause: 'its folder no longer exists' });
 }
 
-// Already-handled outcomes are info; anything that left the sender unnotified is a warning.
-const QUIET_GONE_CWD_REASONS = new Set(['delivery_not_failed_here', 'already_noticed']);
-function logGoneCwdNotice(context, request, outcome) {
-  const { status, event = 'resume.cwd_refused_sender_notified', ...result } = outcome;
-  const level = QUIET_GONE_CWD_REASONS.has(result.reason) ? 'info' : 'warn';
-  context.logger?.[level]?.({
-    event,
-    params: { resume_request_id: request.id, endpoint_id: request.endpoint_id, message_id: request.message_id },
-    result,
-    status,
-  });
-}
-
-// After commit, as for any reply: inbox events, and every presentation staged
-// for a parked listener (unpublished, it is missed at its ack deadline).
-function noticeSenderOfGoneCwd(context, request, { reason, body, event } = {}) {
-  const log = (outcome) => logGoneCwdNotice(context, request, { ...outcome, event });
-  try {
-    const notice = withTransaction(context.db, () => stageCwdGoneSenderNotice(context, { requestId: request.id, reason, body }));
-    if (notice.liveDeliveries?.length) {
-      pushLiveDeliveryEvents(context, { conversationId: notice.conversation_id, liveDeliveries: notice.liveDeliveries });
-    }
-    for (const presentation of notice.presentations ?? []) publishPresentation(context, presentation);
-    if (notice.liveDeliveries?.length > 0) {
-      const notified = notice.liveDeliveries.map((delivery) => delivery.endpoint_id);
-      log({ status: 'notified', notice_message_id: notice.message_id, notified_endpoint_ids: notified });
-    } else if (notice.idempotent_replay) {
-      log({ status: 'skipped', reason: 'already_noticed' });
-    } else {
-      log({ status: 'skipped', reason: notice.skipped ?? 'no_open_sender_endpoint' });
-    }
-  } catch (error) {
-    // A key taken by different content means this message was already noticed.
-    if (error.code === 'idempotency_collision') {
-      log({ status: 'skipped', reason: 'already_noticed' });
-      return;
-    }
-    context.logger?.warn({ event: 'resume_cwd_gone_notice_unavailable', resume_request_id: request.id, code: error.code, message: error.message });
-  }
+// The child process never existed (a missing binary): no retry fixes it.
+function endUnstartable(context, request) {
+  surfaceLaunchFailure(context, { requestId: request.id, reason: 'spawn_failed' });
+  tellSendersNotWoken(context, request, { reason: 'spawn_failed', cause: 'it could not start (reason: spawn_failed)' });
 }
 
 // Child stdout carries the provider's own verdict: Claude writes "Not
@@ -1702,8 +1667,8 @@ function noticeSenderOfGoneCwd(context, request, { reason, body, event } = {}) {
 const CHILD_OUTPUT_TAIL_BYTES = 256 * 1024;
 const PROVIDER_TOKEN = /^[a-z0-9_]{1,64}$/;
 
-function openChildOutputCapture(context, requestId) {
-  if (!context.stateRoot) return { fd: null, seen: null };
+function openChildOutputCapture(context, requestId, runtime) {
+  if (!context.stateRoot) return { fd: null, seen: null, runtime };
   let fd = null;
   try {
     const dir = path.join(context.stateRoot, 'resume-debug');
@@ -1715,9 +1680,9 @@ function openChildOutputCapture(context, requestId) {
   } catch (err) {
     if (fd !== null) closeQuietly(fd);
     context.logger?.warn({ event: 'resume_output_capture_unavailable', resume_request_id: requestId, message: err.message });
-    return { fd: null, seen: null };
+    return { fd: null, seen: null, runtime };
   }
-  const capture = { fd, seen: null };
+  const capture = { fd, seen: null, runtime };
   (context.childOutputCaptures ??= new Set()).add(capture);
   return capture;
 }
@@ -1734,7 +1699,7 @@ function providerToken(value) {
   return typeof value === 'string' && PROVIDER_TOKEN.test(value) ? value : undefined;
 }
 
-function providerResultFromOutput(text) {
+function providerResultFromOutput(text, runtime) {
   const lines = text.split('\n');
   let result = {};
   let since = 0; // limit evidence counts only after the last successful turn or named non-limit error
@@ -1752,11 +1717,11 @@ function providerResultFromOutput(text) {
       since = index + 1;
     }
   }
-  Object.assign(result, usageLimitFromLines(lines.slice(since)));
+  Object.assign(result, usageLimitFromLines(lines.slice(since), runtime));
   return Object.keys(result).length > 0 ? result : null;
 }
 
-function readProviderResultTail(fd) {
+function readProviderResultTail(fd, runtime) {
   const size = fs.fstatSync(fd).size;
   const start = Math.max(0, size - CHILD_OUTPUT_TAIL_BYTES);
   const buffer = Buffer.alloc(size - start);
@@ -1764,10 +1729,10 @@ function readProviderResultTail(fd) {
   // A trim leaves a hole of NUL bytes before the next write; it separates
   // lines like a newline does.
   const text = buffer.toString('utf8').replace(/\0+/g, '\n');
-  if (start === 0) return providerResultFromOutput(text);
+  if (start === 0) return providerResultFromOutput(text, runtime);
   // A tail that starts mid-line begins with a fragment no parser should see.
   const lineEnd = text.indexOf('\n');
-  return lineEnd === -1 ? null : providerResultFromOutput(text.slice(lineEnd + 1));
+  return lineEnd === -1 ? null : providerResultFromOutput(text.slice(lineEnd + 1), runtime);
 }
 
 function mergeProviderResult(earlier, later, wroteSince = true) { // output after a trim supersedes its limit verdict
@@ -1785,7 +1750,7 @@ function trimChildOutputCaptures(context) {
     if (capture.fd === null) continue;
     try {
       if (fs.fstatSync(capture.fd).size <= CHILD_OUTPUT_TRIM_BYTES) continue;
-      capture.seen = mergeProviderResult(capture.seen, readProviderResultTail(capture.fd));
+      capture.seen = mergeProviderResult(capture.seen, readProviderResultTail(capture.fd, capture.runtime));
       fs.ftruncateSync(capture.fd, 0);
     } catch (err) {
       context.logger?.warn({ event: 'resume_output_trim_failed', message: err.message });
@@ -1800,7 +1765,7 @@ function takeChildOutputResult(context, capture, requestId) {
   capture.fd = null;
   context.childOutputCaptures?.delete(capture);
   try {
-    return mergeProviderResult(capture.seen, readProviderResultTail(fd), fs.fstatSync(fd).size > 0);
+    return mergeProviderResult(capture.seen, readProviderResultTail(fd, capture.runtime), fs.fstatSync(fd).size > 0);
   } catch (err) {
     context.logger?.warn({ event: 'resume_output_read_failed', resume_request_id: requestId, message: err.message });
     return capture.seen;
@@ -1808,6 +1773,9 @@ function takeChildOutputResult(context, capture, requestId) {
     closeQuietly(fd);
   }
 }
+
+// Codex prints this on every launch with a stale ~/.codex/config.toml and runs on: it is not a config failure.
+const CODEX_CONFIG_WARNING = /^.*(?:unrecognized configuration settings|` is ignored\.|more ignored settings\.).*$/gm;
 
 // Child stderr is untrusted and may echo prompts, credentials, or config. Its only
 // persisted forms: this allowlisted code, and stderrTail's bounded, redacted tail.
@@ -1820,7 +1788,7 @@ function childExitDiagnostic(stderr, unavailable, providerResult = null) {
   if (/unauthorized|authentication|invalid api.key|not logged in|401\b/i.test(stderr)) return 'authentication_failed';
   if (/permission denied|access denied|EACCES/i.test(stderr)) return 'permission_denied';
   if (/rate.limit|429\b/i.test(stderr)) return 'rate_limited';
-  if (/config|TOML|parsing.*JSON/i.test(stderr)) return 'configuration_error';
+  if (/config|TOML|parsing.*JSON/i.test(stderr.replace(CODEX_CONFIG_WARNING, ''))) return 'configuration_error';
   if (/timed? ?out|ECONN|ENOTFOUND|network/i.test(stderr)) return 'connection_failed';
   return stderr.trim() ? 'unclassified_child_error' : 'no_stderr';
 }
@@ -1953,7 +1921,7 @@ function releaseAvailabilityAttempt(db, { requestId, token, now = new Date(), ba
 }
 
 // An exhausted takeover hands the session back instead of fencing it forever
-// (Oct 9 2026, end_9924fecd): the endpoint leaves takeover_pending and the
+// (Oct 9 2026): the endpoint leaves takeover_pending and the
 // delivery is receivable again. Only the exact regime the reconciler decided
 // (same generation and session, epoch one past the delivery's admission) is
 // released; anything else moved on and is left alone.
@@ -2064,7 +2032,7 @@ function reconcileSupervisedEvidence(context, evidence) {
   return outcome;
 }
 
-// A woken run is an agent session, not the daemon (ac-jfv.254): on macOS the daemon runs as a
+// A woken run is an agent session, not the daemon: on macOS the daemon runs as a
 // launchd job at nice 0 so it is served first, and its children would inherit that. Woken runs keep
 // the nice agent sessions run at (5), so the daemon stays ahead of the runs it serves. Only a
 // process we really spawned is reniced; a unit test's fake child never is.
@@ -2089,7 +2057,7 @@ export function lowerWokenRunPriority(child, { logger, requestId, setPriority = 
  * `clock` is when a child's later exit or error is decided (a takeover
  * backoff starts then); tests on a simulated clock pass their own.
  */
-export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEASE_MS, spawnLeaseMs = SPAWN_LEASE_MS, now = new Date(), clock = () => new Date(), observeProcess = processObserverFor(context), observeThreadHost = threadHostObserverFor(context), budgetMs, liveRuntimes = null } = {}) {
+export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEASE_MS, spawnLeaseMs = SPAWN_LEASE_MS, now = new Date(), clock = () => new Date(), observeProcess = processObserverFor(context), observeThreadHost = threadHostObserverFor(context), budgetMs, liveRuntimes = null, planResume } = {}) {
   const startedAtMs = clock().getTime();
   const db = context.db;
   const logger = context.logger;
@@ -2117,7 +2085,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
   // use the normal resume route. Materialize precisely one wake only here,
   // after rechecking the terminated-retirement or owner-exit proof.
   materializeSuccessorRequests(db, now.toISOString(), { staleAfterMs: context.resumeStaleAfterMs ?? DEFAULT_RESUME_STALE_AFTER_MS, logger });
-  // ac-4p2j0: open work whose holder stopped, with nothing coming. After
+  // Open work whose holder stopped, with nothing coming. After
   // materialization, so every launch this pass will queue counts as coming (r17 F2).
   settleStalledHolders(context, now);
 
@@ -2235,7 +2203,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
       // once, never beside the session it became (capture adaptation A2).
       `SELECT r.id AS id, COALESCE(r.session_id, e.provider_session_id) AS session_id, r.message_id AS message_id, r.endpoint_id AS endpoint_id, r.reason AS reason,
               r.principal_id AS principal_id, r.authority_reference AS authority_reference, e.runtime AS runtime, e.academy_agent_name AS academy_agent_name,
-              e.academy_permission_mode AS academy_permission_mode, e.provider_session_id AS endpoint_session_id, r.created_at AS created_at
+              e.academy_permission_mode AS academy_permission_mode, e.helm_run_id AS helm_run_id, e.helm_job_id AS helm_job_id, e.provider_session_id AS endpoint_session_id, r.created_at AS created_at
          FROM resume_requests r
          JOIN endpoints e ON e.id = r.endpoint_id
         WHERE ${selectable.sql}
@@ -2246,7 +2214,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
     .all(...selectable.params, CANDIDATE_QUERY_LIMIT);
   summary.candidates = candidates.length;
 
-  const fence = fenceSnapshotFor(context); // acad-43: one read of homes.json and agents.json per tick
+  const fence = fenceSnapshotFor(context); // One read of homes.json and agents.json per tick
   for (const request of budgetedCandidates(context, candidates, { clock, startedAtMs, budgetMs })) {
     // Duplicate-start guard (plan §2.5, item 48): one in-flight launch per
     // endpoint, for every reason. A lapsed lease is not proof the child
@@ -2260,9 +2228,9 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
       continue;
     }
     forgetDeferral(context, request.id);
-    const fencedId = fencedAgentOf(context, fence, request); // acad-43: home is on another host, so no wake or spawn on any path
+    const fencedId = fencedAgentOf(context, fence, request); // Home is on another host, so no wake or spawn on any path
     if (fencedId) {
-      summary.failed += refuseFencedHome({ context, request, agentId: fencedId, now, ops: { failRequest, surfaceLaunchFailure, stageTerminalFailureNotice, releaseExhaustedTakeover } });
+      summary.failed += refuseFencedHome({ context, request, agentId: fencedId, now, ops: { failRequest, surfaceLaunchFailure, stageTerminalFailureNotice, tellSendersNotWoken, releaseExhaustedTakeover } });
       continue;
     }
 
@@ -2299,6 +2267,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
       });
       if (exhausted.decided) summary.custody_losses += 1;
       surfaceLaunchFailure(context, { requestId: request.id, reason: 'attempts_exhausted' });
+      tellSendersNotWoken(context, request, { reason: 'attempts_exhausted', cause: `it did not start in ${lastClaim.attempt_count} attempts` });
       logger?.warn({
         event: 'resume_attempts_exhausted',
         resume_request_id: request.id,
@@ -2330,18 +2299,18 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
     }
 
     // Everything that can end or defer this request without a brief runs first, in its old order; then a live owner defers
-    // it before the brief is paid for (ac-uzvtr).
+    // it before the brief is paid for.
     const unread = unreadDeliveriesForEndpoint(db, request.endpoint_id);
     const messageIds = unread.map((row) => row.message_id);
     const externalMessageIds = new Set(db.prepare(`SELECT m.id FROM deliveries d JOIN messages m ON m.id = d.message_id
       WHERE d.endpoint_id = ? AND d.state != 'failed' AND d.read_at IS NULL AND m.origin = 'inbound' AND m.origin_channel_route_id IS NOT NULL`).all(request.endpoint_id).map((row) => row.id));
     // Same captured snapshot as the candidate list; registry.get canonicalizes a stored legacy spelling ('claude').
     const runtimeRecord = registry.get(request.runtime);
-    // tldr-40: the home decides first, Copilot included: a wake whose home is not confirmed on this runtime plans no Copilot wake or refusal.
+    // The home decides first, Copilot included: a wake whose home is not confirmed on this runtime plans no Copilot wake or refusal.
     const homeDecides = Boolean(liveRuntimes && request.academy_agent_name && !homeKeepsRuntime({ request, liveRuntimes, registry }));
     const wakePlan = homeDecides ? null : planCopilotWake({ record: runtimeRecord, request, messageIds, externalMessageIds, pendingContext: new Map(), briefFor: resumeBrief });
     if (wakePlan?.refusal) {
-      summary.failed += refuseCopilotWake({ context, request, refusal: wakePlan.refusal, now, ops: { failRequest, stageTerminalFailureNotice } });
+      summary.failed += refuseCopilotWake({ context, request, refusal: wakePlan.refusal, now, ops: { failRequest, stageTerminalFailureNotice, tellSendersNotWoken } });
       continue;
     }
     if (!wakePlan && !homeDecides && runtimeRecord?.resumeStrategy !== 'daemon') {
@@ -2429,7 +2398,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
       continue;
     }
 
-    // tldr-40: the home's runtime at wake time decides, never the stored one. It runs only for a wake that can launch (no
+    // The home's runtime at wake time decides, never the stored one. It runs only for a wake that can launch (no
     // live owner, host or claim), and the switch re-asks that inside its own transaction. A null map (direct callers) skips it.
     if (liveRuntimes && request.academy_agent_name) {
       const launchable = () => !claimBlock(db, request, nowIso).skipped && (!request.session_id || checkLaunchFence(db, request.endpoint_id, observeProcess, liveOwnersFor(context), now.getTime()).outcome !== 'deferred');
@@ -2437,7 +2406,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
       if (home === 'terminal') {
         failRequest(db, { requestId: request.id, now, refusal: { reason: UNRESOLVABLE_HOME, attentionSource: 'resume.runtime_unresolvable' } });
         stageTerminalFailureNotice(context, { requestId: request.id });
-        surfaceLaunchFailure(context, { requestId: request.id, reason: UNRESOLVABLE_HOME });
+        surfaceLaunchFailure(context, { requestId: request.id, reason: UNRESOLVABLE_HOME }); tellSendersNotWoken(context, request, { reason: UNRESOLVABLE_HOME, cause: 'the runtime of its home could not be read (reason: runtime_unresolvable)' });
         summary.failed += 1;
         continue;
       }
@@ -2446,7 +2415,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
         continue;
       }
     }
-
+    const decided = scheduledResumeDecide(context, { planResume, liveRuntimes, request, hostedVehicle, cwd: existingChildCwd(request.authority_reference), now, summary, ops: { childEnv, failRequest, surfaceLaunchFailure, stageTerminalFailureNotice, tellSendersNotWoken, releaseExhaustedTakeover } }); if (!decided) continue;
     // The brief: only a request that can launch pays for it. No body without the app's read_inbox grant (review v2).
     const briefContext = contextOf();
     const bodies = endpointReadsInbox(db, request.endpoint_id) ? briefBodies(unread, { pendingContext: briefContext, takeover: request.reason === 'availability_takeover' }) : new Map();
@@ -2551,18 +2520,17 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
       summary.skipped += 1;
       continue;
     }
+    const launch = scheduledResumeRender(context, { decided, request, invocation, hostedVehicle, launchToken, cwd, now, summary, ops: { childEnv, failRequest, surfaceLaunchFailure, stageTerminalFailureNotice, tellSendersNotWoken, releaseExhaustedTakeover } }); if (!launch) continue;
     const custodyCapture = captureLaunchCustody(db, request.endpoint_id, launchToken);
     if (invocation.debugFile) prepareResumeDebugLog(invocation.debugFile, logger, request.id);
     // A Copilot wake's shown body rides a private file Academy reads; the stamp follows that file (wake_prompt_file.mjs).
     const briefFile = writeWakeBriefFile({ stateRoot: context.stateRoot, logger, requestId: request.id, text: invocation.briefFile });
     if (!hostedVehicle) stampBriefLaunch(db, { endpointId: request.endpoint_id, prompt: briefFile ? invocation.briefFile : invocation.prompt, launchToken });
     if (wake && invocation.form === 'resume') invocation = { ...invocation, prompt: wakeStdin(db, request, claim) };
-    const output = openChildOutputCapture(context, request.id);
+    const output = openChildOutputCapture(context, request.id, request.runtime);
     let child;
     try {
-      child = spawnFn(invocation.command, invocation.args, {
-        cwd,
-        env: withBriefFile(childEnv(context, launchToken, { placeholderEndpointId: request.session_id ? null : request.endpoint_id, principalRef: academyPrincipalRef(db, request) }), briefFile),
+      child = spawnFn(launch.command, launch.args, { cwd: launch.cwd, env: withBriefFile({ ...launch.env }, briefFile), // the plan's env plus only the brief file
         // Detached so a resumed agent session outlives a daemon restart:
         // the session is the user's work, not the daemon's subprocess.
         detached: true,
@@ -2595,7 +2563,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
       )
         summary.custody_losses += 1;
       if (!hostedVehicle && existingChildCwd(request.authority_reference) === null) endForGoneCwd(context, { request });
-      else surfaceLaunchFailure(context, { requestId: request.id, reason: 'spawn_failed' });
+      else endUnstartable(context, request);
       logger?.error({
         event: 'resume_spawn_failed',
         resume_request_id: request.id,
@@ -2636,7 +2604,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
           ...spawnErrorEvidence(custodyCapture),
         });
         if (!hostedVehicle && existingChildCwd(request.authority_reference) === null) endForGoneCwd(context, { request });
-        else surfaceLaunchFailure(context, { requestId: request.id, reason: 'spawn_failed' });
+        else endUnstartable(context, request);
         logger?.error({
           event: 'resume_spawn_failed',
           resume_request_id: request.id,
@@ -2761,7 +2729,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
           summary.failed += Number(endAvailabilityAttempt(context, { request, token: claim.token, now: clock(), cause: failed ? 'child_failed' : 'exited_without_receipt', limit: { rateLimited: failed && limitRefused(diagnostic, providerResult), unavailable, resetsAtMs: providerResult?.resets_at ?? null } })?.state === 'failed');
           return;
         }
-        let failure = null;
+        let failure = null; let carried = [];
         if (failed) {
           const authenticationFailed = diagnostic === 'authentication_failed';
           failure = failSupervisedAttempt(db, { requestId: request.id, token: claim.token, unavailable, authenticationFailed, rateLimited: limitRefused(diagnostic, providerResult), resetsAtMs: providerResult?.resets_at ?? null, terminalReason: diagnostic === COPILOT_SESSION_UNAVAILABLE ? diagnostic : null, now: clock(), logger });
@@ -2779,7 +2747,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
               // The user hears at the first refusal, once per conversation
               // the sequence carries, not after the last retry.
               const sequence = carriedSequence(db, { requestId: request.id, messageIds });
-              if (failure.state === 'failed') endSequenceSiblings(db, { siblings: sequence.siblings });
+              if (failure.state === 'failed') { endSequenceSiblings(db, { siblings: sequence.siblings }); carried = sequence.siblings; }
               notices = stageSequenceNotices(context, sequence);
               if (failure.state === 'failed') {
                 logger?.info({ event: 'resume_sequence_ended', resume_request_id: request.id, diagnostic, ended_requests: sequence.siblings.length });
@@ -2801,7 +2769,7 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
           // never be resumable again: the same exact-launch CAS as a failed
           // exit parks it, and no obligation is touched.
           if (exitDecision.openOwnedWork > 0) endpointSettled = settleSupervisedFailure(db, { endpointId: request.endpoint_id, capture: custodyCapture }).repaired;
-          // ac-4p2j0: a session that took its brief then died is resumed quietly; a launch whose own request is retried (failure) is judged only for holders already cut off once.
+          // A session that took its brief then died is resumed quietly; a launch whose own request is retried (failure) is judged only for holders already cut off once.
           const evidence = exitEvidence(custodyCapture);
           summary.custody_losses += settleHolderDeath(context, { endpointId: request.endpoint_id, generation: evidence.observedProcessGeneration, capture: custodyCapture, source: 'supervised_exit', now: clock(), died: exitDecision.rule === 'abnormal_exit_resumable_session' && exitDecision.openOwnedWork > 0, onlyRetried: Boolean(failure), close: (capturedNodes) => reconcileSupervisedEvidence(context, { endpointId: request.endpoint_id, evidenceKind: 'supervised_exit', ...evidence, capturedNodes, notifyRequester: !replacementComing(db, request.endpoint_id) }).decided });
         } else if (reconcileSupervisedEvidence(context, { endpointId: request.endpoint_id, evidenceKind: limitExit === 'expired' ? 'usage_limit_expired' : 'supervised_exit', ...exitEvidence(custodyCapture), notifyRequester: !replacementComing(db, request.endpoint_id) }).decided) {
@@ -2814,6 +2782,8 @@ export function runResumerTick(context, { spawnFn = spawn, leaseMs = DEFAULT_LEA
           status: 'ok',
         });
         if (failed) surfaceLaunchFailure(context, { requestId: request.id, reason: launchExitReason(diagnostic) });
+        // A login refusal ends the wakes its brief carried too: their senders are told the same.
+        if (failure?.state === 'failed' && !failure.replacement) for (const ended of [request, ...carried]) tellSendersNotWoken(context, { ...request, message_id: ended.message_id }, { reason: 'launch_failed', cause: failure.reason === USAGE_LIMIT_REASON ? 'its provider usage limit stayed in force for 24 hours (reason: usage_limit)' : `it could not start (reason: ${launchExitReason(diagnostic)})` });
       } catch (failure) {
         logger?.error({ event: 'custody_loss_reconciliation_failed', resume_request_id: request.id, message: failure.message });
       }

@@ -15,6 +15,7 @@ import { publishRoutedDelivery, publishSessionNotice } from './session_notice.mj
 import { signalUserRouteDelivery } from '../../protocol/user_route_signal.mjs';
 import { ROUTE_ADMITTED_ROLE, isUniqueConstraintError } from './authority_scope.mjs';
 import { REPLY_BINDING_POLICY } from '../reply_listener_policy.mjs';
+import { copyableRoutes } from '../channel_consumer_liveness.mjs';
 import { activeListenerForEndpoint, createPendingPresentation, logListenerPresentationSkipped } from './listener_operations.mjs';
 import { pendingHostWakeEndpointIds, requestHostWakesForDeliveries } from '../session_host.mjs';
 import { byMostRecentActivity, lastActivityMs, narrowUnboundRows, threadSessionEndpointIds } from './unbound_rows.mjs';
@@ -369,11 +370,20 @@ export const DEFAULT_RESUME_STALE_AFTER_DAYS = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_RESUME_STALE_AFTER_MS = DEFAULT_RESUME_STALE_AFTER_DAYS * DAY_MS;
 // 74.2: item 44 eligibility of unread `d` (one `?`: staleBefore), shared with the resumer's successor materialization and the owner-gone resume (read only inside functions: import cycle).
-export const ELIGIBLE_SUCCESSOR_DELIVERY_SQL = `d.state != 'failed' AND d.read_at IS NULL AND d.created_at >= ? AND NOT EXISTS (SELECT 1 FROM resume_requests prior WHERE prior.message_id = d.message_id)
+// Request `r` ended only because its mail moved ('superseded') and delivery `d` is where it went: `d`'s endpoint replaced `r`'s,
+// directly or through later replacements. Another session's copy of the same message is not moved mail. That wake never tried this endpoint.
+const movedHereSql = (r, d) => `(${r}.replacement_failure_reason IS 'superseded' AND ${d}.endpoint_id IN (
+    WITH RECURSIVE successors(id) AS (
+      SELECT rr.replacement_endpoint_id FROM resume_requests rr WHERE rr.endpoint_id = ${r}.endpoint_id AND rr.replacement_endpoint_id IS NOT NULL
+      UNION
+      SELECT rr.replacement_endpoint_id FROM resume_requests rr JOIN successors s ON rr.endpoint_id = s.id WHERE rr.replacement_endpoint_id IS NOT NULL)
+    SELECT id FROM successors))`;
+export const ELIGIBLE_SUCCESSOR_DELIVERY_SQL = `d.state != 'failed' AND d.read_at IS NULL AND d.created_at >= ? AND NOT EXISTS (SELECT 1 FROM resume_requests prior WHERE prior.message_id = d.message_id
+    AND NOT ${movedHereSql('prior', 'd')})
   AND NOT EXISTS (SELECT 1 FROM deliveries handled WHERE handled.message_id = d.message_id AND handled.id != d.id AND handled.read_at IS NOT NULL)`;
-// ac-srg29.1: a necessary condition for the check above, once per message, not per fan-out copy (one `?`: staleBefore); reads deliveries_unread_created.
+// A necessary condition for the check above, once per message, not per fan-out copy (one `?`: staleBefore); reads deliveries_unread_created.
 export const UNRESUMED_UNREAD_MESSAGES_SQL = `SELECT m.message_id FROM (SELECT DISTINCT u.message_id FROM deliveries u WHERE u.read_at IS NULL AND u.state != 'failed' AND u.created_at >= ?) m
- WHERE NOT EXISTS (SELECT 1 FROM resume_requests prior WHERE prior.message_id = m.message_id)`;
+ WHERE NOT EXISTS (SELECT 1 FROM resume_requests prior WHERE prior.message_id = m.message_id AND prior.replacement_failure_reason IS NOT 'superseded')`;
 /**
  * `TIGHTBEAM_RESUME_STALE_AFTER_DAYS` is a window parameter, like
  * TIGHTBEAM_RESUME_LEASE_MS, not a mode: a positive integer number of days.
@@ -427,8 +437,8 @@ function isStaleResumeTarget(endpoint, { nowMs, staleAfterMs, anchorAt = null })
  *                 principal's endpoints was staged a live presentation.
  *
  * With `narrowUnbound` (agent posts), bound_closed and principal are never
- * principal-wide: unbound_rows.mjs narrowUnboundRows (ac-jfv.209). Inbound
- * user mail keeps every row (ac-32qki decides it).
+ * principal-wide: unbound_rows.mjs narrowUnboundRows. Inbound
+ * user mail keeps every row (thread ownership decides it).
  */
 export function selectRecipientEndpoints({ endpoints, routes, binding = null, nowMs, staleAfterMs, narrowUnbound = false, threadEndpointIds = null, hostWakes = true, pendingHostWakeIds = null }) {
   const decisions = [];
@@ -911,6 +921,7 @@ export function createNoticeDeliveries(db, { conversationId, messageId, endpoint
  * message.commit's transaction. Channel routes are deliberately not
  * conversation participants: the route descriptor names the integration
  * endpoint that owns transport, while the conversation remains agent-owned.
+ * The only writer of new channel copies, so it guards them all (refusesCopy). `liveness`: the daemon context.
  */
 export function createDeliveriesForChannelRoutes(db, {
   conversationId,
@@ -920,6 +931,7 @@ export function createDeliveriesForChannelRoutes(db, {
   replyTargetMustBeSender = true,
   routeReason = null,
   sourceObligationId = null,
+  liveness = { db },
 }) {
   const now = new Date().toISOString();
   const insert = db.prepare(
@@ -952,10 +964,9 @@ export function createDeliveriesForChannelRoutes(db, {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL)`,
   );
   const liveDeliveries = [];
-  for (const routeRecord of routes) {
-    // A channel route is a transport adapter, not an agent session. Its
-    // canonical delivery row is claimed exclusively by delivery.claim, so it
-    // must never enter the session resume/watermark lifecycle.
+  for (const routeRecord of copyableRoutes(liveness, routes, { conversationId, messageId })) {
+    // A channel route is a transport adapter, not an agent session: only delivery.claim
+    // claims its row, so it must never enter the session resume/watermark lifecycle.
     if (routeRecord.endpoint_state === 'closed') continue;
 
     const deliveryId = generateId('delivery');
@@ -965,8 +976,7 @@ export function createDeliveriesForChannelRoutes(db, {
     try {
       capabilities = JSON.parse(routeRecord.capabilities);
     } catch {
-      // Route selection has already validated the persisted descriptor. A
-      // corrupt descriptor must fail closed by withholding reply authority.
+      // Selection validated the descriptor; a corrupt one fails closed, without reply authority.
     }
     if (replyTarget && capabilities.includes('reply')) {
       insertReplyBinding.run(

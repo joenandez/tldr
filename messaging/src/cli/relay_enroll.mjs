@@ -1,10 +1,7 @@
 // `tightbeam relay enroll|status`: host identity + the grants the connector
 // needs (design §2, §4.4). The token is read from a file and never logged.
 
-import fs from "node:fs";
-
 import { connect, writeAdminNonce } from "../client/client.mjs";
-import { isHostId, isPeerLabel } from "../protocol/relay_wire.mjs";
 import {
   RELAY_AUTHORITY,
   mergeRelayGrants,
@@ -21,76 +18,19 @@ import {
 } from "../protocol/relay_host.mjs";
 import { ensureDaemon } from "./bootstrap.mjs";
 import { readHookCredentials } from "./hook_credentials.mjs";
+import {
+  RelayEnrollError,
+  existingPlan,
+  readToken,
+  issuerHostFields,
+  issuerStatus,
+} from "./relay_enroll_issuer.mjs";
+import { postEnroll, replaySigned } from "./relay_enroll_post.mjs";
 
 const AUTHORITY = RELAY_AUTHORITY;
-const ENROLL_TIMEOUT_MS = 15_000;
-export { mergeRelayGrants, normalizeRelayUrl };
-
-export class RelayEnrollError extends Error {
-  constructor(code, message) {
-    super(message);
-    this.code = code;
-  }
-}
+export { RelayEnrollError, mergeRelayGrants, normalizeRelayUrl };
 
 const defaultLog = (line) => process.stderr.write(`${JSON.stringify(line)}\n`);
-
-function readToken(tokenFile) {
-  let token;
-  try {
-    token = fs.readFileSync(tokenFile, "utf8").trim();
-  } catch (err) {
-    throw new RelayEnrollError(
-      "usage_error",
-      `cannot read --token-file: ${err.code ?? err.message}`,
-    );
-  }
-  if (!token)
-    throw new RelayEnrollError("usage_error", "--token-file is empty");
-  return token;
-}
-
-async function postEnroll(fetchFn, base, body) {
-  let res;
-  try {
-    res = await fetchFn(`${base}/v0/enroll`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-      // A redirect would re-send the token body to wherever it points.
-      redirect: "error",
-      signal: AbortSignal.timeout(ENROLL_TIMEOUT_MS),
-    });
-  } catch (err) {
-    throw new RelayEnrollError(
-      "relay_unreachable",
-      `cannot reach relay ${base}: ${err.cause?.code ?? err.name}`,
-    );
-  }
-  const json = await res.json().catch(() => null);
-  if (!res.ok) {
-    const code =
-      typeof json?.error?.code === "string" &&
-      /^[a-z][a-z0-9_]{0,63}$/.test(json.error.code)
-        ? json.error.code
-        : `http_${res.status}`;
-    throw Object.assign(
-      new RelayEnrollError(code, `relay refused enrollment: ${code}`),
-      { status: res.status },
-    );
-  }
-  const valid =
-    isHostId(json?.host_id) &&
-    isPeerLabel(json.label) &&
-    Array.isArray(json.peers) &&
-    json.peers.every((p) => isHostId(p?.host_id) && isPeerLabel(p?.label));
-  if (!valid)
-    throw new RelayEnrollError(
-      "bad_relay_response",
-      "relay enroll response is malformed",
-    );
-  return json;
-}
 
 async function enroll({ stateRoot, relay, tokenFile, label, fetchFn, log }) {
   if (!relay || !tokenFile)
@@ -105,13 +45,13 @@ async function enroll({ stateRoot, relay, tokenFile, label, fetchFn, log }) {
   const t0 = Date.now();
   let res;
   try {
-    res = await postEnroll(fetchFn, base, {
-      token,
-      public_key: key.publicKey,
-      ...(label ? { label } : {}),
+    res = await postEnroll({
+      fetchFn,
+      base,
+      body: { token, public_key: key.publicKey, ...(label ? { label } : {}) },
     });
   } catch (err) {
-    // 503: the relay may have committed this key's host; the retry must present the same key (acad-54).
+    // 503: the relay may have committed this key's host; the retry must present the same key.
     if (err.status === 503) writePendingHostKey(stateRoot, key.privatePem);
     throw err;
   }
@@ -125,6 +65,7 @@ async function enroll({ stateRoot, relay, tokenFile, label, fetchFn, log }) {
     relay_url: base,
     key_fingerprint: key.fingerprint,
     enrolled_at: new Date().toISOString(),
+    ...issuerHostFields(res, tokenFile, token),
   });
   log({
     event: "relay_enroll_done",
@@ -197,30 +138,41 @@ async function ensureRelayGrants({ stateRoot, socketPath }) {
   return merged ? "added" : "unchanged";
 }
 
+function readExisting(stateRoot, force) {
+  try {
+    return readHost(stateRoot);
+  } catch (err) {
+    // --force is the documented repair for a malformed host.json.
+    if (!force) throw err;
+    return {};
+  }
+}
+
+const outcomeOf = (reuse, existing) =>
+  reuse ? "already_enrolled" : existing ? "re_enrolled" : "enrolled";
+
 export async function runRelayEnroll({
   stateRoot,
   socketPath,
   relay,
   tokenFile,
   label,
-  force = false,
+  reenroll = false,
+  force: forceFlag = false,
   fetchFn = fetch,
   log = defaultLog,
 }) {
-  let existing;
-  try {
-    existing = readHost(stateRoot);
-  } catch (err) {
-    // --force is the documented repair for a malformed host.json.
-    if (!force) throw err;
-    existing = {};
-  }
+  const force = forceFlag || reenroll;
+  const existing = readExisting(stateRoot, force);
   const reuse = existing !== null && !force;
+  const plan = reuse ? existingPlan({ existing, relay, tokenFile }) : "enroll";
   log({
     event: "relay_enroll_start",
     params: { enrolled: existing !== null, force },
     status: reuse ? "skip_enroll" : "enroll",
   });
+  if (plan === "token_file")
+    await replaySigned({ stateRoot, existing, tokenFile, fetchFn, log });
   if (!reuse)
     await enroll({ stateRoot, relay, tokenFile, label, fetchFn, log });
   // Grants run on a re-run too: they are a merge, and a failed first run heals.
@@ -228,7 +180,7 @@ export async function runRelayEnroll({
   const host = readHost(stateRoot);
   log({ event: "relay_enroll_grants", result: { grants }, status: "ok" });
   return {
-    status: reuse ? "already_enrolled" : existing ? "re_enrolled" : "enrolled",
+    status: outcomeOf(reuse, existing),
     host_id: host.host_id,
     label: host.label,
     relay_url: host.relay_url,
@@ -248,5 +200,6 @@ export function relayStatus(stateRoot) {
     relay_url,
     enrolled_at,
     peers: readPeers(stateRoot),
+    ...issuerStatus(host, stateRoot),
   };
 }

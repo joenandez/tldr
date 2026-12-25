@@ -1,4 +1,4 @@
-// How long a stopping Tightbeam daemon may take, and every bound derived from it (ac-498gc). One
+// How long a stopping Tightbeam daemon may take, and every bound derived from it. One
 // owner, so the daemon, its launchd job and the install switch never disagree:
 //   - the daemon's graceful stop waits for in-flight reconcile passes at most DAEMON_DRAIN_DEADLINE_MS
 //     (messaging/src/daemon/daemon.mjs). A pass is re-runnable work: the next daemon redoes it.

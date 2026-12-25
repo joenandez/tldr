@@ -1,4 +1,4 @@
-// The daemon's one window onto operating-system processes (ac-srg29).
+// The daemon's one window onto operating-system processes.
 //
 // The daemon's event loop must never wait on a child process: a synchronous
 // `ps` over ~1,400 processes at load 300 held the loop for seconds and the
@@ -35,7 +35,7 @@ const REFRESH_AFTER_MS = 5_000;
 const SLOW_WARN_MS = 2_000;
 const FIRST_SEEN_PRUNE_MS = 10 * 60_000;
 const PS_TIMEOUT_MS = 15_000;
-// ps by absolute path (ac-wp3la): libuv spawns on the event loop and tries a bare name once per
+// ps by absolute path: libuv spawns on the event loop and tries a bare name once per
 // PATH entry, so each probe held the loop 43-408 ms on a 152-entry PATH vs ~1 ms here.
 const SNAPSHOT_PROBE = {
   file: PS_COMMAND,
@@ -322,7 +322,7 @@ export function createProcessTable({
         ? Promise.resolve(new Map())
         : exclusive(table, () => runArgv(table, list));
     },
-    /** ac-jfv.204: targeted `ps -p` rows for these pids (owner_absence.mjs), queued behind any other ps. */
+    /** Targeted `ps -p` rows for these pids (owner_absence.mjs), queued behind any other ps. */
     targetedRows: (pids) => exclusive(table, () => runTargeted(table, pids)),
     latest: () => table.latest,
   };

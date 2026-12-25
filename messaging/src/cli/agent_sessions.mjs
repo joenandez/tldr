@@ -168,7 +168,7 @@ function listCandidates(endpoints, { filters, showEnded, callerCwd }) {
  * @returns {Promise<{outcome: 'committed', complete: boolean, truncated: boolean, count: number, you: object|null, here_cwd: string|null, sessions: object[], rendered: string}>}
  */
 export async function listAgentSessions(client, session, filters = {}, { readBranch = readGitBranch, now = Date.now(), log = debugLog } = {}) {
-  // --agent (tldr-27) has its own view; imported lazily because that module reuses sessionRow from this one.
+  // --agent has its own view; imported lazily because that module reuses sessionRow from this one.
   if (filters.agent) return (await import('./agent_sessions_agent.mjs')).listOneAgent(client, { session, filters, now, log });
   const started = Date.now();
   const showEnded = filters.all === true || filters.state === 'ended';

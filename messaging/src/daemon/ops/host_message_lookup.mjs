@@ -128,7 +128,7 @@ function prepareQueries(db) {
     // Same joins and orders as message.delivery.list.
     endpointDeliveries: db.prepare(
       `SELECT d.id AS delivery_id, d.endpoint_id, d.state, d.read_at, d.acknowledged_at,
-              e.principal_id, rp.display_name
+              e.principal_id, COALESCE(rp.display_name, e.academy_agent_name) AS display_name
          FROM deliveries d
          LEFT JOIN endpoints e ON e.id = d.endpoint_id
          LEFT JOIN principals rp ON rp.id = e.principal_id

@@ -1,4 +1,4 @@
-// ac-uc6tr: every channel copy (a delivery with channel_route_id: a message's copy to the Email,
+// Every channel copy (a delivery with channel_route_id: a message's copy to the Email,
 // Slack or Subspace route) reaches a terminal state. dead_holder_abandon covers endpoint mail
 // only; a copy for a route nobody drains used to stay `pending` forever. Two paths end it here:
 // the periodic sweep (nobody claimed it, or claimed and vanished) and a route's retirement.
@@ -20,7 +20,7 @@ export {
 } from "./ops/claims_shared.mjs";
 
 // A live consumer claims a copy within seconds, so a copy unread this long has no consumer. The
-// bound covers an app closed overnight; Joe 2026-11-24: "dead-session messages are abandoned, not
+// bound covers an app closed overnight; the rule is: "dead-session messages are abandoned, not
 // delivered late" (dead_holder_abandon.mjs applies the same rule to endpoint mail at 3 h).
 export const CHANNEL_COPY_STALE_AFTER_MS = 24 * 3_600_000;
 // A pass fails at most this many copies, oldest first, so the first run over a long backlog
@@ -42,12 +42,12 @@ export const CHANNEL_COPY_SWEEP_IDLE_MS = 60_000;
 const nextPassAt = new WeakMap();
 
 /**
- * Fails one unread, unfinished channel copy with `cause` on its row (deliveries.failure_cause,
- * ac-jfv.239): its live claim is released with the cause (a late complete or release finds a
+ * Fails one unread, unfinished channel copy with `cause` on its row (deliveries.failure_cause):
+ * its live claim is released with the cause (a late complete or release finds a
  * released claim and gets claim_expired), and a released marker claim keeps the history. Its reply
  * wait ends failed; no notice, wake, retry or root attention follows (the cause is the consumer's,
  * not the sender's). A staged report's copy counts resolved, so its root closes here when a sibling
- * already delivered (ac-jfv.243); when it does not close, the held request keeps a wake once no
+ * already delivered; when it does not close, the held request keeps a wake once no
  * copy is in flight, as after delivery.complete. Returns 1 when this call failed it, else 0. Runs
  * inside the caller's transaction.
  */

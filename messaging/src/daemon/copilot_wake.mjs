@@ -285,10 +285,14 @@ export function refuseCopilotWake({
   request,
   refusal,
   now,
-  ops: { failRequest, stageTerminalFailureNotice },
+  ops: { failRequest, stageTerminalFailureNotice, tellSendersNotWoken },
 }) {
   failRequest(context.db, { requestId: request.id, now, refusal });
   stageTerminalFailureNotice(context, { requestId: request.id });
+  tellSendersNotWoken(context, request, {
+    reason: refusal.reason,
+    cause: `the wake was refused (reason: ${refusal.reason})`,
+  });
   context.logger?.warn({
     event: "resume.copilot_wake_refused",
     params: {

@@ -1,6 +1,6 @@
 // A daemon run by its systemd unit must not crash-loop behind a leftover detached daemon that holds
 // the lock (an old-plugin hook, a `sudo -u` fallback, a pre-unit daemon): the unit would restart
-// node every few seconds forever (acad-35 M4). Only the unit takes over, so two daemons can never
+// node every few seconds forever. Only the unit takes over, so two daemons can never
 // keep evicting each other. "The unit" is the `--supervised` argument of the unit's ExecStart, not
 // INVOCATION_ID: every child of the unit inherits that variable, so a fallback daemon spawned by a
 // hook in a woken session would otherwise evict the unit's daemon and be evicted back, in a loop.

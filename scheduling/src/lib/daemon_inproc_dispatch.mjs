@@ -76,7 +76,7 @@ export function isInprocDispatchEnabled() {
  * @returns {Promise<{jobDecisions: Array}>}
  */
 // A dispatch index hit returns compact rows (id, state, meta). Evaluate the
-// authoritative definitions so a hit decides exactly like a miss (ops-46 R2).
+// authoritative definitions so a hit decides exactly like a miss.
 // Checks the key, not its value: evaluation owns per-job errors (AC-2).
 const isIndexRow = (job) => !job || !("schedule" in job);
 

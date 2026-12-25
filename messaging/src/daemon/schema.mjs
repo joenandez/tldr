@@ -91,7 +91,7 @@ import { reconcileTachyonArmingFromAudit } from './tachyon_arming.mjs';
 import { applyScheduledWakesMigration } from './scheduled_wakes.mjs';
 import { FEATURE_MIGRATIONS } from './feature_migrations.mjs';
 import { applyFailureCauseMigration } from './failure_cause_migration.mjs';
-import { ensureHolderStallIndexes, ensureLimitRefusedColumn, ensurePerformanceIndexes, ensureThreadOwners } from './performance_indexes.mjs';
+import { ensureHelmRunColumns, ensureHolderStallIndexes, ensureLimitRefusedColumn, ensurePerformanceIndexes, ensureThreadOwners } from './performance_indexes.mjs';
 
 export { SCHEMA_VERSION } from './schema_version.mjs';
 
@@ -1544,7 +1544,7 @@ export const MIGRATIONS = [
     //
     // Endpoints stuck `retiring` behind a retirement that could never run
     // (owner_process_unverified: no owner was ever captured) return to
-    // idle. Under Joe's 2026-09-29 rule a session whose owner is not proven
+    // idle. Under the product rule a session whose owner is not proven
     // gone keeps its session and only gets work enqueued; `retiring` also
     // refused every hook state write, which broke those sessions if still
     // open. The failed retirement rows stay as history.
@@ -1595,8 +1595,8 @@ export const MIGRATIONS = [
   },
   { schemaVersion: 29, apply: (db) => db.exec("ALTER TABLE endpoints ADD COLUMN academy_permission_mode TEXT CHECK (academy_permission_mode IS NULL OR academy_permission_mode IN ('approve-all', 'approve-reads', 'deny-all'))") }, // The Academy permission mode a Copilot owner was launched under; it follows the owner. NULL: unknown, never inferred.
   { schemaVersion: 30, apply: applyScheduledWakesMigration }, // scheduled_wakes plus the upgrade-time cutoff (this row's applied_at); see scheduled_wakes.mjs.
-  { schemaVersion: 31, apply: (db) => db.exec('ALTER TABLE deliveries ADD COLUMN brief_launch_token TEXT') }, // ac-kf9rt: the launch whose stdin brief showed the body; its busy mark receipts it
-  { schemaVersion: 32, apply: applyFailureCauseMigration }, // ac-jfv.239: deliveries.failure_cause, a failed copy's durable cause (claims are not exported)
+  { schemaVersion: 31, apply: (db) => db.exec('ALTER TABLE deliveries ADD COLUMN brief_launch_token TEXT') }, // The launch whose stdin brief showed the body; its busy mark receipts it
+  { schemaVersion: 32, apply: applyFailureCauseMigration }, // deliveries.failure_cause, a failed copy's durable cause (claims are not exported)
   ...FEATURE_MIGRATIONS, // 33 and later live in feature_migrations.mjs so this ratchet-only file stops growing
 ];
 
@@ -1612,7 +1612,7 @@ export const MIGRATIONS = [
  * closed with migration_incompatible.
  */
 export function openSchema(db) {
-  return ensureThreadOwners(db, ensureHolderStallIndexes(db, ensureLimitRefusedColumn(db, ensurePerformanceIndexes(db, applyMigrations(db, MIGRATIONS)))));
+  return ensureHelmRunColumns(db, ensureThreadOwners(db, ensureHolderStallIndexes(db, ensureLimitRefusedColumn(db, ensurePerformanceIndexes(db, applyMigrations(db, MIGRATIONS))))));
 }
 
 /**

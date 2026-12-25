@@ -9,6 +9,7 @@ import {
 } from "./executor_process_utils.mjs";
 import { writeAgentRunSession } from "./agent_run_session.mjs";
 import { launchLogFileCommandUntilStarted } from "./executor_start_logfile.mjs";
+import { adapterSessionFields } from "./executor_identity.mjs";
 
 const DEFAULT_CAPTURE_BYTES = 64 * 1024;
 
@@ -189,6 +190,7 @@ export async function runPreparedAdapterUntilStarted({
   agentExecutionEnv,
   launchAgentUntilStarted,
   recordAdapterIdentityEvidence,
+  readHookIdentity,
   snapshotSidecarIds,
 }) {
   const sidecarBefore = prepared.sidecar
@@ -217,6 +219,8 @@ export async function runPreparedAdapterUntilStarted({
           ...common,
           runId: prepared.run_id || null,
           jobId: job.id || null,
+          provider: adapter.name,
+          capture: prepared.session_id_spec?.capture,
         });
   if (result.status === "skipped") {
     // An intentional provider skip never meant to start a session, so there is
@@ -235,11 +239,20 @@ export async function runPreparedAdapterUntilStarted({
     };
   }
   if (result.status !== "started") {
+    // A launch that broke strict capture is a typed failure, not a missing identity.
+    const typed = result.session_identity_status;
     const missing = recordAdapterIdentityEvidence({
       adapter,
       job,
       prepared,
-      finalized: {},
+      finalized: typed
+        ? {
+            identity_failure: {
+              status: typed,
+              reason: String(result.error).split(":")[0],
+            },
+          }
+        : {},
       runResult: result,
       cwd,
       env: trackedEnv,
@@ -264,6 +277,9 @@ export async function runPreparedAdapterUntilStarted({
       sessionId: prepared.session_id,
       agent: adapter.name,
       cwd,
+      provider: adapter.name,
+      actualRuntime: prepared.runtime,
+      identityState: "provisional",
     });
   }
   const sidecarAfter = prepared.sidecar
@@ -279,34 +295,35 @@ export async function runPreparedAdapterUntilStarted({
     },
     { job },
   );
+  const hookIdentity = await readHookIdentity({
+    agent: sessionAgent,
+    finalized,
+    runResult: result,
+    cwd,
+  });
   const identity = recordAdapterIdentityEvidence({
     adapter,
     job,
     prepared,
     finalized,
+    hookIdentity,
     runResult: result,
     cwd,
     env: trackedEnv,
+    confirmed: true, // the start is confirmed here: the launch resolved `started`
   });
   const enriched = {
     ...result,
-    session_id: identity.identity?.session_id || finalized.session_id,
-    resume_command:
-      identity.identity?.resume_command || finalized.resume_command,
-    resume_cwd: identity.identity?.resume_cwd || finalized.resume_cwd,
-    resume_confidence:
-      identity.identity?.confidence || finalized.resume_confidence,
-    resume_candidates: finalized.resume_candidates,
-    session_identity_status: identity.status,
-    session_identity_source: identity.identity?.source || null,
-    injected_via: prepared.injected_via,
-    strategy: prepared.strategy,
+    ...adapterSessionFields({ adapter, prepared, finalized, identity }),
   };
   if (identity.ok) return enriched;
   return {
     ...enriched,
     status: "failure",
-    error: `missing_agent_session_id: ${adapter.name} did not register a session_id within startup window`,
+    error:
+      identity.status === "missing"
+        ? `missing_agent_session_id: ${adapter.name} did not register a session_id within startup window`
+        : enriched.error,
     agent_session_required: true,
   };
 }

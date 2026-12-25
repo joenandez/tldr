@@ -45,7 +45,7 @@ export function verifySecret(secret, stored) {
 
 /**
  * Returns verifySecret with a per-process cache of checks that passed
- * (ac-jfv.74.3): scrypt runs once per (stored hash, secret) pair, then a
+ * scrypt runs once per (stored hash, secret) pair, then a
  * keyed HMAC compare. Keyed by the stored hash, so a rotated secret_hash
  * misses; a failed check is never cached, and any miss falls through to
  * scrypt, so the answer always equals uncached verifySecret. The HMAC key
@@ -99,7 +99,7 @@ export function createAdminNonce(noncePath) {
 // A client writes each nonce to admin/nonce-<sha256 hex of the nonce>
 // (src/client/client.mjs writeAdminNonce; the rule is duplicated there for the
 // client/daemon import boundary), so concurrent admin clients never share a
-// file (ac-jfv.4). The name derives from a hash, never from client text.
+// file. The name derives from a hash, never from client text.
 function adminNonceFile(noncePath, nonce) {
   return path.join(path.dirname(noncePath), `nonce-${createHash('sha256').update(nonce).digest('hex')}`);
 }

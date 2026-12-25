@@ -96,6 +96,7 @@ The verbs, each sending at most one message:
   last message: then it is your answer to them.
 - `park --work <id> --until <time>`: wait on something (CI, a deploy) silently.
   `delegate --at` is the same. As the first message the park body is the ack.
+  On work delegated to you, every verb reaches only the session that delegated it.
 - `decline --work <id> --body "<why>"`: you cannot do it; this is the result.
 
 So a normal request is two messages: `ack --eta`, then `complete` (or
@@ -189,7 +190,7 @@ for the new session id; if the session is still starting, the confirmation
 says `starting; session id pending` and `agent threads` shows it once known.
 The new session sets up its own branch or worktree if the work needs one;
 messaging never does.
-`academy:<name>` (for example `--to academy:clio`) names an Academy agent. Each
+`academy:<name>` (for example `--to academy:reviewer`) names an Academy agent. Each
 new thread starts a new session of that agent in its home through `academy run`,
 on the agent's saved runtime. It never delivers into a live session; replies in
 the thread reach that session. Take names from `academy list`. An unknown name
@@ -232,7 +233,7 @@ about that session. Continuing a
 thread you are already in with `send --thread <handle>` still applies:
 
 ```sh
-<absolute installed plugin root>/bin/tldr-agents messaging agent sessions --agent l7
+<absolute installed plugin root>/bin/tldr-agents messaging agent sessions --agent reviewer
 ```
 
 When an agent needs to respond or do something, use `request`:

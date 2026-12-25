@@ -1,13 +1,17 @@
 // HTTP side: GET /healthz, POST /v0/enroll.
 import { RelayError } from "./errors.mjs";
+import { isLocalToken } from "./issuers.mjs";
 import { welcomeFrame } from "./session.mjs";
+import { refuse } from "./hello.mjs";
 
 const MAX_BODY = 8 * 1024;
 const STATUS = {
   token_invalid: 401,
+  token_revoked: 401,
   token_used: 409,
   token_expired: 410,
   label_taken: 409,
+  key_in_use: 409,
   replace_target_invalid: 409,
   bad_request: 400,
 };
@@ -68,20 +72,33 @@ const synced = (ctx, t0) =>
     },
   );
 
+const storeEnroll = (ctx, body) =>
+  isLocalToken(body.token)
+    ? ctx.store.enroll({ ...body, replay: Boolean(ctx.durable) })
+    : ctx.store.enrollSigned({
+        claims: ctx.issuers.verifyToken(body.token),
+        publicKey: body.publicKey,
+      });
+
+function announce(ctx, rotated, notify) {
+  // Another install took this identity's key; its old socket is cut.
+  const old = rotated && ctx.hub.live.get(rotated);
+  if (old) refuse(old, "key_rotated", rotated);
+  // Connected hosts learn the new peer now (their connector rewrites peers.json from this welcome).
+  for (const s of ctx.hub.live.values())
+    if (s !== old) s.send(welcomeFrame(ctx, ctx.store.getHost(s.hostId)));
+  // Senders whose mail to the replaced host failed back pull their receipts now.
+  for (const id of notify) if (ctx.hub.online(id)) ctx.hub.nudge(id);
+}
+
 async function enroll(req, res, ctx) {
   const t0 = ctx.clock.now();
   try {
-    const { notify = [], ...out } = ctx.store.enroll({
-      ...parseEnroll(await readBody(req)),
-      replay: Boolean(ctx.durable),
-    });
+    const body = parseEnroll(await readBody(req));
+    const { notify = [], rotated, ...out } = storeEnroll(ctx, body);
     if (ctx.durable && !(await synced(ctx, t0)))
       return send(res, 503, { error: { code: "durable_unavailable" } });
-    // Connected hosts learn the new peer now (their connector rewrites peers.json from this welcome).
-    for (const s of ctx.hub.live.values())
-      s.send(welcomeFrame(ctx, ctx.store.getHost(s.hostId)));
-    // acad-110: senders whose mail to the replaced host failed back pull their receipts now.
-    for (const id of notify) if (ctx.hub.online(id)) ctx.hub.nudge(id);
+    announce(ctx, rotated, notify);
     ctx.log("relay_enroll", {
       status: "ok",
       host_id: out.host_id,

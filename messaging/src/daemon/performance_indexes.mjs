@@ -8,7 +8,7 @@ const CLOSE_COPY =
 // version: a rolled-back schema-30 daemon must still open this database.
 // Returns `version` so openSchema can return the migrated schema version through it.
 export function ensurePerformanceIndexes(db, version) {
-  // Earlier builds of ac-srg29.5 made deliveries_close_copy with created_at > '', which drops a row whose created_at
+  // Earlier builds made deliveries_close_copy with created_at > '', which drops a row whose created_at
   // is ''. Replace a definition that differs (sqlite_master keeps the text without IF NOT EXISTS). Check, drop and
   // create hold one write lock, as in ensureHolderStallIndexes: with the create outside it, an older build opening
   // the same file between the two remade its own definition and this one kept it. Same name, so the plan tests and
@@ -37,24 +37,26 @@ export function ensurePerformanceIndexes(db, version) {
     CREATE INDEX IF NOT EXISTS reply_bindings_conversation ON reply_bindings(conversation_id);
     CREATE INDEX IF NOT EXISTS message_effects_handoff_offer ON message_effects(effect) WHERE effect = 'handoff.offer';
     -- A delivery's latest claim (delivery.claim's offer order) is a seek, not a scan of claim history.
-    -- resource_id leads (ac-srg29.5): with resource_type first, the planner (no statistics) took this
+    -- resource_id leads: with resource_type first, the planner (no statistics) took this
     -- whole-history index for every "resource_type = ? AND state = 'claimed'" read over the
     -- claimed-only partial index, and the resumer's 1 s tick walked every claim of the type.
     DROP INDEX IF EXISTS claims_resource_latest;
     CREATE INDEX IF NOT EXISTS claims_resource_id_latest ON claims(resource_id, resource_type, id);
-    -- The channel-copy sweep and route retire (channel_copy_sweep.mjs) read only unfinished channel copies (ac-uc6tr).
+    -- The channel-copy sweep and route retire (channel_copy_sweep.mjs) read only unfinished channel copies.
     CREATE INDEX IF NOT EXISTS deliveries_channel_open ON deliveries(created_at) WHERE channel_route_id IS NOT NULL AND state IN ('pending', 'claimed') AND read_at IS NULL;
+    -- A route's newest settled copy (channel_consumer_liveness.mjs): has the sweep proved it has no consumer?
+    CREATE INDEX IF NOT EXISTS deliveries_channel_settled ON deliveries(channel_route_id, updated_at) WHERE channel_route_id IS NOT NULL AND (state = 'delivered' OR failure_cause = 'channel_consumer_absent');
     -- Owner-process reconciliation, every listener pass: each WHERE repeats its query's own terms
     -- (WATCHED_ENDPOINTS, BUSY_OVER_EXITED_OWNER, REVIVED_IDLE_ENDPOINTS) so the pass reads a few
-    -- rows instead of every endpoint (ac-srg29.3).
+    -- rows instead of every endpoint.
     CREATE INDEX IF NOT EXISTS endpoints_owner_unexited ON endpoints(state) WHERE owner_process_pid IS NOT NULL AND owner_process_exited_at IS NULL;
     CREATE INDEX IF NOT EXISTS endpoints_owner_exited_busy ON endpoints(state) WHERE state = 'busy' AND owner_process_pid IS NOT NULL AND owner_process_exited_at IS NOT NULL;
     CREATE INDEX IF NOT EXISTS endpoints_owner_exited_revivable ON endpoints(state) WHERE state = 'idle' AND launch_mode IS NOT 'non_interactive' AND owner_process_pid IS NOT NULL AND owner_process_exited_at IS NOT NULL;
-    -- ac-jfv.204: the false-exit clear looks up recorded exits by the pids a snapshot shows alive (owner_absence.mjs).
+    -- The false-exit clear looks up recorded exits by the pids a snapshot shows alive (owner_absence.mjs).
     CREATE INDEX IF NOT EXISTS endpoints_owner_exited_pid ON endpoints(owner_process_pid) WHERE owner_process_exited_at IS NOT NULL;
-    -- ac-jfv.204: the idle gate reads only recent recorded exits (owner_absence.mjs ANY_EXITED_OWNER): a range seek, not a scan of every recorded exit.
+    -- The idle gate reads only recent recorded exits (owner_absence.mjs ANY_EXITED_OWNER): a range seek, not a scan of every recorded exit.
     CREATE INDEX IF NOT EXISTS endpoints_owner_exited_at ON endpoints(owner_process_exited_at) WHERE owner_process_exited_at IS NOT NULL;
-    -- lifecycle.view and delivery.claim on the live database (ac-srg29.5): each read scanned a whole table on the
+    -- lifecycle.view and delivery.claim on the live database: each read scanned a whole table on the
     -- daemon's main thread. A database with no planner statistics plans from the SQL and the indexes alone, and an
     -- older daemon after a rollback runs its own SQL against these, so each index is opt-in: SQLite uses a partial
     -- index only for a query whose WHERE implies every term of the index's WHERE, so its terms admit only the
@@ -82,7 +84,7 @@ export function ensurePerformanceIndexes(db, version) {
     -- it read that endpoint's rows (deliveries_endpoint_unread) or every active row; live has one route per endpoint,
     -- so the consumer's poll reads the same rows as it would on (endpoint, route). No opt-in term.
     CREATE INDEX IF NOT EXISTS deliveries_open_endpoint_created ON deliveries(endpoint_id, created_at, id) WHERE state IN ('pending', 'claimed');
-    -- The resumer's 1 s tick (ac-srg29.5 step 2). Each index's WHERE is a term its statements state verbatim and no
+    -- The resumer's 1 s tick. Each index's WHERE is a term its statements state verbatim and no
     -- other statement needs, so only they opt in; each reads a subset of the rows the old plan read, for any data.
     -- The pending queue in claim order (the resumer's candidates read, which adds the term; before, a
     -- scan of every resume request). created_at >= '' is the opt-in and holds for every row (TEXT NOT NULL, '' included):
@@ -110,7 +112,7 @@ export function ensurePerformanceIndexes(db, version) {
 
 // thread.list, lifecycle.view and routing read obligation chains by parent, resume requests
 // by conversation and lineage, reply bindings by conversation, and effects by their declared
-// sender, once per listed thread; without these each read full-scanned its table (ac-dsts3).
+// sender, once per listed thread; without these each read full-scanned its table.
 // json_extract raises on malformed JSON, so an index on it would refuse every later write of
 // such a row and fail startup on one already stored. The one writer stores JSON.stringify
 // output, so it is built only when every stored payload parses; a database holding a bad row
@@ -166,7 +168,7 @@ function ensureHostBindings(db) {
 }
 
 // claims.limit_refused_at: when a usage limit refused this claim's launch
-// (ac-jfv.165). NULL: never refused by one. Additive and nullable, so like the
+// NULL: never refused by one. Additive and nullable, so like the
 // indexes above it is deliberately not a schema version: a rolled-back
 // schema-30 daemon still opens the database and ignores the column. It lives
 // on claims, which a state export leaves behind (NON_EXPORTED_TABLES), so the
@@ -186,12 +188,12 @@ export function ensureLimitRefusedColumn(db, version) {
   return version;
 }
 
-// ac-4p2j0 catch-all (holder_stall.mjs): its sweeps seek open work by age and
+// Catch-all (holder_stall.mjs): its sweeps seek open work by age and
 // attempts by root, never scanning obligation history. The watermark row is
 // written once, by the first daemon that opens this database with the
 // catch-all: work that went quiet before it is install backlog and is never
 // noticed one by one. Additive, so not a schema version either. The parent index has its own
-// name: ensurePerformanceIndexes' obligations_parent(parent_id) (ac-dsts3) is a different index.
+// name: ensurePerformanceIndexes' obligations_parent(parent_id) is a different index.
 export function ensureHolderStallIndexes(db, version) {
   // Pre-#91 branch builds named our index obligations_parent; give the name back to #91's.
   // Check and repair hold one write lock, so a second opener cannot run between them.
@@ -218,8 +220,26 @@ export function ensureHolderStallIndexes(db, version) {
   return version;
 }
 
+// endpoints.helm_run_id / helm_job_id: the Helm run and job whose env (HELM_RUN_ID / HELM_JOB_ID) the session
+// registered under. The resumer strips HELM_* from the child it launches, so these are the only
+// durable evidence that a session was created by a scheduled run; the first non-null value is kept. NULL: not a
+// scheduled session, or one that predates the columns. Additive and nullable, so like the columns below it is
+// deliberately not a schema version: a rolled-back daemon still opens the database and ignores them.
+export function ensureHelmRunColumns(db, version) {
+  const have = new Set(
+    db
+      .prepare("PRAGMA table_info(endpoints)")
+      .all()
+      .map((c) => c.name),
+  );
+  for (const column of ["helm_run_id", "helm_job_id"])
+    if (!have.has(column))
+      db.exec(`ALTER TABLE endpoints ADD COLUMN ${column} TEXT`);
+  return version;
+}
+
 // conversations.starter_owner_endpoint_id / target_owner_endpoint_id: the session that owns each
-// side of a thread (ac-32qki), written only at thread start and when the thread is passed
+// side of a thread, written only at thread start and when the thread is passed
 // (ops/thread_owners.mjs). NULL for a user side and on every thread that predates them. Additive and
 // nullable, so like the indexes above it is deliberately not a schema version: a rolled-back
 // schema-30 daemon still opens the database and ignores the columns (its state.export drift check

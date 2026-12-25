@@ -131,7 +131,7 @@ function sessionReader(db, appId, callerEndpointId) {
 }
 
 function deliveryStep(row) {
-  if (row.state === 'failed') return row.skipped ? 'skipped' : 'failed'; // skipped: another channel delivered it (ac-jfv.55)
+  if (row.state === 'failed') return row.skipped ? 'skipped' : 'failed'; // skipped: another channel delivered it
   if (row.state === 'expired') return 'timed_out';
   if (row.acknowledged_at) return 'acknowledged';
   if (row.read_at) return 'received';

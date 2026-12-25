@@ -1,5 +1,5 @@
 /**
- * acad-53 (N8): daemon tick clock and once-only catch-up on hosts that pause.
+ * Daemon tick clock and once-only catch-up on hosts that pause.
  *
  * A cloud host's daemon runs `tasks next-due --host-pause` before it pauses;
  * that records the pause (daemon/host-pause.json). When Helm's next tick

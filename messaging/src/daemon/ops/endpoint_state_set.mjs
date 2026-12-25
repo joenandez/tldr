@@ -125,7 +125,7 @@ export const endpointStateSetOp = {
     }
     const stopAtMs = readStopAtMs(payload, state);
     const callerLaunch = readCallerLaunch(payload);
-    // ac-kf9rt: the launch a prompt-busy names (its UPS pass only), so that launch's brief bodies are receipted after the busy commit.
+    // The launch a prompt-busy names (its UPS pass only), so that launch's brief bodies are receipted after the busy commit.
     const briefReceipt = briefReceiptFor(context, connection, { endpointId, launchToken: readLaunchToken(payload, state) });
 
     const endpoint = context.db.prepare('SELECT id, authority_name, state, created_by_app_id, process_generation, updated_at FROM endpoints WHERE id = ?').get(endpointId);
@@ -147,10 +147,10 @@ export const endpointStateSetOp = {
     }
 
     if (endpoint.state === 'closed' || endpoint.state === 'retiring' || endpoint.state === 'takeover_pending') {
-      // ac-x09n0: a typed reason, so a hook can tell a takeover fence from a terminal endpoint.
+      // A typed reason, so a hook can tell a takeover fence from a terminal endpoint.
       throw new TightbeamError('identity_conflict', `endpoint is ${endpoint.state}; state cannot be reasserted`, { field: 'endpoint_id', reason: `endpoint_${endpoint.state}` });
     }
-    // ac-os0zc: a launch that learned the generation from the shared cache is not the owner.
+    // A launch that learned the generation from the shared cache is not the owner.
     refuseUnlessOwnerLaunch(context, { endpointId, callerLaunch, op: 'endpoint.state.set' });
 
     if (observedProcessGeneration !== undefined) {

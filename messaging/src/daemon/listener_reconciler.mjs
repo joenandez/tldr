@@ -466,7 +466,7 @@ export function startListenerReconciler(context) {
   let lastOwnerReconcileMs = 0;
   let ownerRunning = false;
   let ownerPromise = Promise.resolve();
-  // Async since ac-srg29: a pass never overlaps the previous one, its failure
+  // Async: a pass never overlaps the previous one, its failure
   // is logged, and stop() waits for it.
   const runOwnerReconciliation = () => {
     const nowMs = Date.now();

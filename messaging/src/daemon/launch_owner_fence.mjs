@@ -1,4 +1,4 @@
-// ac-os0zc: every launch of a provider session shares the hook's endpoint cache
+// Every launch of a provider session shares the hook's endpoint cache
 // (sessions/<id>/endpoint.json), so a launch can learn another launch's process
 // generation: a predecessor still running after an availability takeover reads
 // its successor's. The generation alone then cannot tell the two apart, so a

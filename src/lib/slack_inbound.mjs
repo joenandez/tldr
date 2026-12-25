@@ -12,7 +12,9 @@ import {
   targetLaunchedThread,
 } from "./slack_inbound_by_name.mjs";
 import { withFiles } from "./slack_inbound_files.mjs";
+import { elsewhereReply } from "./slack_inbound_elsewhere.mjs";
 import { hintAndMark } from "./slack_inbound_hint.mjs";
+import { stopDrain, unlessGivenUp } from "./slack_inbound_stop.mjs";
 import { noteWorkingMessage, trackWorking } from "./slack_working_store.mjs";
 import {
   maxIntake,
@@ -88,8 +90,13 @@ async function refused({ ctx, entry, route, result, eventId }) {
       permanent,
     },
   });
-  // A reused conversation may predate this target's session: open a new one.
-  if (route.reusedConversation && code === "permission_denied")
+  // A reused conversation may predate this target's session: open a new one. Not from a drain its
+  // phase gave up on: the next one may have opened it already.
+  if (
+    route.reusedConversation &&
+    code === "permission_denied" &&
+    !ctx.signal?.aborted
+  )
     recordThreadRoot(ctx.home, {
       channelId: route.channelId,
       rootTs: route.ts,
@@ -158,8 +165,10 @@ async function deliverThreadReply({ ctx, entry, eventId, tell }) {
     : hintAndMark({ ctx, entry, eventId });
 }
 
-// Download the owner's files first so deliver and deliverByName carry the list.
+// An agent homed elsewhere is answered first; else download the owner's files so deliver and deliverByName carry the list.
 async function routeWithFiles({ ctx, entry, agent, eventId }) {
+  const elsewhere = elsewhereReply({ ctx, entry, agent, eventId });
+  if (elsewhere) return elsewhere;
   const routed = await withFiles(ctx, entry, eventId);
   if (!routed) return "retry";
   // The welcome post says "reply in a thread, or post here": both mean the agent.
@@ -200,25 +209,7 @@ async function handle(ctx, entry, owner) {
 
 function outcomeFor(ctx, entry, owner) {
   if (!entry) return "skipped";
-  // An aborted daemon phase stops the drain; the line is retried next tick.
-  return ctx.signal?.aborted ? "retry" : handle(ctx, entry, owner);
-}
-
-// A launch still starting is waiting, not failing: ok stays true.
-function stopDrain({ counts, entry, outcome, signal }) {
-  if (outcome === "retry") {
-    counts.ok = false;
-    counts.abort_cause = abortCause(signal);
-  } else counts.pending += 1;
-  counts.stopped_at = `slack:${entry.channel}:${entry.ts}`;
-}
-
-// Why an aborted phase stopped the drain; the drain stops at the first line, so once per tick.
-function abortCause(signal) {
-  if (!signal?.aborted) return undefined;
-  return signal.reason?.code === "daemon_phase_timeout"
-    ? "phase_timeout"
-    : "aborted";
+  return unlessGivenUp(ctx.signal, () => handle(ctx, entry, owner));
 }
 
 async function drain(options) {

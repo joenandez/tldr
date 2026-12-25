@@ -29,7 +29,7 @@ function socketPathFor(stateRoot) {
 /**
  * Writes a fresh single-use admin bootstrap nonce into its own file,
  * <state-root>/admin/nonce-<sha256 hex of the nonce>, so concurrent admin
- * clients cannot overwrite or consume each other's proof (ac-jfv.4). The
+ * clients cannot overwrite or consume each other's proof. The
  * daemon still accepts the older fixed path admin/bootstrap.nonce (the
  * architecture contract §4, the state ownership contract "State root
  * layout"). This is a filesystem operation, not a protocol call: it is the
@@ -126,7 +126,7 @@ class TightbeamClient {
       return Promise.reject(new Error('payload must be a plain object when provided'));
     }
     if (this._closed || !this._socket.writable) {
-      return Promise.reject(this._closeError ?? new Error('client is not connected'));
+      return Promise.reject(this._closeError ?? Object.assign(new Error('client is not connected'), { code: 'connection_closed' }));
     }
 
     const requestId = randomUUID();
@@ -357,6 +357,11 @@ class TightbeamClient {
   // connection_closed at once. For a caller whose deadline passed (a hung daemon never ends its side).
   destroy() {
     this._socket.destroy();
+  }
+
+  /** Lets the process exit while this connection is open: for a connection kept between calls. */
+  unref() {
+    this._socket.unref();
   }
 
   close() {

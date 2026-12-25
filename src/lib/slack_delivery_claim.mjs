@@ -21,7 +21,7 @@ const READ_ONLY_REQUEST = /\/conversations\.(history|replies)$/;
 // already aborted never leaves the process.
 export const trackedFetch = (state, signal, fetchImpl) => (url, init) => {
   // A look for an earlier post writes nothing: it may run after the deadline that cut a send
-  // (the claim's lease covers it), and it does not make the attempt possibly sent (ac-jfv.59).
+  // (the claim's lease covers it), and it does not make the attempt possibly sent.
   if (READ_ONLY_REQUEST.test(String(url)))
     return (fetchImpl ?? globalThis.fetch)(url, init);
   // A continuation that outlived its tick (a late lookup, then invite) must not send: its
@@ -70,7 +70,7 @@ export function postDeadline(outer, postTimeoutMs) {
 }
 
 // What the post may use: its own deadline, cut so the post, a look and two settle calls end
-// inside the claim's lease (ac-jfv.59 r7). The lease is counted from the commit, which comes
+// inside the claim's lease. The lease is counted from the commit, which comes
 // after claimStartedAt, so this bound is safe however late the claim CLI answered.
 export function postBudget(
   {

@@ -31,7 +31,7 @@ function observeProcess(pid) {
         },
         timeout: PROCESS_OBSERVATION_TIMEOUT_MS,
       }),
-    // By absolute path: a PATH search for bare `ps` timed sends out under load (ac-jfv.263).
+    // By absolute path: a PATH search for bare `ps` timed sends out under load.
     PS_COMMAND,
   );
   return row

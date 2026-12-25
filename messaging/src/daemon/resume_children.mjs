@@ -1,4 +1,4 @@
-// The daemon's own resume children that are still running (ac-4p2j0 moved this out of resumer.mjs so the
+// The daemon's own resume children that are still running (moved this out of resumer.mjs so the
 // owner-process pass can read it without importing the resumer).
 // Item 48: the daemon's own resume children that are still running, per
 // endpoint, for this daemon's lifetime. A claim lease bounds the
@@ -82,12 +82,12 @@ export function liveSupervisedChildFor(context, endpointId, endpoint) {
  * child is spawned detached, so its group id is its pid; the hook reports it)
  * and it carries none of their launch tokens. Taking it would leave that
  * child, whose launch brief says reply required, on a fresh endpoint with
- * nothing to receive (ac-asrmm). A registrant with no owner facts may be the
- * child that lost its launch env (ac-jfv.27), so it keeps the oldest rule, as
+ * nothing to receive. A registrant with no owner facts may be the
+ * child that lost its launch env, so it keeps the oldest rule, as
  * do external spawners.
  * After a daemon restart the children are gone from memory, so a launch the
  * previous daemon claimed holds its placeholder until that claim's lease ends
- * (ac-bj3zr); a lost-env child of it then registers fresh and the request
+ * a lost-env child of it then registers fresh and the request
  * relaunches, a bounded duplicate rather than a silent misroute.
  */
 export function withoutDaemonReserved(

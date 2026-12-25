@@ -265,7 +265,7 @@ export function availabilityTakeoverReplay(
     );
 }
 
-// ac-jfv.318: a launch whose SessionStart register was lost asks only to adopt a pending takeover
+// A launch whose SessionStart register was lost asks only to adopt a pending takeover
 // (takeover_only). Over an idle or busy row whose recorded owner is already proven exited there is no live
 // owner to steal from, so that launch takes custody (the ordinary owner restamp) when it brings its own
 // owner process: its exit is then watched, and a busy row it leaves returns to idle like any owner's.

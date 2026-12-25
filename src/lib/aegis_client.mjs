@@ -114,6 +114,24 @@ export function requestAegisStatusSafe(options = {}) {
   });
 }
 
+// The stable, non-reversible key of the bound inbox (16 hex of
+// sha256(trim(lowercase(inbox id))), computed in the broker). It is asked
+// through the pinned native bridge like the inbox reads, never the open
+// socket. Resolves null where there is no broker (Linux).
+export function requestAegisInboxKeySafe(options = {}) {
+  const { timeoutMs = AEGIS_INBOUND_TIMEOUT_MS } = options;
+  if (usesLocalClient(options)) return Promise.resolve(null);
+  const requestId = `inbox-key-${randomBytes(12).toString("hex")}`;
+  return nativeBridgeExchange({
+    operation: "inbox_key_safe",
+    payload: {},
+    timeoutMs,
+    requestId,
+    expectedKind: "inbox_key_safe",
+    project: (result) => result.inbox_key,
+  });
+}
+
 // setup_state_safe is a single broker read, not an inbox operation. Its
 // projection has already been bounded by the protocol decoder; retaining the
 // wire names makes an exact update-continuity comparison unambiguous.

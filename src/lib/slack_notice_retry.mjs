@@ -33,8 +33,10 @@ export function noticeSettled(home, key) {
 
 // True when a failed notice must stop being retried: Slack says it can never be
 // delivered (the classification slack_api already makes: error.permanent), or a
-// transient failure outlasted NOTICE_RETRY_MS. Logs the loss at error level.
+// transient failure outlasted NOTICE_RETRY_MS. Logs the loss at error level. A pass its daemon
+// phase gave up on cut its own post off: that says nothing about Slack, so the notice stays due.
 export function noticeAbandoned({ ctx, key, error, params }) {
+  if (ctx.signal?.aborted) return false;
   const now = (ctx.now ?? Date.now)();
   const since = failingSince(ctx.home, key, now);
   const permanent = error.permanent === true;

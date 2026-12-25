@@ -149,7 +149,7 @@ async function post(ctx, claim) {
     if (receipt.sent !== null) await resumeParts(ctx, claim, receipt);
     return posted;
   }
-  // Out of time and nothing sent: skip the slow lookups, release at once (ac-jfv.87).
+  // Out of time and nothing sent: skip the slow lookups, release at once.
   if (ctx.signal?.aborted) throw abortError("claim", ctx.signal);
   // A retry keeps a post it finds where an earlier try may have posted; else it posts where
   // the maps point now (they may have moved), and sendAndKeep notes that place too.
@@ -237,7 +237,7 @@ async function handleFailure(ctx, claim, error) {
   if (outcome === UNSENT_OUTCOME) return releaseUnsent(ctx, claim, error);
   const retryMs = error.retryAfterMs ?? DEFAULT_BACKOFF_MS;
   // A user-route lane (tier 0-1) honors only a Slack 429 Retry-After: any other failure must not
-  // hold a notice or an answer (ac-jfv.74.1).
+  // hold a notice or an answer.
   if (slack && (!(ctx.tier <= 1) || error.httpStatus === 429))
     writeBackoff(ctx, retryMs);
   const bad = await release(ctx, claim);
@@ -333,13 +333,13 @@ export function createTightbeamSlackAdapter({
   logger = stderrLogger,
   now = Date.now,
   signal: outerSignal,
-  // The post's own deadline, started once the claim is in hand (ac-jfv.59).
+  // The post's own deadline, started once the claim is in hand.
   postTimeoutMs,
   leaseMs,
   postCallTimeoutMs,
   lookupSenderCwd,
   sleep: sleepOption,
-  // The lane's tier (ac-jfv.74.1): claims `--tier N` (none: all tiers). Tiers 0-1 are the user
+  // The lane's tier: claims `--tier N` (none: all tiers). Tiers 0-1 are the user
   // route: their own look and settle bounds (they size the post budget inside a short lease)
   // and their own backoff file. onClaimed runs once the claim is in hand; onSettling before the
   // first settle call (complete or release), when only that call is left.

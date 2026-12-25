@@ -21,7 +21,12 @@ import {
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { appendActivityEvent } from "./activity_stream.mjs";
-import { appendHeld, holdAtExit, supersededRun } from "./held_at_exit.mjs";
+import {
+  appendHeld,
+  fallbackAgentOf,
+  holdAtExit,
+  supersededRun,
+} from "./held_at_exit.mjs";
 import {
   claim,
   isRetiredByClaim,
@@ -34,6 +39,7 @@ import {
   scheduleSignature,
   settleFiredOnceRun,
 } from "./job_reregistration.mjs";
+import { runtimeFields } from "./identity_runtime_fields.mjs";
 import { scopeRuntimeRoot } from "./store.mjs";
 
 const MARKER_VERSION = "1.0";
@@ -73,6 +79,15 @@ export function readMarker(path) {
  * marker that cannot be written leaves the run at `started`, which is the
  * truthful state when nothing will observe its exit.
  */
+/** The runtime facts a handed-off run's marker keeps, from the dispatch result. */
+export function markerRuntimeArgs(result) {
+  return {
+    provider: result.provider,
+    actualRuntime: result.actual_runtime,
+    agent: fallbackAgentOf(result.agent_fallback), // only a real fallback; the outer agent is no evidence
+  };
+}
+
 export function recordPendingProviderRun(
   scope,
   {
@@ -85,6 +100,8 @@ export function recordPendingProviderRun(
     pidStartTime = null,
     pgid = null,
     sessionId = null,
+    provider = null,
+    actualRuntime = null,
     logPaths = null,
     outcomeCwds = [],
     agent = null,
@@ -106,6 +123,7 @@ export function recordPendingProviderRun(
     pid_start_time: pidStartTime || null,
     pgid: Number.isInteger(pgid) ? pgid : null,
     session_id: sessionId || null,
+    ...runtimeFields({ provider, actual_runtime: actualRuntime }),
     log_paths: logPaths || null,
     outcome_cwds: [...new Set([...outcomeCwds, scope.cwd].filter(Boolean))],
     // the agent that finally ran (start fallback); holdAtExit classifies its output
@@ -265,6 +283,7 @@ export async function finalizeProviderRunOutcome({
     signal: terminal.signal,
     session_exit: true,
     agent: marker.agent || null, // the agent that handed off (start sweep, AC-15)
+    ...runtimeFields(marker),
     observed_by: observedBy,
     last_status_applied: jobUpdate.value?.applied === true,
   };

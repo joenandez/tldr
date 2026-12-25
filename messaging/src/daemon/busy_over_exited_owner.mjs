@@ -1,15 +1,15 @@
-// ac-jfv.161: a busy row whose recorded owner is already known exited has no
+// A busy row whose recorded owner is already known exited has no
 // watched owner. The owner-exit reconciler watches only owners not yet seen
 // exited, the takeover retry claims only an idle or takeover_pending row, and
 // the row's pending request blocks every successor wake: a relaunch that
 // marked it busy and died (a Codex takeover replay keeps the dead owner)
-// strands it for good, as rolo's end_da4953c2 on 2026-11-17. The owner-exit
+// strands it for good, as an agent's endpoint on 2026-11-17. The owner-exit
 // pass settles it as the exit would have (headless -> idle, interactive ->
 // dead), unless a live launch claim or a live daemon child holds the
 // endpoint, or a live agent process runs its session. An interactive row is
 // settled only under daemon-launched custody (an owner launch token): a
 // session reopened by hand may run without its id on the command line. A
-// headless Claude row is settled without one (ac-jfv.318): a resume whose
+// headless Claude row is settled without one: a resume whose
 // register was lost, or whose daemon restarted, leaves no token; its owner is
 // the claude process itself, so a recorded exit is the session's end. A Codex
 // owner capture can name another process (F34), so a tokenless Codex row is
@@ -21,7 +21,7 @@
 // abandoned in the same transaction (see abandonStaleBacklog): never delivered
 // late. Only this settle does so: the ordinary watched owner exit leaves mail.
 //
-// ac-jfv.170: the same pass also settles a takeover_pending row nobody will
+// The same pass also settles a takeover_pending row nobody will
 // adopt (see orphaned_takeover.mjs), without abandoning its mail.
 import { basename } from "node:path";
 
@@ -84,7 +84,7 @@ const KIND = {
 // agents is the runtime registry's (each record's command, plus node and
 // academy), so a manifest runtime holds its session with no code edit here.
 // The id counts only as the value of a session flag (--resume, -r, --session, --session-id, `codex [exec] resume <id>`),
-// never as prompt text: agents carry prompts naming session ids in argv (ac-jfv.318).
+// never as prompt text: agents carry prompts naming session ids in argv.
 // shortcut: a prompt that quotes "--resume <id>" verbatim still holds; upgrade to a parsed argv array if that is seen.
 const SESSION_FLAGS = new Set(["--resume", "-r", "--session", "--session-id"]);
 const isSessionFlag = (token, before) =>
@@ -220,7 +220,7 @@ export function busyOverExitedOwnerRows(context, now) {
   return rows;
 }
 
-// The snapshot holds each process's executable only (ac-srg29); argv is read
+// The snapshot holds each process's executable only; argv is read
 // for agent binaries and shells (an academy script wake runs under sh) alone,
 // only on a pass that has rows to judge, and once per process: a held row
 // costs no ps once its holder is known.

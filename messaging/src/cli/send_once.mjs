@@ -1,10 +1,10 @@
-// Send once (ac-jfv.326), the CLI side. A message key is `agent:<verb>:<content>:<attempt>`
+// Send once, the CLI side. A message key is `agent:<verb>:<content>:<attempt>`
 // (commitKey): content digests the command as typed (`--at` as typed, not its resolved time), so a
 // retry in a new tool call (a killed client, a masked success, a blind resend) matches it, and the
 // daemon returns the first message instead of posting again (daemon/send_once.mjs). A send asks
 // before its first write (its conversation, or a new: placeholder after its local checks), so a
 // retry stores nothing. `request` keeps no content part: it opens tracked work, and only its
-// explicit `--action-id` replays it (ac-3d5.95); without one every request is new.
+// explicit `--action-id` replays it; without one every request is new.
 
 import { createHash } from "node:crypto";
 import { commitKey } from "./agent_commands.mjs";

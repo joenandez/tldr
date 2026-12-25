@@ -1,5 +1,5 @@
 // Which endpoints of one recipient principal get a delivery row when an agent
-// post has no target or binding (ac-jfv.209). Before, every open endpoint got
+// post has no target or binding. Before, every open endpoint got
 // one: a single post wrote 471 rows and 463 were never read. It imports nothing
 // from message_shared.mjs (no import cycle).
 

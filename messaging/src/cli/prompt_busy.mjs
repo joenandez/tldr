@@ -9,7 +9,7 @@ import { isGatedSession } from "./hook_ack_arm.mjs";
 import { localStopAckHold } from "./hook_ack_gate.mjs";
 import { runDetached } from "./hook_detach.mjs";
 
-// Per launch (`paths.lane`, ac-os0zc): one launch's prompt or ack never stands for another's.
+// Per launch (`paths.lane`): one launch's prompt or ack never stands for another's.
 const laned = (paths, name) =>
   path.join(paths.dir, `${name}${paths.lane ? `.${paths.lane}` : ""}.json`);
 const promptFile = (paths) => laned(paths, "prompt-generation");
@@ -55,7 +55,7 @@ export const promptBusyNeeded = (paths) =>
 
 // The detached child has no session env, so the identity resolved here rides in the payload.
 export const DETACHED_IDENTITY = "tightbeam_detached_identity";
-// ac-os0zc: the launch token alone, for a worker started before the identity resolves (the ACK-only gate).
+// The launch token alone, for a worker started before the identity resolves (the ACK-only gate).
 export const DETACHED_LAUNCH_TOKEN = "tightbeam_detached_launch_token";
 
 // Generation first, then the handoff: nothing here touches the daemon.
@@ -73,7 +73,7 @@ export function detachPromptBusy({
     ...payload,
     session_id: ctx.identity.session_id,
     // The child must not capture its own (detached) process tree: null, or the
-    // foreground's capture when this launch adopts a takeover (ac-x09n0).
+    // foreground's capture when this launch adopts a takeover.
     [DETACHED_IDENTITY]: { ...ctx.identity, owner_process: ownerProcess },
   };
   const result = runDetached("user-prompt-submit", handoff, {

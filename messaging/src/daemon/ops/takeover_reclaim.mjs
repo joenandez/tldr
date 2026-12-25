@@ -1,6 +1,6 @@
 // Handing a decided availability takeover back to its predecessor owner.
 // Shared by the resumer (attempts exhausted) and by the predecessor's own
-// live call (ac-obpcx): either way the endpoint leaves takeover_pending and
+// live call: either way the endpoint leaves takeover_pending and
 // its delivery is receivable again by the exact owner it had before.
 
 /**
@@ -43,7 +43,7 @@ export function restoreTakeoverPredecessor(db, { endpointId, messageId, now }) {
 }
 
 // The one rule for "the predecessor can still take this endpoint back" that
-// reclaim and the send/Stop gates share (ac-jfv.171): a pending availability
+// reclaim and the send/Stop gates share: a pending availability
 // takeover whose session is the endpoint's, with no launch claim ever taken
 // (an expired claim goes back to pending, but its successor may still be
 // alive, so any claim row keeps the fence), and whose decided delivery

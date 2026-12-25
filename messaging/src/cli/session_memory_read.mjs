@@ -1,10 +1,10 @@
-// tldr-27: reads session memory (session_memory.mjs) in a child process the listing kills at its budget. The
+// Reads session memory (session_memory.mjs) in a child process the listing kills at its budget. The
 // reader is synchronous file I/O; a slow disk, a huge tree, or a stalled mount must never hold the session list,
 // and a thread blocked in native I/O cannot be stopped (a worker thread keeps the process alive), so only a
 // child process with SIGKILL is a hard bound. A failure or timeout reads as status "budget_exceeded" or "error"
 // (memory unknown), never as sessions with no memory.
 //
-// tldr-33: the read budget starts when the child is ready (its first stdout byte), not at spawn: at load ~100 node
+// The read budget starts when the child is ready (its first stdout byte), not at spawn: at load ~100 node
 // alone took 0.2-0.8 s to start, and a budget that counted startup killed half the reads of a one-line file.
 // Startup has its own, wider bound.
 

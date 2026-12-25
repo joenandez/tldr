@@ -1,4 +1,4 @@
-// The warm email notice child (ac-jfv.74.1): one long-lived process the daemon forks with IPC
+// The warm email notice child: one long-lived process the daemon forks with IPC
 // (email_notice_warm_child.mjs). A wake message runs one notice tick (tier 0, up to 4 sends at
 // once) on dependencies loaded once, so a wake costs one claim CLI call plus the send, not a cold
 // node start, payload verification, preflight and route resolution. Parent messages:
@@ -50,7 +50,7 @@ export function createNoticeWorker({
         deadlineMs: now() + tickMs,
         limit,
       });
-      // A deadline miss keeps the setup and its resolved target (ac-jfv.266).
+      // A deadline miss keeps the setup and its resolved target.
       if (outbound.cause === "claim_failed" && !outbound.timed_out)
         adapter = null;
       return outbound;

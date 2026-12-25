@@ -257,7 +257,7 @@ export const WATCHED_ENDPOINTS = `
  *
  * `updated_at` and unread mail are left alone: an exit is not session activity
  * (item 44 reads updated_at) and the headless successor continues the session.
- * Only the busy-over-exited settle (ac-jfv.161) abandons a dead holder's stale mail.
+ * Only the busy-over-exited settle abandons a dead holder's stale mail.
  */
 export async function runOwnerProcessReconciliation(context, { now = new Date(), processes = defaultProcesses(context), clock = Date.now } = {}) {
   const startedAt = Date.now();
@@ -265,13 +265,13 @@ export async function runOwnerProcessReconciliation(context, { now = new Date(),
   const summary = { watched: 0, exited: 0, idled: 0, died: 0, proven: 0, alive: 0, fenced: 0, unconfirmed: 0, cleared: 0, unavailable: false };
   const watched = db.prepare(WATCHED_ENDPOINTS).all()
     .filter((row) => ownerProcessTupleIssue(row, { runtime: row.runtime, processGeneration: row.process_generation }) === null);
-  const settleRows = busyOverExitedOwnerRows(context, now); // ac-jfv.161: read before the snapshot too
+  const settleRows = busyOverExitedOwnerRows(context, now); // Read before the snapshot too
   // Taken after the read: the snapshot below must have started after it, so an
   // owner that registers after the read is never judged against an older one.
   const readAtMs = Date.now();
   summary.watched = watched.length;
-  const ownerActivity = new Map(); // ac-jfv.116: owners seen alive, and what busy ones do; rebuilt each pass
-  // ac-jfv.204: a recently recorded exit also needs the snapshot, to be cleared if its owner is seen alive.
+  const ownerActivity = new Map(); // Owners seen alive, and what busy ones do; rebuilt each pass
+  // A recently recorded exit also needs the snapshot, to be cleared if its owner is seen alive.
   if (watched.length === 0 && settleRows.length === 0 && !db.prepare(ANY_EXITED_OWNER).get(recentExitCutoff(now))) {
     context.ownerActivity = ownerActivity;
     await returnRevivedIdleToDead(context, summary, processes);

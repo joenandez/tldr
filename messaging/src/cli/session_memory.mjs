@@ -1,4 +1,4 @@
-// tldr-27: what a live session is doing, from the memory observations other tools already write, keyed by
+// What a live session is doing, from the memory observations other tools already write, keyed by
 // the session id. Backstory first ($BACKSTORY_HOME or ~/.backstory,
 // projects/<project>/contexts/<context>/memory/observations/<date>.jsonl), else Subspace memory
 // (~/.subspace/<project>/<workspace>/memory/observations/<date>.jsonl). Only today's and yesterday's files

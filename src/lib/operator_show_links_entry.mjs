@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { MIN_LINKS_BUDGET_MS, threadLinksFor } from "./operator_show_links.mjs";
 import { tldrAgentHomeFor } from "./store.mjs";
 
-// `tldr-agents messaging agent show ... --operator --json` (ac-3d5.166): runs
+// `tldr-agents messaging agent show ... --operator --json`: runs
 // Tightbeam's own verb, then adds `thread_links` ([{channel, url}]) to its
 // result. Anything but a successful show passes through unchanged, and a
 // failed link lookup is [] and a warn: it never fails `show`.

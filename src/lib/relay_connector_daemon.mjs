@@ -152,7 +152,7 @@ export async function waitForDaemon(
     }
     if (signal?.aborted)
       throw Object.assign(new Error("aborted"), { code: "aborted" });
-    // acad-43: the relay link has duties that do not need the daemon (channel leases, home claims).
+    // the relay link has duties that do not need the daemon (channel leases, home claims).
     await onWait?.();
     await sleep(retryMs);
   }

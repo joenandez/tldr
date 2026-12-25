@@ -1,4 +1,4 @@
-// ac-jfv.170: a takeover_pending row nobody will adopt. message.read can no
+// A takeover_pending row nobody will adopt. message.read can no
 // longer cause it (it leaves a takeover-decided delivery unread, so the
 // takeover request is never completed by a read and its lifecycle ends the
 // row: adoption, or restoreTakeoverPredecessor once attempts are exhausted).
@@ -27,7 +27,7 @@ const NO_LIVE_TAKEOVER_REQUEST = `NOT EXISTS (
     SELECT 1 FROM resume_requests r
      WHERE r.endpoint_id = e.id AND r.reason = 'availability_takeover' AND r.state IN ('pending', 'claimed'))`;
 
-// A Codex orphan keeps the fence, as on main, until ac-jfv.248: judging it needs the async
+// A Codex orphan keeps the fence, as on main, until a later change: judging it needs the async
 // thread-host probe (F34: a managed app-server may host the thread after its TUI died).
 const NOT_CODEX = "e.runtime IS NOT 'codex'";
 

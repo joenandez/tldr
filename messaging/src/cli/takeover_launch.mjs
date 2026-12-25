@@ -1,4 +1,4 @@
-// ac-x09n0: the hook's endpoint cache is per provider session, but its process
+// The hook's endpoint cache is per provider session, but its process
 // generation belongs to one launch, and every launch of the session shares the
 // file. An availability-takeover successor whose SessionStart register was
 // lost (bootstrap timeout, a refused claim) found the predecessor's cache and
@@ -85,7 +85,7 @@ export async function registerThisLaunch(cached, deps) {
 }
 
 /**
- * ac-os0zc: the request field naming this launch, so the daemon refuses a request built on another running
+ * The request field naming this launch, so the daemon refuses a request built on another running
  * launch's cached generation. A worker that was not told its launch names none: absent is unchecked, as before.
  */
 export function callerLaunch(ctx) {
@@ -140,7 +140,7 @@ export async function unlessSuperseded(endpoint, send, deps) {
     return await send();
   } catch (error) {
     if (!OWNERSHIP_REFUSALS.has(error?.code)) throw error;
-    // ac-os0zc: the daemon saw another launch of this session own the endpoint and run; no row read needed.
+    // The daemon saw another launch of this session own the endpoint and run; no row read needed.
     const notOwnerLaunch = error.details?.reason === "launch_not_owner";
     const row = notOwnerLaunch
       ? null
@@ -188,7 +188,7 @@ export function nextNotificationUnlessFenced(endpoint, request, deps) {
   );
 }
 
-// ac-os0zc: a launch's own lane of the session dir (detach payloads and locks, the prompt record).
+// A launch's own lane of the session dir (detach payloads and locks, the prompt record).
 const LANE = /^l-(none|[0-9a-f]{12})$/;
 
 /** The session paths keyed to one launch: its token's digest, or `l-none` for a launch with none. */

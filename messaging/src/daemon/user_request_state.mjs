@@ -1,4 +1,4 @@
-// Per-request user message budget (ac-9akau): a user request gets one ack, then one result, plus
+// Per-request user message budget: a user request gets one ack, then one result, plus
 // only typed messages (clarify, blocker, slip, a rate-limited milestone). The state is derived from
 // facts other mechanisms own: the root's update effects (every attempt, so a recovery, transfer or
 // replacement session keeps it), their live channel deliveries, and the thread's inbound messages.
@@ -207,7 +207,7 @@ const pendingAtWake = (db, { attemptId, sql, arg }) =>
       .get(attemptId, arg),
   );
 
-// The park this attempt set and still waits on (ac-jfv.332): its latest update that set or dropped a
+// The park this attempt set and still waits on: its latest update that set or dropped a
 // wake was a park (`wake_at`: park --until, delegate --at), not an eta (ack, slip) or an ask, and that
 // wake is still pending. A quiet status keeps it (update_wakes.mjs keptUserWake). Read from the
 // effects, not by comparing times: a park until the eta is still a park. An attempt with no such
@@ -242,7 +242,7 @@ function parkPending(db, attemptId, etaAt) {
 }
 
 /**
- * Whether Stop lets a held attempt go (ac-jfv.332). A user request: only while parked or waiting on
+ * Whether Stop lets a held attempt go. A user request: only while parked or waiting on
  * the user; an ack or slip is not cover, since its eta wake only backs up a forgotten result.
  * Agent-to-agent work: any pending wake. Open child work is checked by the caller.
  */

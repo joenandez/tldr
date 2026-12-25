@@ -1,7 +1,7 @@
 // The target of an inbound Slack commit (and, via ownerOf and slackRouteOf, of an outbound claim), over the daemon socket: the owner registration
 // (idempotent by its external ref) and the route list that registerOwner and listSlackRoutes run
 // through the CLI. The inbound lane builds a fresh channel per drain, so the claim path's cached
-// target cannot help here; in process, a commit pays no CLI dispatch at all (ac-wzn7q).
+// target cannot help here; in process, a commit pays no CLI dispatch at all.
 import {
   SLACK_AUTHORITY,
   SLACK_ENDPOINT_SESSION,

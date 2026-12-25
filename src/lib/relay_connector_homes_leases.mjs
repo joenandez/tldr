@@ -1,5 +1,5 @@
 /* eslint-disable no-await-in-loop -- ops ride the link one at a time by design */
-// Channel leases (acad-43): one owner host per Slack app / email inbox. Acquire on connect, renew every
+// Channel leases: one owner host per Slack app / email inbox. Acquire on connect, renew every
 // 10 s, release on removal or shutdown; write R/leases.json for the tldr daemon, which stops its listener
 // at valid_until (send time + ttl - 5 s) and runs it only while the state is held. `e` is { io, st }.
 import { readOwnFile } from "./relay_connector_homes_files.mjs";

@@ -13,12 +13,10 @@ import {
   buildHelmContextEnv,
   DEFAULT_REPORT_CMD,
 } from "./helm_context.mjs";
-import { mergeAdapterSessionIdentity } from "./adapter_session_identity.mjs";
 import { runHeartbeatPath } from "./store.mjs";
 import {
   classifyAgentRun,
   continuationPrompt,
-  extractAgentSessionId,
   extractAgentPrompt,
   fallbackFor,
   ensureSessionCaptureArgs,
@@ -27,6 +25,13 @@ import {
   structuredAgentCommand,
 } from "./agent_fallback.mjs";
 import { writeAgentRunSession } from "./agent_run_session.mjs";
+import {
+  adapterSessionFields,
+  createIdentityTracker,
+  hasIdentityFailure,
+  recordAdapterIdentityEvidence,
+} from "./executor_identity.mjs";
+import { confirmDirectRunIdentity } from "./direct_run_identity.mjs";
 import { completionDeadlineAt } from "./run_deadline.mjs";
 import { effectiveCompletionDelivery } from "./assignment_completion_delivery.mjs";
 import { hostedLaunch, sessionBoundaryLaunch } from "./run_session_outcome.mjs";
@@ -49,10 +54,6 @@ import {
   safeCloseFd,
   signalStartedProcessGroup,
 } from "./executor_process_utils.mjs";
-import {
-  recordMissingSessionIdentity,
-  recordSessionIdentity,
-} from "./session_identity_index.mjs";
 import {
   listSessions,
   readIdentity,
@@ -321,8 +322,15 @@ function readLogSnapshot(logPaths) {
   };
 }
 
-function appendLogDeltas(snapshot, offsets, stdoutCapture, stderrCapture) {
+function appendLogDeltas(
+  snapshot,
+  offsets,
+  stdoutCapture,
+  stderrCapture,
+  tracker = null,
+) {
   if (snapshot.stdout.length > offsets.stdout) {
+    tracker?.feed(snapshot.stdout.slice(offsets.stdout));
     stdoutCapture.append(snapshot.stdout.slice(offsets.stdout));
     offsets.stdout = snapshot.stdout.length;
   }
@@ -345,73 +353,6 @@ function agentExecutionEnv(
   };
 }
 
-function recordAdapterIdentityEvidence({
-  adapter,
-  job,
-  prepared,
-  finalized,
-  runResult = {},
-  cwd = null,
-  env = {},
-}) {
-  const merged = mergeAdapterSessionIdentity({
-    finalized,
-    prepared,
-    sessionRequired: job.execution_hints?.session_required !== false,
-  });
-  const runId = env.HELM_RUN_ID || prepared?.run_id || null;
-  const jobId = env.HELM_JOB_ID || job?.id || null;
-  if (!runId || !jobId || !adapter?.name) return merged;
-  if (merged.ok && merged.identity) {
-    recordSessionIdentity({
-      runId,
-      jobId,
-      provider: adapter.name,
-      pid: runResult.wrapper?.child_pid || null,
-      processGroupId: runResult.wrapper?.process_group_id || null,
-      sessionId: merged.identity.session_id,
-      threadId: merged.identity.thread_id,
-      resumeCommand: merged.identity.resume_command,
-      resumeCwd: merged.identity.resume_cwd || cwd,
-      confidence: merged.identity.confidence,
-      source: merged.identity.source,
-      evidencePath: merged.identity.evidence_path || null,
-    });
-  } else if (merged.status === "missing") {
-    recordMissingSessionIdentity({
-      runId,
-      jobId,
-      provider: adapter.name,
-      pid: runResult.wrapper?.child_pid || null,
-      processGroupId: runResult.wrapper?.process_group_id || null,
-      reason: merged.reason,
-    });
-  }
-  return merged;
-}
-
-function recordTrackedAgentSession({
-  tracking,
-  sessionId,
-  extraEnv,
-  pid,
-  cwd,
-}) {
-  if (!tracking?.agent || tracking.recordedSessionId === sessionId) return;
-  const jobId = extraEnv?.HELM_JOB_ID || null;
-  const runId = extraEnv?.HELM_RUN_ID || null;
-  if (!jobId || !runId || !sessionId) return;
-  writeAgentRunSession({
-    jobId,
-    runId,
-    sessionId,
-    agent: tracking.agent,
-    pid,
-    cwd,
-  });
-  tracking.recordedSessionId = sessionId;
-}
-
 function runCommand(
   cmd,
   args,
@@ -425,7 +366,17 @@ function runCommand(
 ) {
   const started = Date.now();
 
-  return new Promise((resolvePromise) => {
+  const tracker = trackAgentSession?.agent
+    ? createIdentityTracker({
+        ...trackAgentSession,
+        jobId: extraEnv?.HELM_JOB_ID,
+        runId: extraEnv?.HELM_RUN_ID,
+        cwd,
+      })
+    : null;
+  return new Promise((resolveRaw) => {
+    const resolvePromise = (result) =>
+      resolveRaw(tracker ? tracker.settle(result) : result);
     const logStreams = initializeLogFiles(logPaths, {
       append: appendLogs,
       env: extraEnv,
@@ -459,19 +410,8 @@ function runCommand(
     child.stdout.on("data", (d) => {
       stdoutCapture.append(d);
       appendLogChunk(logStreams, "stdout", d);
-      const stdout = stdoutCapture.text();
-      const sessionId = trackAgentSession?.agent
-        ? extractAgentSessionId(trackAgentSession.agent, stdout)
-        : null;
-      if (sessionId) {
-        recordTrackedAgentSession({
-          tracking: trackAgentSession,
-          sessionId,
-          extraEnv,
-          pid: child.pid,
-          cwd,
-        });
-      }
+      tracker?.feed(d);
+      tracker?.startSignal(child.pid);
     });
     child.stderr.on("data", (d) => {
       stderrCapture.append(d);
@@ -579,6 +519,8 @@ export function launchAgentUntilStarted({
   startupWindowMs = 30_000,
   runId = null,
   jobId = null,
+  provider = null,
+  capture = null,
 } = {}) {
   const normalizedAgent =
     typeof agent === "string" && agent.trim() ? agent.trim() : null;
@@ -607,7 +549,14 @@ export function launchAgentUntilStarted({
     const stdoutCapture = createBoundedTextCapture(captureBytes);
     const stderrCapture = createBoundedTextCapture(captureBytes);
     const offsets = { stdout: 0, stderr: 0 };
-    const tracking = { agent: normalizedAgent };
+    const tracker = createIdentityTracker({
+      agent: normalizedAgent,
+      provider,
+      capture,
+      jobId: jobId || extraEnv?.HELM_JOB_ID,
+      runId: runId || extraEnv?.HELM_RUN_ID,
+      cwd,
+    });
     const stdinSpec = makeStdinFd(stdinText, logPaths);
     const stdoutFd = openSync(logPaths.stdout, "a");
     const stderrFd = openSync(logPaths.stderr, "a");
@@ -642,7 +591,7 @@ export function launchAgentUntilStarted({
 
     const currentOutput = () => {
       const snapshot = readLogSnapshot(logPaths);
-      appendLogDeltas(snapshot, offsets, stdoutCapture, stderrCapture);
+      appendLogDeltas(snapshot, offsets, stdoutCapture, stderrCapture, tracker);
       return {
         stdout: stdoutCapture.text(),
         stderr: stderrCapture.text(),
@@ -679,40 +628,29 @@ export function launchAgentUntilStarted({
       if (terminalSettled) return;
       terminalSettled = true;
       const output = currentOutput();
-      terminalResolve({
-        ...payload,
-        ...output,
-        duration_ms: Date.now() - started,
-        wrapper: wrapperEvidence,
-        output: outputMetadataFromLogFiles(
-          stdoutCapture,
-          stderrCapture,
-          logPaths,
-        ),
-      });
+      terminalResolve(
+        tracker.settle({
+          ...payload,
+          ...output,
+          duration_ms: Date.now() - started,
+          wrapper: wrapperEvidence,
+          output: outputMetadataFromLogFiles(
+            stdoutCapture,
+            stderrCapture,
+            logPaths,
+          ),
+        }),
+      );
     };
 
     const checkForStart = () => {
-      const { stdout } = currentOutput();
-      const sessionId = extractAgentSessionId(normalizedAgent, stdout);
-      if (!sessionId) return false;
-      recordTrackedAgentSession({
-        tracking,
-        sessionId,
-        extraEnv: {
-          ...extraEnv,
-          ...(jobId ? { HELM_JOB_ID: jobId } : {}),
-          ...(runId ? { HELM_RUN_ID: runId } : {}),
-        },
-        pid: child.pid,
-        cwd,
-      });
-      finishStart({
-        status: "started",
-        session_id: sessionId,
-        signal_source: "stdout_session_id",
-        error: null,
-      });
+      currentOutput();
+      const signal = tracker.startSignal(child.pid);
+      if (!signal) return false;
+      if (signal.status === "failure") {
+        signalStartedProcessGroup(child.pid, "SIGTERM");
+      }
+      finishStart(signal);
       return true;
     };
 
@@ -752,14 +690,17 @@ export function launchAgentUntilStarted({
       });
     });
     child.on("close", (code, signal) => {
-      if (!startSettled) {
+      if (!startSettled && !checkForStart()) {
+        const early = tracker.settle({});
         finishStart(
-          exitBeforeSessionResult({
-            agent: normalizedAgent,
-            code,
-            stdout: currentOutput().stdout,
-            jobId: skipJobId,
-          }),
+          early.session_identity_status
+            ? early
+            : exitBeforeSessionResult({
+                agent: normalizedAgent,
+                code,
+                stdout: currentOutput().stdout,
+                jobId: skipJobId,
+              }),
         );
       }
       finishTerminal({
@@ -798,7 +739,14 @@ export function launchAgentUntilStarted({
   );
   const stdoutCapture = createBoundedTextCapture(captureBytes);
   const stderrCapture = createBoundedTextCapture(captureBytes);
-  const tracking = { agent: normalizedAgent };
+  const tracker = createIdentityTracker({
+    agent: normalizedAgent,
+    provider,
+    capture,
+    jobId: jobId || extraEnv?.HELM_JOB_ID,
+    runId: runId || extraEnv?.HELM_RUN_ID,
+    cwd,
+  });
   let startSettled = false;
   let terminalSettled = false;
   let startResolve;
@@ -848,15 +796,17 @@ export function launchAgentUntilStarted({
       stderrCapture.text(),
     );
     wrapperEvidence.memory = memory;
-    terminalResolve({
-      ...payload,
-      duration_ms: Date.now() - started,
-      stdout: stdoutCapture.text(),
-      stderr: stderrCapture.text(),
-      memory,
-      wrapper: wrapperEvidence,
-      output: outputMetadata(stdoutCapture, stderrCapture, logStreams),
-    });
+    terminalResolve(
+      tracker.settle({
+        ...payload,
+        duration_ms: Date.now() - started,
+        stdout: stdoutCapture.text(),
+        stderr: stderrCapture.text(),
+        memory,
+        wrapper: wrapperEvidence,
+        output: outputMetadata(stdoutCapture, stderrCapture, logStreams),
+      }),
+    );
   };
 
   const timer = setTimeout(
@@ -877,28 +827,18 @@ export function launchAgentUntilStarted({
   child.stdout.on("data", (d) => {
     stdoutCapture.append(d);
     appendLogChunk(logStreams, "stdout", d);
-    const stdout = stdoutCapture.text();
-    const sessionId = extractAgentSessionId(normalizedAgent, stdout);
-    if (!sessionId) return;
+    tracker.feed(d);
+    if (startSettled) return;
+    const signal = tracker.startSignal(child.pid);
+    if (!signal) return;
     clearTimeout(timer);
-    recordTrackedAgentSession({
-      tracking,
-      sessionId,
-      extraEnv: {
-        ...extraEnv,
-        ...(jobId ? { HELM_JOB_ID: jobId } : {}),
-        ...(runId ? { HELM_RUN_ID: runId } : {}),
-      },
-      pid: child.pid,
-      cwd,
-    });
+    if (signal.status === "failure") {
+      signalStartedProcessGroup(child.pid, "SIGTERM");
+    }
     finishStart({
-      status: "started",
-      session_id: sessionId,
-      signal_source: "stdout_session_id",
-      stdout,
+      ...signal,
+      stdout: stdoutCapture.text(),
       stderr: stderrCapture.text(),
-      error: null,
     });
   });
   child.stderr.on("data", (d) => {
@@ -931,13 +871,16 @@ export function launchAgentUntilStarted({
   child.on("close", (code, signal) => {
     clearTimeout(timer);
     if (!startSettled) {
+      const early = tracker.settle({});
       finishStart({
-        ...exitBeforeSessionResult({
-          agent: normalizedAgent,
-          code,
-          stdout: stdoutCapture.text(),
-          jobId: skipJobId,
-        }),
+        ...(early.session_identity_status
+          ? early
+          : exitBeforeSessionResult({
+              agent: normalizedAgent,
+              code,
+              stdout: stdoutCapture.text(),
+              jobId: skipJobId,
+            })),
         stdout: stdoutCapture.text(),
         stderr: stderrCapture.text(),
       });
@@ -962,7 +905,7 @@ function defaultResumeCommand(agent, sessionId) {
 
 function promoteClassifiedSession(agent, result, classification, cwd = null) {
   const sessionId = result.session_id || classification.session_id || null;
-  if (!sessionId) return result;
+  if (!sessionId || hasIdentityFailure(result)) return result;
   return {
     ...result,
     session_id: sessionId,
@@ -1032,19 +975,26 @@ function resolveSessionFromWrapperWindow(agent, wrapper) {
 // Session facts come from Tightbeam's session endpoints. The legacy files
 // the retired Helm hooks wrote are read only when Tightbeam cannot name the
 // session (one-release fallback); an ambiguous Tightbeam answer fails closed.
-async function recoverSessionStartIdentity(agent, result, cwd) {
+async function recoverSessionStartIdentity(
+  agent,
+  result,
+  { cwd, ...options } = {},
+) {
   const pid = result.wrapper?.pid || result.wrapper?.pgid || null;
   if (!pid) {
     return { ok: false, error: "wrapper_pid_missing", candidates: [] };
   }
   const range = wrapperTimeRange(result.wrapper);
-  const fromTightbeam = await resolveRunSessionFromTightbeam({
-    agent,
-    startedMs: range?.startedMs,
-    finishedMs: range?.finishedMs,
-    cwd: result.wrapper?.cwd || cwd,
-    pids: [result.wrapper?.pid, result.wrapper?.pgid],
-  });
+  const fromTightbeam = await resolveRunSessionFromTightbeam(
+    {
+      agent,
+      startedMs: range?.startedMs,
+      finishedMs: range?.finishedMs,
+      cwd: result.wrapper?.cwd || cwd,
+      pids: [result.wrapper?.pid, result.wrapper?.pgid],
+    },
+    options,
+  );
   if (fromTightbeam.ok) {
     const { session } = fromTightbeam;
     return {
@@ -1064,6 +1014,35 @@ async function recoverSessionStartIdentity(agent, result, cwd) {
   return byWindow.ok ? byWindow : resolved;
 }
 
+// Only evidence tied to the launched process counts against an identity: an endpoint its
+// own pid owns, or a legacy hook file in its pid ancestry. A session that merely fell in
+// the run's time window could belong to anything else running then.
+const ATTEMPT_BOUND_SOURCES = new Set(["tightbeam_owner_pid", "pid_ancestry"]);
+
+// The hook check runs on the start path, so a slow Tightbeam must not hold it (as the origin lookup).
+const HOOK_LOOKUP_TIMEOUT_MS = 2_000;
+
+// The session-start hook's identity for an adapter attempt that captured one, else null.
+async function readAttemptHookIdentity({ agent, finalized, runResult, cwd }) {
+  if (!finalized.session_id) return null;
+  const resolved = await recoverSessionStartIdentity(agent, runResult, {
+    cwd,
+    timeoutMs: HOOK_LOOKUP_TIMEOUT_MS,
+  }).catch(() => ({ ok: false }));
+  if (
+    !resolved.ok ||
+    !sessionStartedInsideWrapper(resolved.identity, runResult.wrapper)
+  ) {
+    return null;
+  }
+  // Window-only evidence is flagged: it can hold an identity back, never confirm or replace one.
+  return {
+    session_id: resolved.session_id,
+    runtime: resolved.runtime || null,
+    unbound: !ATTEMPT_BOUND_SOURCES.has(resolved.source),
+  };
+}
+
 async function promoteSessionStartIdentity(
   agent,
   result,
@@ -1073,7 +1052,7 @@ async function promoteSessionStartIdentity(
   if (result.status !== "success" || result.session_id) return result;
   const pid = result.wrapper?.pid || result.wrapper?.pgid || null;
   if (!pid) return result;
-  const resolved = await recoverSessionStartIdentity(agent, result, cwd);
+  const resolved = await recoverSessionStartIdentity(agent, result, { cwd });
   if (!resolved.ok) {
     return result;
   }
@@ -1083,12 +1062,16 @@ async function promoteSessionStartIdentity(
   if (resolved.runtime && resolved.runtime !== agent) {
     return result;
   }
-  recordTrackedAgentSession({
-    tracking: { agent },
+  writeAgentRunSession({
+    jobId: extraEnv?.HELM_JOB_ID,
+    runId: extraEnv?.HELM_RUN_ID,
     sessionId: resolved.session_id,
-    extraEnv,
+    agent,
     pid,
     cwd,
+    provider: agent,
+    actualRuntime: resolved.runtime || agent,
+    identityState: "confirmed",
   });
   return {
     ...result,
@@ -1213,7 +1196,15 @@ async function runFallbackCommand({
       memoryMode,
     },
   );
-  return withClassifiedStatus(fallbackAgent, result, cwd);
+  const classified = withClassifiedStatus(fallbackAgent, result, cwd);
+  confirmDirectRunIdentity({
+    agent: fallbackAgent,
+    args: spec.args,
+    result: classified,
+    cwd,
+    env: trackedEnv,
+  });
+  return classified;
 }
 
 async function runDirectAgentCommandWithFallback({
@@ -1253,6 +1244,14 @@ async function runDirectAgentCommandWithFallback({
     trackedEnv,
     cwd,
   );
+  confirmDirectRunIdentity({
+    agent,
+    args: captureArgs,
+    wrapper,
+    result: primary,
+    cwd,
+    env: trackedEnv,
+  });
   if (
     primary.status === "success" ||
     defaults.fallback_policy === "never" ||
@@ -1340,6 +1339,9 @@ async function runPreparedAdapter({
       sessionId: prepared.session_id,
       agent: adapter.name,
       cwd,
+      provider: adapter.name,
+      actualRuntime: prepared.runtime,
+      identityState: "provisional",
     });
   }
   const result = await runCommand(
@@ -1351,7 +1353,15 @@ async function runPreparedAdapter({
     trackedEnv,
     onSpawn,
     logPaths,
-    { appendLogs, trackAgentSession: { agent: selectedRuntime }, memoryMode },
+    {
+      appendLogs,
+      trackAgentSession: {
+        agent: selectedRuntime,
+        provider: adapter.name,
+        capture: prepared.session_id_spec?.capture,
+      },
+      memoryMode,
+    },
   );
   const sidecarAfter = prepared.sidecar
     ? snapshotSidecarIds(prepared.sidecar, cwd)
@@ -1366,28 +1376,26 @@ async function runPreparedAdapter({
     },
     { job },
   );
+  const hookIdentity = await readAttemptHookIdentity({
+    agent: selectedRuntime,
+    finalized,
+    runResult: result,
+    cwd,
+  });
   const identity = recordAdapterIdentityEvidence({
     adapter,
     job,
     prepared,
     finalized,
+    hookIdentity,
     runResult: result,
     cwd,
     env: trackedEnv,
+    confirmed: result.status === "success",
   });
   return {
     ...result,
-    session_id: identity.identity?.session_id || finalized.session_id,
-    resume_command:
-      identity.identity?.resume_command || finalized.resume_command,
-    resume_cwd: identity.identity?.resume_cwd || finalized.resume_cwd,
-    resume_confidence:
-      identity.identity?.confidence || finalized.resume_confidence,
-    resume_candidates: finalized.resume_candidates,
-    session_identity_status: identity.status,
-    session_identity_source: identity.identity?.source || null,
-    injected_via: prepared.injected_via,
-    strategy: prepared.strategy,
+    ...adapterSessionFields({ adapter, prepared, finalized, identity }),
   };
 }
 
@@ -1425,6 +1433,7 @@ async function runPreparedAdapterUntilStartedWithFallback({
     agentExecutionEnv: buildAgentExecutionEnv,
     launchAgentUntilStarted: launchUntilStarted,
     recordAdapterIdentityEvidence: recordIdentityEvidence,
+    readHookIdentity: readAttemptHookIdentity,
     snapshotSidecarIds: snapshotSidecars,
   });
   const primary = withClassifiedStatus(primaryAgent, primaryRaw, cwd);
@@ -1563,23 +1572,11 @@ function enrichWithAdapter({
       HELM_RUN_ID: prepared.run_id || "",
     },
   });
-  return {
-    session_id: identity.identity?.session_id || finalized.session_id,
-    resume_command:
-      identity.identity?.resume_command || finalized.resume_command,
-    resume_cwd: identity.identity?.resume_cwd || finalized.resume_cwd,
-    resume_confidence:
-      identity.identity?.confidence || finalized.resume_confidence,
-    resume_candidates: finalized.resume_candidates,
-    session_identity_status: identity.status,
-    session_identity_source: identity.identity?.source || null,
-    injected_via: prepared.injected_via,
-    strategy: prepared.strategy,
-  };
+  return adapterSessionFields({ adapter, prepared, finalized, identity });
 }
 
 export async function executeJob(storedJob, opts) {
-  // tldr-40: an Academy job that is not an explicit pin runs on its home's runtime now; a failed lookup launches nothing.
+  // An Academy job that is not an explicit pin runs on its home's runtime now; a failed lookup launches nothing.
   const { job, failure } = await resolveAcademyRuntimeAtRun(storedJob, opts);
   if (failure) return failure;
   const adapter = resolveAdapter(job);

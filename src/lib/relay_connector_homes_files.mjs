@@ -1,4 +1,4 @@
-// File side of the connector's home and lease sync (acad-43 contract): reads R/agents.json (Academy) and
+// File side of the connector's home and lease sync: reads R/agents.json (Academy) and
 // R/channels.json (the tldr daemon), writes R/homes.json and R/leases.json atomically, 0600.
 // R = <state root>/relay/. A file that is missing is "nothing to say"; a broken one is reported, never trusted.
 import fs from "node:fs";

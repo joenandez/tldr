@@ -12,6 +12,12 @@ import { pullAndApply } from "./relay_connector_inbound.mjs";
 import { createLink } from "./relay_connector_link.mjs";
 import { pruneDue } from "./relay_connector_map.mjs";
 import { outboundNow, outboundTick } from "./relay_connector_pump.mjs";
+import {
+  readTokenFile,
+  setLink,
+  tokenFileOf,
+  TOKEN_CODES,
+} from "./relay_connector_token.mjs";
 
 export const EX_CONFIG = 78;
 export const REPAIR = "re-enroll this machine: tightbeam relay enroll --force";
@@ -103,9 +109,23 @@ function logWelcome(ctx, welcome, started) {
     });
 }
 
+// The signed-issuer token, read fresh on every connect; null for a local host. A missing file never connects.
+function currentToken(ctx) {
+  if (ctx.host.issuer !== true) return null;
+  const token = readTokenFile(tokenFileOf(ctx));
+  if (!token)
+    throw Object.assign(new Error("the relay token file is missing or empty"), {
+      code: "token_missing",
+    });
+  return token;
+}
+
 async function connectLink(ctx) {
   const { host } = ctx;
+  const token = currentToken(ctx);
+  ctx.sentToken = token;
   const link = createLink({
+    token,
     url: relayWsUrl(host.relay_url),
     hostId: host.host_id,
     sign: (nonce) => signHello(ctx.stateRoot, host.host_id, nonce),
@@ -121,6 +141,7 @@ async function connectLink(ctx) {
     onWelcome: (welcome) => applyPeers(ctx, welcome.peers),
     onClose: (reason, relayError) => {
       ctx.homes.markDown();
+      ctx.waker.wake(); // end the session now, not at the next tick
       ctx.log({
         event: "relay_disconnected",
         status: "closed",
@@ -137,6 +158,7 @@ async function connectLink(ctx) {
     headSeq: welcome.head_seq,
     express: null,
   });
+  setLink(ctx, "connected");
   ctx.homes.onConnect();
   ctx.parked.clear(); // re-read from the ack cursor: a parked mail parks again at once
   applyPeers(ctx, welcome.peers);
@@ -146,12 +168,17 @@ async function connectLink(ctx) {
 const FATAL_RELAY = {
   revoked: "the relay revoked this host",
   auth_failed: "the relay refused this host's signature",
+  key_rotated: "another install took this host's identity",
 };
 
 function fatalFor(error) {
   if (error instanceof Fatal) return error;
   const message = FATAL_RELAY[error.code];
-  return message ? new Fatal(error.code, message, { hint: REPAIR }) : null;
+  // key_rotated: the old install cannot repair itself, so a supervisor must not restart it (78).
+  const exitCode = error.code === "key_rotated" ? EX_CONFIG : 1;
+  return message
+    ? new Fatal(error.code, message, { hint: REPAIR, exitCode })
+    : null;
 }
 
 // duplicate_host is often our own previous socket still inside the relay's 20 s liveness window, so
@@ -188,6 +215,22 @@ function otherEnd(ctx, state, error) {
   return wait;
 }
 
+// The relay refused the token (or the file is missing): wait for a new token, not for the relay. The log
+// line carries the code only. Returns when the file (re-read from host.json each poll) holds bytes other
+// than the ones last refused, or after tokenRetrySameMs with the same bytes (the relay's side may be fixed).
+async function tokenWait(ctx, code) {
+  const refused = code === "token_missing" ? null : ctx.sentToken;
+  setLink(ctx, "token_wait", code);
+  ctx.log({ event: "relay_token_wait", status: "waiting", result: { code } });
+  const since = Date.now();
+  while (!ctx.signal.aborted) {
+    await ctx.waker.wait(ctx.config.tokenPollMs);
+    const now = readTokenFile(tokenFileOf(ctx));
+    if (now && now !== refused) return;
+    if (now && Date.now() - since >= ctx.config.tokenRetrySameMs) return;
+  }
+}
+
 // One connect + session; returns how long to wait before the next attempt.
 async function attempt(ctx, state) {
   try {
@@ -198,10 +241,21 @@ async function attempt(ctx, state) {
       duplicateDelay: null,
     });
     await session(ctx);
+    // A relay error frame on an idle link (key_rotated, token_revoked) found no waiter: raise it here.
+    const code = ctx.signal.aborted ? null : ctx.link.errorCode;
+    if (code) throw Object.assign(new Error(`relay: ${code}`), { code });
     return state.delay;
   } catch (error) {
     const fatal = fatalFor(error);
-    if (fatal) throw fatal;
+    if (fatal) {
+      setLink(ctx, "fatal", fatal.code);
+      throw fatal;
+    }
+    if (TOKEN_CODES.has(error.code)) {
+      await tokenWait(ctx, error.code);
+      return 0;
+    }
+    setLink(ctx, "disconnected", error.code ?? "error");
     return error.code === "duplicate_host"
       ? duplicateDelay(ctx, state, error)
       : otherEnd(ctx, state, error);

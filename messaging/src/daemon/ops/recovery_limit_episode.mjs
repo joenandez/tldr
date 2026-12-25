@@ -1,4 +1,4 @@
-// tldr-7 `recovery limit-ended`: the limit episode a run judges every session against. It comes from tldr's own
+// `recovery limit-ended`: the limit episode a run judges every session against. It comes from tldr's own
 // refusal records, and is widened by the transcript stops of the sessions that hold open work.
 
 const HOUR_MS = 60 * 60 * 1000;

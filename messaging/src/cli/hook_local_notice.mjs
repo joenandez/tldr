@@ -162,7 +162,7 @@ function claimUnseen(paths, isShown, notices) {
  */
 export function readUnseenNotices(paths, session) {
   const watermark = readWatermark(paths);
-  // Before the notice tail: a row compacted away after this snapshot belongs to a line the tail read no longer sees (ac-jfv.255).
+  // Before the notice tail: a row compacted away after this snapshot belongs to a line the tail read no longer sees.
   const isShown = shownSnapshot(paths);
   const owned = watermark ? safeOwnedNotices(paths, session) : [];
   const eligible = session.subagent

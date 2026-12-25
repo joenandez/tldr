@@ -2,7 +2,7 @@ import { createSkipWarner } from "./daemon_lane_skip_warn.mjs";
 import { createWatermarkWakeLane } from "./daemon_urgent_wake.mjs";
 import { runDaemonOutboundSequence } from "./daemon_mail_child_phases.mjs";
 
-// The answer email lane (tier 1, ac-jfv.74.1): an answer to the user must not wait behind the
+// The answer email lane (tier 1): an answer to the user must not wait behind the
 // ordinary outbound lane, which sleeps 10 s between ticks and cannot interrupt a send in flight.
 // This lane wakes on the user-route watermark (or its 30 s fallback, daemon_urgent_wake.mjs) and
 // runs an answer-only drain child: claims `--tier 1` until claim_held, nothing else. One tick at a

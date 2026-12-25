@@ -101,7 +101,7 @@ export async function inviteOwner(ctx, channelId) {
 
 // The sender's agent channel key, or "" when it has no Academy name. Keyed by
 // the sending endpoint, never its principal: one principal (runtime + cwd) can
-// hold endpoints for several agents (ac-3c33t). The claim carries the endpoint's
+// hold endpoints for several agents. The claim carries the endpoint's
 // own name; a claim without the field falls back to the endpoint lookup.
 async function senderKey(ctx, message) {
   if ("sender_academy_agent_name" in message) {

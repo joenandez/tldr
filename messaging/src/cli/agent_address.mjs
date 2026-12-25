@@ -241,7 +241,7 @@ async function threadsShared(ctx, row) {
   return shared;
 }
 
-// Siblings (acad-48 T2): sessions that hold open work under one parent work, or a parent and the session
+// Siblings: sessions that hold open work under one parent work, or a parent and the session
 // holding its child work, are not unrelated; the daemon answers from the work they hold. true/false is the
 // daemon's verdict; null (a read that failed) never blocks, like an unreadable thread list.
 async function siblingOfCaller(ctx, row) {

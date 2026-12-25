@@ -5,6 +5,7 @@
 //     `academy list --slack-rows` on the caller's PATH. The match is on the rows'
 //     cwd, never a path pattern: an agent id can differ from its name.
 //   lookupAcademyAgent: resolves `academy:<name>` with `academy list --agent-row`.
+//   homeFileReader: an agent's home and the runtime its agent.yaml names, with no process start.
 
 import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -82,11 +83,9 @@ const canonicalFolder = (folder) => {
 // managed launches. Recognize Academy's ownership marker and roster root,
 // including unmarked homes created before the marker was introduced.
 export function isAcademyHome(cwd, env = process.env) {
-  const root =
-    env.AGENTS_ROOT || path.join(env.HOME || homedir(), ".academy", "agents");
   return (
     fs.existsSync(path.join(cwd, ".academy-agent.json")) ||
-    path.dirname(canonicalFolder(cwd)) === canonicalFolder(root)
+    path.dirname(canonicalFolder(cwd)) === canonicalFolder(rosterRoot(env))
   );
 }
 
@@ -103,6 +102,87 @@ export function academyAgentAt(cwd) {
   return (
     agents.find((agent) => canonicalFolder(agent.cwd) === here)?.name ?? null
   );
+}
+
+// Academy's agent.yaml spellings and the tokens its agent row answers with.
+const RUNTIME_BY_YAML = new Map([
+  ["claude_code", "claude-code"],
+  ["codex", "codex"],
+  ["copilot", "copilot"],
+  ["pi", "pi"],
+]);
+
+// The last top-level `key:` line wins, unquoted: the value Academy's own reader takes.
+const yamlScalar = (text, key) =>
+  text
+    .split(/\r?\n/)
+    .findLast((line) => line.startsWith(`${key}:`))
+    ?.slice(key.length + 1)
+    .trim()
+    .replace(/^["']|["']$/g, "");
+
+const homeYaml = (dir) => {
+  try {
+    return fs.readFileSync(path.join(dir, "agent.yaml"), "utf8");
+  } catch {
+    return ""; // Unreadable: Academy is asked, and its failure is the one logged.
+  }
+};
+
+/**
+ * Whether a session of `name` in `cwd` sits in what claims to be its own home, so that folder must still be the home. A repo,
+ * or a home whose agent.yaml names another agent, is only where the session works. The marker file is not asked: it keeps the
+ * folder's first name after a rename.
+ */
+export const claimsHome = (name, cwd, env = process.env) =>
+  isAcademyHome(cwd, env) &&
+  (yamlScalar(homeYaml(cwd), "name") || name) === name;
+
+const rosterRoot = (env) =>
+  env.AGENTS_ROOT || path.join(env.HOME || homedir(), ".academy", "agents");
+
+// Every home in the roster by Academy's own rule: a real folder (no link) with an agent-name spelling, so a backup or a
+// deleted home never counts. The folder can differ from the agent's name.
+function rosterHomes(root) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    // No roster: Academy is asked, and its failure is the one logged.
+  }
+  return entries
+    .filter((entry) => entry.isDirectory() && ACADEMY_NAME_RE.test(entry.name))
+    .map((entry) => path.join(root, entry.name))
+    .map((dir) => ({ dir, text: homeYaml(dir) }));
+}
+
+/**
+ * A reader of the home and runtime agent.yaml gives an agent, for a session in `cwd`: null when only Academy can say (no
+ * file, another name, two homes with the name, or no runtime it lists). A folder that claims to be the agent's home answers
+ * alone; for any other the roster is searched, read at most once per reader. Make a new reader for each tick, so a switch
+ * shows at once.
+ * It is the whole of Academy's answer today; if Academy ever picks a runtime from anything else, this must go.
+ * @returns {(name: string, cwd: string) => {cwd: string, runtime: string}|null}
+ */
+export function homeFileReader(env = process.env) {
+  const root = rosterRoot(env);
+  let roster = null;
+  const candidates = (name, cwd) => {
+    if (!claimsHome(name, cwd, env)) return (roster ??= rosterHomes(root));
+    const inRoster =
+      path.dirname(canonicalFolder(cwd)) === canonicalFolder(root);
+    return inRoster ? [{ dir: cwd, text: homeYaml(cwd) }] : [];
+  };
+  return (name, cwd) => {
+    const homes = candidates(name, cwd).filter(
+      // Academy's rule: a home with no name of its own goes by its folder.
+      ({ dir, text }) =>
+        (yamlScalar(text, "name") || path.basename(dir)) === name,
+    );
+    if (homes.length !== 1) return null;
+    const runtime = RUNTIME_BY_YAML.get(yamlScalar(homes[0].text, "runtime"));
+    return runtime ? { cwd: homes[0].dir, runtime } : null;
+  };
 }
 
 function usableAcademyRow(row, name) {
@@ -162,7 +242,7 @@ export async function lookupAcademyAgentAt(
   // A spawn failure or timeout is not a refusal from the directory.
   if (ran.error) throw ran.error;
   const row = checkedAgentRow(name, ran, log);
-  // A null cwd asks by name alone (Helm run time: the job does not know the home's folder).
+  // A null cwd asks by name alone: the caller holds no folder that claims to be the home (a Helm job, a session in a repo).
   if (
     cwd !== null &&
     fs.realpathSync.native(row.cwd) !== fs.realpathSync.native(cwd)

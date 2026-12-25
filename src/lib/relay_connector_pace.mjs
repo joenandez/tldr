@@ -7,7 +7,7 @@
 //     committed ahead of the page, newest first, still paced and only when no earlier mail of its conversation
 //     is waiting (per-conversation order holds: the last mail seen of a thread must be committed or rejected, and
 //     the thread not parked). The page still commits everything, in order, and acks it.
-// A short page (normal traffic) is never paced. A SIGTERM ends the pause within one slice (L7).
+// A short page (normal traffic) is never paced. A SIGTERM ends the pause within one slice.
 /* eslint-disable no-await-in-loop -- slices and candidates run one after the other by design */
 import { wakeNeeded } from "../../messaging/src/protocol/relay_wire.mjs";
 import { applyOrPark } from "./relay_connector_park.mjs";

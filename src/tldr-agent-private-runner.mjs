@@ -12,6 +12,7 @@ import {
   OUTBOUND_SEND_BUDGET_MS,
   drainOutboundDeliveries,
 } from "./lib/outbound_drain.mjs";
+import { inboxKeyRefusal } from "./lib/daemon_broker_inbox_key.mjs";
 import { fail, output, parseArgs } from "./lib/json_io.mjs";
 import { resolveDaemonCommandScope } from "./lib/tldr_agent_daemon_scope.mjs";
 import { tldrAgentPhaseTimeout } from "./lib/tldr_agent_daemon_phase_timeouts.mjs";
@@ -21,7 +22,7 @@ export { MAX_OUTBOUND_DELIVERIES_PER_POLL, OUTBOUND_SEND_BUDGET_MS };
 const CHANNEL_POLL_VERB = "__tldr-agent-channel-poll";
 
 const DEFAULT_OUTBOUND_TIMEOUT_MS = 120000;
-// outbound: the ordinary drain, tier 2 only. answer: the answer lane's drain (ac-jfv.74.1), tier 1
+// outbound: the ordinary drain, tier 2 only. answer: the answer lane's drain, tier 1
 // only, no inbox. (Tier 0 notices have their own warm child, email_notice_child.mjs.) No mode:
 // every tier and the inbox, for a one-shot run.
 const MODES = new Set(["outbound", "inbound", "answer"]);
@@ -108,7 +109,7 @@ export async function loadPollDependencies() {
 
 // The inbound poll of a strict channel lease ends at TLDR_CHANNEL_LEASE_DEADLINE_MS
 // (set by the daemon from leases.json): none starts after it, a running one is
-// held to it. null when no lease deadline applies (acad-43).
+// held to it. null when no lease deadline applies.
 export function leaseDeadlineFor(mode, env = process.env) {
   const ms = Number(env.TLDR_CHANNEL_LEASE_DEADLINE_MS);
   const inbound = mode !== "outbound" && mode !== "answer";
@@ -123,12 +124,19 @@ export async function pollChannel({
   env = process.env,
 }) {
   const leaseEndMs = leaseDeadlineFor(mode, env);
-  if (leaseEndMs !== null && Date.now() >= leaseEndMs) {
+  // A lease that has ended, or (macOS) a bound inbox the broker no longer has, ends the poll before it
+  // starts; the lease is checked again after the async verification.
+  const expired = () => leaseEndMs !== null && Date.now() >= leaseEndMs;
+  const skipped = expired()
+    ? "lease_expired"
+    : ((await inboxKeyRefusal(mode, env, dependencies)) ??
+      (expired() ? "lease_expired" : null));
+  if (skipped) {
     process.stderr.write(
-      `${JSON.stringify({ event: "channel_lease_gate", status: "warn", params: { channel: "email" }, result: { action: "poll_not_started", reason: "lease_deadline_passed" } })}\n`,
+      `${JSON.stringify({ event: "channel_lease_gate", status: "warn", params: { channel: "email" }, result: { action: "poll_not_started", reason: skipped === "lease_expired" ? "lease_deadline_passed" : skipped } })}\n`,
     );
     // A skip, never an ok inbound result: the daemon must not count it as a poll.
-    return withScope(scope, { skipped: "lease_expired" });
+    return withScope(scope, { skipped });
   }
   if (mode !== undefined && !MODES.has(mode)) {
     throw Object.assign(new Error(`Unknown channel poll mode: ${mode}`), {

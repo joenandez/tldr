@@ -1,6 +1,8 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 
+import { delegationFor } from "../provider_delegation.mjs";
+
 // The real cwd when it is inside the agent dir, else null.
 function realCwdInside(cwd, dir) {
   try {
@@ -19,8 +21,10 @@ const HELM_RUNTIME = {
   claude: "claude",
 };
 export const helmRuntimeOf = (name) => HELM_RUNTIME[name] ?? name;
-// The runtimes the academy adapter has a launch variant for; anything else is stored as no runtime (resolved at run time).
-const LAUNCHABLE = new Set(["claude", "codex", "copilot"]);
+// The runtimes the academy adapter has a launch variant for (its delegates.runtimes); anything else is stored as no
+// runtime (resolved at run time).
+const launchable = (runtime) =>
+  delegationFor("academy").runtimes.includes(runtime);
 
 export function runtimeFromAgentYaml(dir) {
   let yaml = "";
@@ -42,7 +46,7 @@ export function runtimeFromAgentYaml(dir) {
 // agent.yaml. Returns the provider fields to merge in, or null when env, cwd or
 // provider say leave the job alone. academy_runtime_source keeps a named
 // runtime ("explicit", the only pin) apart from one read from agent.yaml
-// ("inferred"); a run resolves an inferred or unstamped record from its home at run time (tldr-40).
+// ("inferred"); a run resolves an inferred or unstamped record from its home at run time.
 export function academyProviderDefault(
   cwd,
   requested = null,
@@ -56,8 +60,8 @@ export function academyProviderDefault(
   const realCwd = eligible ? realCwdInside(cwd, dir) : null;
   if (!realCwd) return null;
   const named = requested ?? runtimeFromAgentYaml(dir);
-  // An inferred runtime no variant can launch (pi) is not pinned: the run resolves the home's runtime itself.
-  const runtime = LAUNCHABLE.has(named) ? named : null;
+  // An inferred runtime no variant can launch is not pinned: the run resolves the home's runtime itself.
+  const runtime = launchable(named) ? named : null;
   process.stderr.write(
     `${JSON.stringify({ ts: new Date().toISOString(), level: "info", event: "academy_provider_defaulted", params: { agent, runtime, cwd: realCwd, from: requested ?? "none" } })}\n`,
   );
@@ -71,7 +75,7 @@ export function academyProviderDefault(
   };
 }
 
-// A runtime the caller names is a pin they chose; "null" clears both (ops-46).
+// A runtime the caller names is a pin they chose; "null" clears both.
 export function explicitAcademyRuntime(value) {
   const runtime = value === "null" ? null : value;
   return {

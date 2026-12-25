@@ -17,7 +17,7 @@ export const NON_EXPORTED_TABLES = Object.freeze({
   import_manifests:
     "the target root's own import provenance and idempotency ledger; carrying a source root's manifests would make the target claim imports it never applied",
   holder_stall_watermark:
-    "this root's stalled-holder catch-all install line (ac-4p2j0), not application content",
+    "this root's stalled-holder catch-all install line, not application content",
   conversation_events:
     "live runtime event stream (turn events, message deltas), compacted when the final message lands (conversation.events.v1); transient by design, not application content",
   conversation_event_heads:

@@ -10,6 +10,7 @@ function identityFromAdapter(finalized = {}, prepared = {}) {
   return {
     session_id: sessionId,
     thread_id: nonEmpty(finalized.thread_id) || sessionId,
+    runtime: nonEmpty(finalized.runtime),
     resume_command: finalized.resume_command || null,
     resume_cwd: finalized.resume_cwd || null,
     confidence: finalized.resume_confidence || (minted ? "high" : null),
@@ -24,14 +25,41 @@ function identityFromHook(hook = {}) {
   return {
     session_id: sessionId,
     thread_id: nonEmpty(hook.thread_id) || sessionId,
+    runtime: nonEmpty(hook.runtime),
     resume_command: hook.resume_command || null,
     resume_cwd: hook.resume_cwd || null,
     confidence: hook.confidence || "medium",
     source: "session_start_hook",
     evidence_path: hook.evidence_path || null,
+    // Found only by the run's time window: nothing ties it to this attempt.
+    unbound: hook.unbound === true,
   };
 }
 
+const identitiesDiffer = (adapter, hook) =>
+  adapter.session_id !== hook.session_id ||
+  adapter.thread_id !== hook.thread_id ||
+  Boolean(adapter.runtime && hook.runtime && adapter.runtime !== hook.runtime);
+
+// A typed capture failure (malformed, conflicting or foreign records) stores no identity;
+// so does an adapter identity that differs from the hook's in id, thread or runtime.
+function captureProblem(finalized, adapterIdentity, hook) {
+  const typed = finalized.identity_failure;
+  if (typed) {
+    return { status: typed.status, reason: typed.reason, candidates: [] };
+  }
+  if (!adapterIdentity || !hook || !identitiesDiffer(adapterIdentity, hook)) {
+    return null;
+  }
+  return {
+    status: "conflict",
+    reason: "session_identity_conflict",
+    candidates: [adapterIdentity, hook],
+  };
+}
+
+// An unbound hook (matched by time window only) is never an identity source and never a
+// conflict: when it disagrees with the captured identity, that identity stays provisional.
 export function mergeAdapterSessionIdentity({
   finalized = {},
   prepared = {},
@@ -39,22 +67,16 @@ export function mergeAdapterSessionIdentity({
   sessionRequired = true,
 } = {}) {
   const adapterIdentity = identityFromAdapter(finalized, prepared);
-  const hook = identityFromHook(hookIdentity);
-  if (
-    adapterIdentity &&
-    hook &&
-    (adapterIdentity.session_id !== hook.session_id ||
-      adapterIdentity.thread_id !== hook.thread_id)
-  ) {
-    return {
-      ok: false,
-      status: "conflict",
-      reason: "session_identity_conflict",
-      identity: null,
-      candidates: [adapterIdentity, hook],
-    };
-  }
-  const identity = adapterIdentity || hook;
+  const found = identityFromHook(hookIdentity);
+  const hook = found?.unbound ? null : found;
+  const broken = captureProblem(finalized, adapterIdentity, hook);
+  if (broken) return { ok: false, identity: null, ...broken };
+  const identity = adapterIdentity
+    ? {
+        ...adapterIdentity,
+        runtime: adapterIdentity.runtime || hook?.runtime || null,
+      }
+    : hook;
   if (!identity) {
     return {
       ok: !sessionRequired,
@@ -66,10 +88,18 @@ export function mergeAdapterSessionIdentity({
       candidates: [],
     };
   }
+  const unconfirmed = Boolean(
+    adapterIdentity &&
+      found?.unbound &&
+      identitiesDiffer(adapterIdentity, found),
+  );
   return {
     ok: true,
     status: "resolved",
-    reason: "session_identity_resolved",
+    reason: unconfirmed
+      ? "session_identity_hook_unbound_mismatch"
+      : "session_identity_resolved",
+    unconfirmed,
     identity,
     candidates: [adapterIdentity, hook].filter(Boolean),
   };

@@ -1,4 +1,4 @@
-// The hook CLI's half of the ack-first gate (ac-jfv.156). State and refusal
+// The hook CLI's half of the ack-first gate. State and refusal
 // copy live in protocol/; this module turns the local files into a refusal
 // (exit 2) or an open gate before a main-session tool call.
 //

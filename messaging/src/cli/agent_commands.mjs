@@ -10,7 +10,8 @@ import { TextDecoder } from 'node:util';
 import { confirmationWarning, formatAddress, parseRecipient, resolveAgentAddress, routedRecipient } from './agent_address.mjs';
 import { requireLocalOnly, resolveRemoteAddress } from './remote_address.mjs';
 import { sendFollowUp } from './agent_follow_up.mjs';
-import { ackPending, allRoutesWithOrigin, isRequester, replyOnWork, requesterReplies, requireSlackAdded } from './agent_reply_flow.mjs';
+import { holdsAsDelegate, owesUserAck } from './agent_reply_child_work.mjs';
+import { allRoutesWithOrigin, isRequester, replyOnWork, requesterReplies, requireSlackAdded, stillLive } from './agent_reply_flow.mjs';
 import { delegateAt, parseWakeAt } from './agent_delegate_at.mjs';
 import { budgetEffectFields, isUserWork, messageWork, parseWorkTarget, parseWorkVerb, quietLabel } from './agent_budget.mjs';
 import { ACADEMY_NAME_RE } from '../integrations/academy_directory.mjs';
@@ -28,7 +29,7 @@ import { deliveryStepFor } from '../protocol/delivery_step.mjs';
 import { routeOpenTo, slackChannelAdded } from '../protocol/session_env.mjs';
 import { parseWaitTimeout, readActionStore, waitForAgent } from './agent_wait.mjs';
 import { ackGateReceivedBefore, recordAckGateAfter, recordAckGateClosed, recordAckGateReplied } from './agent_wait_notice.mjs';
-import { parseNudge, parseOperatorFlags, parseSupersede } from './agent_operator_parse.mjs';
+import { parseNudge, parseOperatorFlags, parseStatusTarget, parseSupersede } from './agent_operator_parse.mjs';
 import { parseEvents, parseInterrupt, readMessageKey, withMessageKey } from './agent_events_parse.mjs';
 import { channelSelection, commitAddress, lookupReplay, replayedRequest, requestShape } from './agent_action_replay.mjs';
 import { channelDeliveriesOf, channelStates, deliveryOutcome, skippedNote, TERMINAL_CHANNEL_STATES } from './channel_outcome.mjs';
@@ -279,9 +280,7 @@ function parseAgentArguments(argv, { actionId: suppliedActionId, stateRoot, env 
       usage(error.message, command);
     }
   } else if (command === 'status') {
-    parsed.workId = takeFlag(args, 'work');
-    parsed.messageId = takeFlag(args, 'message');
-    if (Boolean(parsed.workId) === Boolean(parsed.messageId)) usage('status requires exactly one of --work or --message');
+    parseStatusTarget(args, parsed, { takeFlag, takeMany, usage });
   }
   if (command === 'send' || command === 'reply') parsed.messageKey = readMessageKey(args, { takeFlag, usage }, env);
   if (['send', 'reply', 'complete', 'status'].includes(command)) {
@@ -420,7 +419,7 @@ export async function selectedOutboundChannels(client, channels) {
   }
   const unavailable = requested.find((selector) => !available.includes(selector));
   if (unavailable) {
-    throw new AgentCommandError('channel_unavailable', `channel selector "${unavailable}" is unavailable`);
+    throw new AgentCommandError('channel_unavailable', `channel selector "${unavailable}" is unavailable; live channels: ${available.join(', ') || 'none'}`);
   }
   return requested;
 }
@@ -522,7 +521,7 @@ function debugLog(fields) {
 // Additive `--json` identity: existing fields stay; resolved, thread_id, and the route join them.
 function withResolvedRecipient(response, target, confirmationText, result) {
   const warning = confirmationWarning(target.resolved);
-  const unrelated = target.unrelated_warning; // ac-hii1w: a send to a session that shares no thread
+  const unrelated = target.unrelated_warning; // A send to a session that shares no thread
   return { ...response, resolved: target.resolved, thread_id: response.conversation_id, ...routeFields(result), ...(warning ? { confirmation_warning: warning } : {}), ...(unrelated ? { unrelated_session_warning: unrelated } : {}), confirmation: unrelated ? `${confirmationText}\nWarning: ${unrelated}` : confirmationText };
 }
 
@@ -597,7 +596,7 @@ function selectCustodiedWork(chain, session, requestedWorkId) {
     ? [named]
     : nodes.filter((node) => node.status === 'open' && node.custodian_endpoint_id === session.endpoint_id);
   if (matches.length !== 1 || matches[0].status !== 'open' || matches[0].custodian_endpoint_id !== session.endpoint_id) {
-    const closed = closedWorkError(chain, session, requestedWorkId); // closed work is not lost custody (ac-2ih35)
+    const closed = closedWorkError(chain, session, requestedWorkId); // closed work is not lost custody
     if (closed) throw closed;
     // lifecycle.view does not grant an adapter the missing action intent:
     // retry refuses a healthy owner while switch deliberately displaces one.
@@ -796,7 +795,7 @@ export function workNotFound(message = 'no visible work matches that handle') {
 }
 
 export async function workChain(client, workId) {
-  // The daemon resolves any work id to its own chain; an app-wide fallback would exceed the frame limit (ac-jfv.28).
+  // The daemon resolves any work id to its own chain; an app-wide fallback would exceed the frame limit.
   const view = await client.request('lifecycle.view', { root_obligation_id: workId });
   if (Array.isArray(view.chains) && view.chains.length === 1) return view.chains[0];
   throw workNotFound();
@@ -804,11 +803,11 @@ export async function workChain(client, workId) {
 
 export async function runWorkCommand(client, session, command, chain, operation = command.command) {
   const node = operation === 'cancel' ? await authorizeRequesterOrHolderCancel(client, chain, session) : selectCustodiedWork(chain, session, command.workId);
-  const terminalOriginMessageId = (operation === 'complete' || operation === 'cancel' || command.command === 'reply' || command.wakeAt || node.role === 'attempt' /* a delegate's update keeps the participant path */) && typeof chain.user_origin_message_id === 'string' ? chain.user_origin_message_id : null;
+  const terminalOriginMessageId = (operation === 'cancel' || node.role !== 'delegation' /* a delegate reports to its delegator, never the user */) && typeof chain.user_origin_message_id === 'string' ? chain.user_origin_message_id : null;
   // The requester chose these selectors at open time; this completer's own Slack opt-in still decides.
-  const storedChannels = operation === 'complete' ? chain.notification?.channel_selectors?.filter((selector) => selector !== 'slack' || slackChannelAdded(process.env.ACADEMY_AGENT_NAME)) : null;
-  const notificationChannels = command.body === null ? null : storedChannels?.length ? storedChannels : terminalOriginMessageId ? await allRoutesWithOrigin(client, session, terminalOriginMessageId) : null; // a bodyless complete is silent
-  if (operation === 'complete' && command.notify === 'user' && !chain.notification?.channel_selectors) {
+  const storedChannels = operation === 'complete' && node.role !== 'delegation' ? chain.notification?.channel_selectors?.filter((selector) => selector !== 'slack' || slackChannelAdded(process.env.ACADEMY_AGENT_NAME)) : null;
+  const notificationChannels = command.body === null ? null : storedChannels?.length ? await stillLive(client, storedChannels) : terminalOriginMessageId ? await allRoutesWithOrigin(client, session, terminalOriginMessageId) : null; // a bodyless complete is silent
+  if (operation === 'complete' && command.notify === 'user' && !storedChannels) {
     throw new AgentCommandError('notification_not_registered', 'this work was not opened with --notify user');
   }
   const effect =
@@ -982,7 +981,7 @@ async function runAgentCommandOnce(client, session, command) {
       idempotency_key: commitKey('reply', command, 'message'),
       channel_selectors: selectors,
       ...(awaitReply ? { await_reply: true } : {}),
-      obligation_effect: effect, ...(effect.type === 'none' && workId ? { metadata: { reply_expected: true } } : {}), // only a requester's reply-required reply (ac-jfv.158)
+      obligation_effect: effect, ...(effect.type === 'none' && workId ? { metadata: { reply_expected: true } } : {}), // only a requester's reply-required reply
     });
     if (selectors.length > 0) {
       if (command.waitDeliveryMs) return correspondenceResult(result, { subject: message.conversation_subject ?? null, noReply: command.noReply, workId });
@@ -1022,8 +1021,9 @@ async function runAgentCommandOnce(client, session, command) {
   }
   if (command.command === 'ack') {
     const chain = await workChain(client, command.workId);
-    const closed = closedWorkError(chain, session, command.workId); // a finished node too (ac-2ih35)
+    const closed = closedWorkError(chain, session, command.workId); // a finished node too
     if (closed) throw closed;
+    if (holdsAsDelegate(chain, session, command.workId)) return runWorkCommand(client, session, command, chain, 'update'); // a delegate acks its delegator, never the user
     if (
       chain.status === 'done'
       || typeof chain.ack_due_at !== 'string'
@@ -1043,7 +1043,7 @@ async function runAgentCommandOnce(client, session, command) {
       conversation_id: chain.conversation_id,
       in_reply_to_message_id: chain.ack_message_id,
       body: command.body,
-      idempotency_key: command.keyAs ? commitKey(command.keyAs.command, command.keyAs, 'message') : command.ackFor ? commitKey(command.ackFor, { ...command, command: command.ackFor, ackFor: undefined }, 'message') : commitKey('ack', command, 'message'), // an ack for update/reply/delegate keys as that verb: its retry, once acked, runs as that verb (a reply as typed, ac-jfv.332)
+      idempotency_key: command.keyAs ? commitKey(command.keyAs.command, command.keyAs, 'message') : command.ackFor ? commitKey(command.ackFor, { ...command, command: command.ackFor, ackFor: undefined }, 'message') : commitKey('ack', command, 'message'), // an ack for update/reply/delegate keys as that verb: its retry, once acked, runs as that verb (a reply as typed)
       channel_selectors: await allRoutesWithOrigin(client, session, chain.ack_message_id),
       obligation_effect: {
         type: 'update', obligation_id: attempt.obligation_id, generation: attempt.generation,
@@ -1099,7 +1099,7 @@ async function runAgentCommandOnce(client, session, command) {
   if (command.command === 'transfer') return runTransfer(client, session, { command, workChain, selectCustodiedWork, resolveAgent, commitKey, exactConfirmation });
   if (command.command === 'accept' || command.command === 'decline') {
     const chain = await workChain(client, command.workId);
-    if (command.command === 'decline' && isUserWork(chain) && !(chain.delegations ?? []).some((node) => node.obligation_id === command.workId)) return runAgentCommandOnce(client, session, { ...command, command: 'complete', outcome: 'failure', keyAs: command }); // ac-9akau: declining a user request is its negative result
+    if (command.command === 'decline' && isUserWork(chain) && !(chain.delegations ?? []).some((node) => node.obligation_id === command.workId)) return runAgentCommandOnce(client, session, { ...command, command: 'complete', outcome: 'failure', keyAs: command }); // Declining a user request is its negative result
     const delegation = selectOfferedDelegation(chain, session, command.workId);
     const result = await client.request('message.commit', {
       sender_principal_id: session.principal_id,
@@ -1116,7 +1116,7 @@ async function runAgentCommandOnce(client, session, command) {
   }
   if (command.command === 'update' || command.command === 'complete' || command.command === 'cancel') {
     const chain = await workChain(client, command.workId);
-    const asAck = command.command === 'update' && ackPending(chain) && selectCustodiedWork(chain, session, command.workId).role === 'attempt';
+    const asAck = command.command === 'update' && owesUserAck(chain, session, command.workId);
     if (command.body === null && !isUserWork(chain)) usage('complete needs --body: only a user request can close silently', 'complete');
     return recordAckGateClosed(session, { chain, command, result: quietLabel(command, chain, await (asAck ? runAgentCommandOnce(client, session, { ...command, command: 'ack', ackFor: command.command }) : runWorkCommand(client, session, command, chain))) });
   }
@@ -1216,7 +1216,7 @@ function terminalWorkConfirmation(result, { delivered, failed, partial, openRout
 }
 
 function deliveryConfirmation(result, command) {
-  if (command.command === 'update' || result.user_notified === false) return result; // a quiet status keeps its own label (ac-9akau)
+  if (command.command === 'update' || result.user_notified === false) return result; // a quiet status keeps its own label
   // A plain send keeps its own receipt; only an explicit wait reports delivery.
   if (command.command === 'send' && !command.waitDeliveryMs) return result;
   if ((!Array.isArray(result.channel_deliveries) && !command.waitDeliveryMs) || (!result.confirmation && !command.waitDeliveryMs)) return result;

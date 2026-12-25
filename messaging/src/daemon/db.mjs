@@ -15,7 +15,7 @@ export function openDatabase(dbPath) {
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA foreign_keys = ON');
   db.exec('PRAGMA busy_timeout = 5000');
-  db.exec('PRAGMA cache_size = -16384'); // KiB: the 2 MiB default re-reads the hot pages of every tick with a pread each (ac-uzvtr)
+  db.exec('PRAGMA cache_size = -16384'); // KiB: the 2 MiB default re-reads the hot pages of every tick with a pread each
   return db;
 }
 

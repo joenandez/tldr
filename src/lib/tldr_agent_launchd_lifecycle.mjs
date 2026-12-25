@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { bootstrapLaunchdJob } from "../../scheduling/src/lib/launchd_bootout.mjs";
 import { isProcessAlive } from "./process_liveness.mjs";
 
 const TLDR_AGENT_DAEMON_LABEL = "ai.tldr-agent.daemon";
@@ -95,7 +96,7 @@ export function createTldrAgentInstallLifecycle({
     }
     return stopped;
   }
-  // tldr-9: a failed step must not leave a previously running job booted out
+  // A failed step must not leave a previously running job booted out
   // (reload()/quiesce can throw after bootout). KeepAlive takes it from here.
   // A quiesce timeout means launchd is still draining a bootout: wait it out
   // through reload() (past launchd's 20 s SIGKILL), then bootstrap.
@@ -113,7 +114,7 @@ export function createTldrAgentInstallLifecycle({
       error.restore_load_error = loadError;
     }
   }
-  // tldr-9: a failed readiness check leaves desired_state live and the job
+  // A failed readiness check leaves desired_state live and the job
   // loaded. It used to disable and unload the daemon, and nothing turned it
   // back on (Slack, email, tasks down 16.5 h). A caller that swaps files must
   // quiesce() first; reload() and bootout quiesce on their own.
@@ -244,7 +245,7 @@ export function createTldrAgentLaunchdLifecycle({
       milliseconds,
     ),
   quiesceTimeoutMs = DEFAULT_QUIESCE_TIMEOUT_MS,
-  reloadTimeoutMs = 2_000,
+  reloadTimeoutMs = undefined, // the shared bootstrap helper's own default
 } = {}) {
   if (typeof renderDefinition !== "function") {
     throw new TypeError("tldr; launchd lifecycle requires plist renderer");
@@ -341,22 +342,12 @@ export function createTldrAgentLaunchdLifecycle({
       );
     }
     install();
-    const deadline = now() + reloadTimeoutMs;
-    let bootstrapped;
-    do {
-      bootstrapped = run(["bootstrap", domain, definitionPath], [5]);
-      if (bootstrapped.status === 0) break;
-      sleepSync(50);
-    } while (now() < deadline);
-    if (bootstrapped?.status !== 0) {
-      throw new Error(
-        String(
-          bootstrapped?.stderr ||
-            bootstrapped?.stdout ||
-            "launchctl bootstrap failed",
-        ).trim(),
-      );
-    }
+    bootstrapLaunchdJob(target, definitionPath, {
+      run: (command, args) => commandRunner(command, args) || { status: 0 },
+      sleep: sleepSync,
+      now,
+      timeoutMs: reloadTimeoutMs,
+    });
     return status();
   };
   const converge = () => {

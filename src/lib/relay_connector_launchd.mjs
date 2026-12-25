@@ -1,4 +1,4 @@
-// macOS launchd job for the relay connector (acad-43 W5). OFF by default: nothing in tldr calls this module;
+// macOS launchd job for the relay connector. OFF by default: nothing in tldr calls this module;
 // only `node src/lib/relay_connector_launchd.mjs install` (or enable()) creates and loads the job.
 //
 // Why a LaunchAgent in ~/Library/LaunchAgents and not the state-root plist the daemon uses: the daemon's
@@ -9,7 +9,7 @@
 // A LaunchAgent starts at login, not at boot: on this Mac that is accepted (a logged-in desktop is where the
 // agents run). It does not start the tightbeam daemon; the connector waits for it.
 //
-// Exit 78 means a human must act (relay_app_changed, a persistent duplicate_host): systemd says
+// Exit 78 means a human must act (relay_app_changed, key_rotated, a persistent duplicate_host): systemd says
 // RestartPreventExitStatus=78. launchd has no per-code rule: KeepAlive {SuccessfulExit:false} restarts on any
 // non-zero exit. So the job runs a small sh wrapper that turns 78 into 0 (not restarted), forwards SIGTERM
 // to node, and exits 0 at once when the host is not enrolled (the unit is inert, like the Linux

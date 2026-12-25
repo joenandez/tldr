@@ -262,6 +262,13 @@ export function lookupThreadRoot(home, { channelId, rootTs }) {
   );
 }
 
+// Records the root unless it already has a conversation; returns the one it has now.
+export function keepThreadRoot(home, record) {
+  const known = lookupThreadRoot(home, record)?.conversationId;
+  if (!known) recordThreadRoot(home, record);
+  return known ?? record.conversationId;
+}
+
 export function lookupThreadRootByConversation(home, conversationId) {
   return readOne(
     home,

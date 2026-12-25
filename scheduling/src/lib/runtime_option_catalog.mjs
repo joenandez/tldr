@@ -38,6 +38,28 @@ const CODEX_MODELS = Object.freeze([
 const MODEL_FLAG = (suggested, defaultValue) =>
   freeForm(suggested, defaultValue, (value) => ["--model", value]);
 
+// Saved permission values that mean full access. A runtime with no permission gate (Pi) runs at exactly this level, so
+// it takes only these pins and renders nothing for them; the resume plan compares against the same set.
+export const FULL_ACCESS_MODES = Object.freeze([
+  "bypassPermissions",
+  "yolo",
+  "danger-full-access",
+  "approve-all",
+]);
+
+// Pi's own thinking levels (VALID_THINKING_LEVELS in @earendil-works/pi-coding-agent cli/args.js).
+const PI_THINKING = Object.freeze([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+const PI_MODELS = Object.freeze(["claude-bridge/claude-opus-5-5"]);
+
 // Direct providers. A provider absent from a spec accepts that option nowhere.
 export const PROVIDER_SPECS = Object.freeze({
   claude: {
@@ -93,3 +115,46 @@ export const PROVIDER_SPECS = Object.freeze({
   gemini: {},
   hermes: {},
 });
+
+// Runtimes only a delegating provider launches: no direct provider of their own, so they are never published as one.
+// `required` makes a delegating provider refuse a job that does not pin the option (error slug `slug`).
+export const RUNTIME_ONLY_SPECS = Object.freeze({
+  pi: {
+    // shortcut: one suggestion, Academy's own Pi default (DEFAULT_MODEL in its pi-launch); any `provider/id` Pi accepts is allowed.
+    model: MODEL_FLAG(PI_MODELS, PI_MODELS[0]),
+    reasoning_effort: enumerated(PI_THINKING, (value) => ["--thinking", value]),
+    permission_mode: {
+      ...enumerated(FULL_ACCESS_MODES, () => []),
+      required: true,
+      slug: "permission",
+    },
+  },
+});
+
+// Every runtime a delegating provider can launch that has a spec of its own.
+export const RUNTIME_SPECS = Object.freeze({
+  ...PROVIDER_SPECS,
+  ...RUNTIME_ONLY_SPECS,
+});
+
+// A model id belongs to a runtime when that runtime's catalog lists it, else by its well-known prefix. An id that
+// is neither (a custom or new model) is kept where the runtime takes a model at all: only a certain mismatch is
+// dropped. Pi's ids are `provider/model`, listed first so `claude-bridge/...` is Pi's and not Claude's.
+const MODEL_PREFIX = {
+  pi: /^[^\s/]+\/\S/,
+  claude: /^(claude|opus|sonnet|haiku|fable)/i,
+  codex: /^(gpt-|o\d|codex)/i,
+};
+function modelFamily(model) {
+  for (const [runtime, spec] of Object.entries(RUNTIME_SPECS)) {
+    if (spec.model?.values.includes(model)) return runtime;
+  }
+  return (
+    Object.keys(MODEL_PREFIX).find((r) => MODEL_PREFIX[r].test(model)) ?? null
+  );
+}
+export const modelFits = (model, runtime) => {
+  const family = modelFamily(model);
+  if (family !== null) return family === runtime;
+  return Boolean(RUNTIME_SPECS[runtime]?.model);
+};

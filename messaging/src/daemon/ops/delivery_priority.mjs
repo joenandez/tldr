@@ -1,4 +1,4 @@
-// Claim-time priority for delivery.claim auto-select (user priority lane, ac-jfv.74.1).
+// Claim-time priority for delivery.claim auto-select (user priority lane).
 // Computed from existing rows on every claim; nothing is stored.
 //
 //   tier 0  a busy or resume-failure notice (metadata.notice): stands alone, no order dependency

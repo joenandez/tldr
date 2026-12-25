@@ -80,7 +80,7 @@ export const SLACK_MANIFEST = Object.freeze(
 // chat:write.customize posts under each agent's name; assistant:write (with
 // features.agent_view) backs the agent working status; app_mentions:read
 // backs app_mention; Slack's manifest check asks agent_view apps to subscribe
-// app_home_opened (no scope). Granted ahead of the features that use them (ac-jfv.63)
+// app_home_opened (no scope). Granted ahead of the features that use them
 // so the owner reinstalls once.
 // The owner is the installing user from OAuth, so no users:read* scope.
 // groups:read is never needed (no info/list calls).

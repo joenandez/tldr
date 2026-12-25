@@ -27,12 +27,13 @@ import { TightbeamError } from '../../protocol/envelope.mjs';
 import { withTransaction } from '../db.mjs';
 import { consumerFailure, readConsumerCause, releaseClaim, verifyClaimToken } from './claims_shared.mjs';
 import { ensureStagedDeliveryCoverage } from '../held_request_stop.mjs';
+import { emitUserReplyHops } from '../user_reply_hops.mjs';
 import { acceptProviderAcknowledgement, advanceReplyWaitForDelivery, closeStagedDeliveryConfirmedChain, markStagedDeliveryFailedAttention } from '../lifecycle_transition.mjs';
 
 const OUTCOME_TO_CLAIM_OUTCOME = { delivered: 'completed', failed: 'failed' };
 // A failed copy with one of these reasons was skipped by policy, not lost: another channel
-// delivered the message (ac-jfv.55). The delivery row stays 'failed' for every state reader; its
-// failure_cause is SKIPPED_CLAIM_PREFIX + reason (ac-jfv.239), and the claim outcome says the same.
+// delivered the message. The delivery row stays 'failed' for every state reader; its
+// failure_cause is SKIPPED_CLAIM_PREFIX + reason, and the claim outcome says the same.
 export const SKIP_REASONS = new Set(['email_reply_parent_missing']);
 export const SKIPPED_CLAIM_PREFIX = 'skipped:';
 
@@ -54,16 +55,17 @@ export const deliveryCompleteOp = {
     if (reason !== undefined && (outcomeValue !== 'failed' || !SKIP_REASONS.has(reason))) {
       throw new TightbeamError('malformed_request', `reason must be one of ${[...SKIP_REASONS].join(', ')} with outcome "failed"`, { field: 'reason' });
     }
-    // Optional on a failure that is not a skip (ac-9glj): the consumer's cause, kept on the row.
+    // Optional on a failure that is not a skip: the consumer's cause, kept on the row.
     const cause = readConsumerCause(payload, { allowed: outcomeValue === 'failed' && reason === undefined, rule: 'with outcome "failed" and no reason' });
 
     const now = new Date();
     const claimOutcome = reason === undefined ? OUTCOME_TO_CLAIM_OUTCOME[outcomeValue] : `${SKIPPED_CLAIM_PREFIX}${reason}`;
-    // The row's durable cause (ac-jfv.239): none on a delivered copy.
+    // The row's durable cause: none on a delivered copy.
     const failureCause = outcomeValue === 'delivered' ? null : reason === undefined ? consumerFailure(cause) : claimOutcome;
     const resultFields = reason === undefined ? {} : { reason };
 
     const startedAt = Date.now();
+    let freshlyDelivered = false;
     const outcome = withTransaction(context.db, () => {
       const { row, alreadyResolved } = verifyClaimToken(context.db, { resourceType: 'delivery', resourceId: deliveryId, token, now });
 
@@ -77,12 +79,13 @@ export const deliveryCompleteOp = {
       releaseClaim(context.db, { row, outcome: claimOutcome, now });
       context.db.prepare('UPDATE deliveries SET state = ?, failure_cause = ?, updated_at = ? WHERE id = ?').run(outcomeValue, failureCause, now.toISOString(), deliveryId);
       advanceReplyWaitForDelivery(context.db, { deliveryId, outcome: outcomeValue, now });
+      freshlyDelivered = outcomeValue === 'delivered';
 
       // The single forward-graph exception (INV-07): only the exact staged
       // delivered receipt closes work; a failed one leaves it open and
       // actionable. Both helpers are inert for every ordinary delivery row.
       // A copy skipped by policy (a reason) resolves its route like a delivered one: the staged root
-      // closes once the other copies are delivered, which the closure itself requires (ac-jfv.55).
+      // closes once the other copies are delivered, which the closure itself requires.
       if (outcomeValue === 'delivered' || reason !== undefined) {
         const acknowledgement = outcomeValue === 'delivered' ? acceptProviderAcknowledgement(context.db, { deliveryId, now }) : null;
         const closure = closeStagedDeliveryConfirmedChain(context.db, { deliveryId, now });
@@ -109,6 +112,9 @@ export const deliveryCompleteOp = {
       return { delivery_id: deliveryId, state: outcomeValue, outcome: outcomeValue, ...resultFields };
     });
 
+    // The one boundary for user_reply.hops, shared by every runtime. After the commit, on a fresh
+    // delivered only (a replayed claim returned early above); the daemon is serialized, so this stays once per message.
+    if (freshlyDelivered) emitUserReplyHops(context, deliveryId);
     return { result: outcome };
   },
 };

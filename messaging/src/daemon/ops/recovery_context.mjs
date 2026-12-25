@@ -6,9 +6,9 @@
 import { TightbeamError } from '../../protocol/envelope.mjs';
 import { withTransaction } from '../db.mjs';
 import { buildLifecycleView } from './lifecycle_view.mjs';
-import { holderNoteVisibleSql } from './reserved_notice.mjs';
+import { holderNoteVisibleSql, isHolderOnlyKey } from './reserved_notice.mjs';
 
-// The failure_reason of a replacement admitted because the agent's home changed runtime (tldr-40): no failure, no root.
+// The failure_reason of a replacement admitted because the agent's home changed runtime: no failure, no root.
 export const RUNTIME_SWITCHED = 'runtime_switched';
 
 // A switch leaves the moved reply waits and bindings sessionless (the new endpoint had no session yet). Adoption gives the
@@ -55,7 +55,8 @@ function linkedReplacement(db, appId, { resume_request_id: requestId, endpoint_i
               original.replacement_session_id AS replacement_session_id,
               original.replacement_failure_reason AS failure_reason,
               original.conversation_id AS conversation_id,
-              original.message_id AS message_id
+              original.message_id AS message_id,
+              original.principal_id AS principal_id
          FROM resume_requests replacement
          JOIN resume_requests original ON original.id = replacement.replacement_for_request_id
          JOIN endpoints replacement_endpoint ON replacement_endpoint.id = replacement.endpoint_id
@@ -74,25 +75,42 @@ function linkedReplacement(db, appId, { resume_request_id: requestId, endpoint_i
 // Every recovery render and custody switch depends on this canonical shape.
 // Keep validation here, rather than separately relaxing allocation/read paths.
 export function validateRecoveryContextState(db, appId, row, { allowUnboundReplacement = false } = {}) {
+  // The message's root: the one it opened, else the nearest one its reply chain opened (a second reply in an
+  // open thread opens no root of its own, as inbox.list resolves it). Same conversation and app either way.
   const root = db
     .prepare(
-      `SELECT root.*
-         FROM obligations root
+      `WITH RECURSIVE lineage(id, in_reply_to_message_id, depth) AS (
+         SELECT id, in_reply_to_message_id, 0 FROM messages WHERE id = ?
+         UNION ALL
+         SELECT m.id, m.in_reply_to_message_id, lineage.depth + 1
+           FROM messages m JOIN lineage ON lineage.in_reply_to_message_id = m.id
+          WHERE lineage.depth < 1000
+       )
+       SELECT root.*, lineage.depth AS lineage_depth
+         FROM lineage
+         JOIN message_effects opening ON opening.message_id = lineage.id AND opening.effect = 'open'
+         JOIN obligations root ON root.id = opening.obligation_id
          JOIN principals owner ON owner.id = root.accountable_principal_id
-         JOIN message_effects opening ON opening.obligation_id = root.id AND opening.effect = 'open'
         WHERE root.role = 'root'
           AND root.conversation_id = ?
-          AND opening.message_id = ?
           AND owner.created_by_app_id = ?
-        ORDER BY root.created_at ASC, root.id ASC
+        ORDER BY lineage.depth ASC, root.created_at ASC, root.id ASC
         LIMIT 1`,
     )
-    .get(row.conversation_id, row.message_id, appId);
+    .get(row.message_id, row.conversation_id, appId);
   const incompleteLineage =
     typeof row.original_session_id !== 'string' ||
     (!allowUnboundReplacement && typeof row.replacement_session_id !== 'string') ||
     row.failure_reason !== 'exact_session_unavailable';
-  if (!root || root.status !== 'open' || !Number.isInteger(root.generation) || root.generation <= 0 || incompleteLineage) {
+  // A root an earlier message opened is this wake's only when it is the woken principal's own work: never another agent's
+  // root reached through a reply to it.
+  // Nor when the wake carries only the daemon's own cut-off or limit note: that asks for the exact session to continue,
+  // so with the session gone the requester is told.
+  const foreignAncestor =
+    root && root.lineage_depth > 0 &&
+    (root.accountable_principal_id !== row.principal_id ||
+      isHolderOnlyKey(db.prepare('SELECT idempotency_key AS key FROM messages WHERE id = ?').get(row.message_id)?.key));
+  if (!root || foreignAncestor || root.status !== 'open' || !Number.isInteger(root.generation) || root.generation <= 0 || incompleteLineage) {
     // This operation is intentionally read-only.  Admission records an
     // auditable failure when it cannot construct this shape; a later read
     // merely refuses to turn incomplete records into an action prompt.
@@ -172,7 +190,7 @@ export const recoveryContextOp = {
       const lineage = linkedReplacement(context.db, connection.appId, request);
       // A runtime switch has no failed work to recover, so a thread without a root still gets its conversation.
       const rootless = lineage.failure_reason === RUNTIME_SWITCHED;
-      const chain = rootless ? null : buildLifecycleView(context.db, connection.appId, { root_obligation_id: validateRecoveryContextState(context.db, connection.appId, lineage) }).chains[0];
+      const chain = rootless ? null : buildLifecycleView(context, connection.appId, { root_obligation_id: validateRecoveryContextState(context.db, connection.appId, lineage) }).chains[0];
       if (!rootless && !chain) refuse();
       const subject = rootless ? conversationSubject(context.db, lineage.conversation_id) : chain.subject;
       const participants = context.db

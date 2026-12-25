@@ -1,7 +1,7 @@
 {
   "name": "tldr",
   "displayName": "tldr;",
-  "version": "0.3.0-rc.7",
+  "version": "0.3.0-rc.8",
   "description": "Private owner email continuity for local AI agent sessions.",
   "license": "Apache-2.0",
   "hooks": "./.codex-plugin/hooks/hooks.json"

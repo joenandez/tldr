@@ -1,4 +1,4 @@
-// tldr-7 `recovery limit-ended`: which endpoints a slice of the survey looks at.
+// `recovery limit-ended`: which endpoints a slice of the survey looks at.
 
 import { runtimeSpellings } from "./channel_reply_mirror.mjs";
 import {

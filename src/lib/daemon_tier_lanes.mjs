@@ -13,7 +13,7 @@ import {
   tldrAgentSlackNoticePhaseTimeout,
 } from "./tldr_agent_daemon_phase_timeouts.mjs";
 
-// The four user-route lanes (ac-jfv.74.1): one consumer per tier beside the ordinary lanes
+// The four user-route lanes: one consumer per tier beside the ordinary lanes
 // (tier 2), each on its own claim, lease, backoff and phase, so no send in one tier delays
 // another. Answers (tier 1) and notices (tier 0), Slack and email; all four share the watermark
 // wake (daemon_urgent_wake.mjs): `pollMs`, `fallbackMs` and `watermarkPath` are test seams of it.

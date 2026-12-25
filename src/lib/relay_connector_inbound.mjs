@@ -210,12 +210,11 @@ async function applyPage(ctx, mails) {
 // replies and mail that needs a turn are served between its mails. Returns whether the page was full.
 export async function pullAndApply(ctx) {
   await retryParked(ctx, applyMail);
-  const { mails, head_seq: head } = await ctx.link.pull(
-    ctx.afterSeq,
-    PULL_LIMIT,
-  );
+  // pullLimit: an internal runConnector option (tests use small pages); not read from env or config files.
+  const limit = ctx.config?.pullLimit ?? PULL_LIMIT;
+  const { mails, head_seq: head } = await ctx.link.pull(ctx.afterSeq, limit);
   ctx.headSeq = Math.max(ctx.headSeq, head);
-  const full = mails.length === PULL_LIMIT;
+  const full = mails.length === limit;
   ctx.pacing = full && dutyOf(ctx) !== null;
   if (ctx.pacing) startExpress(ctx, mails);
   else ctx.express = null;

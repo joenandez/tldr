@@ -3,7 +3,7 @@
 // command string for a person or an agent to run takes the name from here.
 //
 // It is `tldr-agents`, not `tldr`: the tldr-pages CLI installs `tldr`
-// (Joe, 2026-09-28). The package stays @joenandez/tldr and the plugin stays
+// The package stays @joenandez/tldr and the plugin stays
 // `tldr`. Helm (scheduling/src/lib/helm_context.mjs), Tightbeam
 // (messaging/src/cli/package_context.mjs), and the two shell scripts that
 // cannot import this module keep their own copy of the name, because their

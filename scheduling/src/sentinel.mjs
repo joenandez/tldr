@@ -24,6 +24,7 @@ import {
   inspectInstalledHooks,
   _internals as bootstrapHooksInternals,
 } from "./lib/bootstrap_hooks.mjs";
+import { sentinelMustStandDown } from "./lib/local_install_lock.mjs";
 import { runSentinelTickSafely } from "./lib/sentinel_tick_safety.mjs";
 
 const SCHEDULER_LABEL = "ai.helm.scheduler";
@@ -435,7 +436,6 @@ async function guardedDaemonFreshnessRestart({
   readiness = null,
   restartSafety = null,
   restart = restartSchedulerService,
-  reloadDriftedTemplate = null,
   daemonFreshnessStatus = readDaemonFreshnessStatus,
 } = {}) {
   const schedulerScript = schedulerScriptPath();
@@ -476,7 +476,6 @@ async function guardedDaemonFreshnessRestart({
       stderr: null,
     };
   }
-  void reloadDriftedTemplate;
   const result = restart();
   return {
     suppressed: false,
@@ -1136,6 +1135,7 @@ async function tickOnce({
 async function runTickSafely() {
   return runSentinelTickSafely({
     tick: tickOnce,
+    standDown: sentinelMustStandDown,
     recordFailure: (failure) => appendJsonl(incidentsPath(), failure),
   });
 }

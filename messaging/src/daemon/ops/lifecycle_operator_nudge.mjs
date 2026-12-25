@@ -1,4 +1,4 @@
-// lifecycle.operator_nudge (acad-48 T4): an operator, outside any session, writes a note to the work's
+// lifecycle.operator_nudge: an operator, outside any session, writes a note to the work's
 // current holder in the work's own conversation. A daemon note like the holder-retry and wake notes: it
 // carries the reserved `operator-nudge:` key prefix and the `operator_nudge` notice, rides the ordinary
 // delivery routing (an idle non-interactive holder is resumed, a dead one is resumed), and moves no

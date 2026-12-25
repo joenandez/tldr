@@ -10,6 +10,7 @@ import { withTransaction } from '../db.mjs';
 import { CHANNEL_ROUTE_CAPABILITIES, validateChannelRouteDescriptor } from '../channel_route_contract.mjs';
 import { isUniqueConstraintError } from './authority_scope.mjs';
 import { failRouteCopies } from '../channel_copy_sweep.mjs';
+import { routeConsumerAbsent } from '../channel_consumer_liveness.mjs';
 
 function malformed(field, message) {
   throw new TightbeamError('malformed_request', message, { field });
@@ -25,17 +26,19 @@ function validateDescriptor(payload) {
   return descriptor;
 }
 
-function routeAvailability(row) {
-  return row.app_status === 'active' && (row.endpoint_state === 'idle' || row.endpoint_state === 'busy');
+// Given the daemon context, a route the sweep proved has no consumer lists unavailable.
+function routeAvailability(row, context) {
+  return row.app_status === 'active' && (row.endpoint_state === 'idle' || row.endpoint_state === 'busy')
+    && !(context && routeConsumerAbsent(context, row));
 }
 
-function resultRoute(row, { idempotentReplay } = {}) {
+function resultRoute(row, { idempotentReplay, context } = {}) {
   const result = {
     route_id: row.id,
     selector: row.selector,
     label: row.label,
     capabilities: JSON.parse(row.capabilities),
-    available: routeAvailability(row),
+    available: routeAvailability(row, context),
   };
   if (idempotentReplay !== undefined) result.idempotent_replay = idempotentReplay;
   return result;
@@ -113,11 +116,11 @@ export const channelRouteRegisterOp = {
       });
     } catch (err) {
       if (!isUniqueConstraintError(err)) throw err;
-      return { result: resultRoute(existingRouteConflict(context, connection, claim), { idempotentReplay: true }) };
+      return { result: resultRoute(existingRouteConflict(context, connection, claim), { idempotentReplay: true, context }) };
     }
 
     const created = context.db.prepare(`${ROUTE_SELECT} WHERE r.id = ?`).get(routeId);
-    return { result: resultRoute(created, { idempotentReplay: false }) };
+    return { result: resultRoute(created, { idempotentReplay: false, context }) };
   },
 };
 
@@ -133,7 +136,7 @@ export const channelRouteListOp = {
       malformed('required_capability', 'required_capability must be send or reply when present');
     }
 
-    const routes = context.db.prepare(`${ACTIVE_ROUTE_SELECT} ORDER BY r.selector ASC`).all().map((row) => resultRoute(row));
+    const routes = context.db.prepare(`${ACTIVE_ROUTE_SELECT} ORDER BY r.selector ASC`).all().map((row) => resultRoute(row, { context }));
     return {
       result: {
         routes: routes.filter((route) => (!availableOnly || route.available) && (!requiredCapability || route.capabilities.includes(requiredCapability))),
@@ -236,7 +239,7 @@ export const channelRouteRetireOp = {
             WHERE channel_route_id = ? AND state = 'active'`,
         )
         .run(retiredAt, routeId);
-      // Nothing drains a retired route: its unfinished copies end here, not pending forever (ac-uc6tr).
+      // Nothing drains a retired route: its unfinished copies end here, not pending forever.
       failRouteCopies(context, { routeId, nowIso: retiredAt });
       return { result: { route_id: routeId, state: 'retired', retired_at: retiredAt } };
     });

@@ -1,4 +1,4 @@
-// The human summary of `recovery limit-ended` (tldr-7): counts first, then the sessions that need the reader (noted,
+// The human summary of `recovery limit-ended`: counts first, then the sessions that need the reader (noted,
 // observed, and skipped ones with a next step); everything else is one tally line. `--json` keeps every entry.
 //
 // Text an agent supplied (cwd, session id, reasons) is printed without control characters: C0, DEL and C1, so an

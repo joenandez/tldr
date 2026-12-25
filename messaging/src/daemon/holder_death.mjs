@@ -1,10 +1,10 @@
-// A holder's death (ac-4p2j0): decided at the moment the daemon sees it.
+// A holder's death: decided at the moment the daemon sees it.
 //
 // A session that dies mid-work (supervised: a nonzero or signal exit after it
 // took its brief; unsupervised: its owner exited while busy) while it holds open
 // work is resumed, quietly: a typed note goes to the holder and the ordinary
 // resume path relaunches that exact session (a usage limit holds the launch until
-// the reset, ac-jfv.165). The requester hears nothing while that runs or after it
+// the reset). The requester hears nothing while that runs or after it
 // succeeds. Progress since the latest cut-off note = the holder (this endpoint)
 // committed an effect on this node, or it stayed alive ALIVE_PROGRESS_MS after
 // taking the note; it is retried again only then, at most MAX_HOLDER_RETRIES
@@ -147,7 +147,7 @@ export function launchable(context, endpointId) {
 }
 
 // A usage limit holds this endpoint's relaunch until the provider's reset
-// (ac-jfv.165): its exit was the limit, not a death, whoever observes it.
+// its exit was the limit, not a death, whoever observes it.
 const limitHeld = (db, endpointId) =>
   Boolean(
     db

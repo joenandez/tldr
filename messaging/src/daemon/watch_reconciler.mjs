@@ -181,7 +181,7 @@ export function runWatchReconciliation(context, { now = new Date(), limit = WATC
   // One read per pass, outside every per-watch transaction: the offer audit
   // table is read-only to this pass, so hoisting keeps the write lock held
   // for the decision's CAS + delivery writes only.
-  // Only a pass with something to decide reads it (ac-srg29.2): offers grow forever.
+  // Only a pass with something to decide reads it: offers grow forever.
   const offerIndex = candidates.length > 0 ? indexOfferAudits(context.db) : null;
 
   let expired = 0;

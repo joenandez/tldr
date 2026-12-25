@@ -83,9 +83,11 @@ import { applyWakeEffects, readUpdateFields } from './update_wakes.mjs';
 import { applyCommitEffect, stampInboundAck } from './inbound_request.mjs';
 import { checkSilentClose, checkUserUpdate, readSilentClose } from './user_request_state.mjs';
 import { checkHandedOnClose } from './child_work.mjs';
+import { delegatorEndpointId, routeDelegateUpdate } from './held_request.mjs';
 import { commitIdempotencyKey, findIdempotentReplay, sendOnce } from './action_id_replay.mjs';
 import { DELIVERY_FAILED_ATTENTION_SOURCE as STAGED_FAILED_SOURCE, ensureHeldCoverage, ensureStagedFailureCoverage, hasActiveStagedResolution, heldRequestStop } from './held_request_stop.mjs';
 import { CALLER_LAUNCH_FIELD, readCallerLaunch, refuseUnlessOwnerLaunch } from './launch_owner_fence.mjs';
+import { consumerAbsentError, refusesCopy } from './channel_consumer_liveness.mjs';
 
 const COMPLETION_MODES = ['message_committed', 'delivery_confirmed'];
 const TERMINAL_OUTCOMES = ['success', 'failure', 'blocked'];
@@ -438,7 +440,7 @@ function applyUpdate(db, ctxFields) {
   requireCustody(db, { node, senderEndpointId: effect.sender_endpoint_id });
   const quiet = checkUserUpdate(db, { node, effect, now })?.quiet ? { quiet: true, liveDeliveries: [] } : {};
   let acknowledgement = null;
-  if (effect.acknowledgement) {
+  if (effect.acknowledgement && node.role !== 'delegation') { // a delegate's ack is a report to its delegator
     const rootId = chainRootOf(db, node.id);
     const root = db.prepare('SELECT * FROM obligations WHERE id = ?').get(rootId);
     const origin = immutableOriginForRoot(db, rootId);
@@ -475,7 +477,7 @@ function applyUpdate(db, ctxFields) {
   insertEffectRow(db, { messageId, effect, obligationId: node.id, obligationGeneration: node.generation, now });
   return acknowledgement
     ? { effectObligationId: node.id, effectGeneration: node.generation, stageAcknowledgementRootId: acknowledgement.rootId, acknowledgementOriginRouteId: acknowledgement.originRouteId }
-    : { effectObligationId: node.id, effectGeneration: node.generation, ...quiet };
+    : { effectObligationId: node.id, effectGeneration: node.generation, ...quiet, ...(node.role === 'delegation' ? routeDelegateUpdate(db, ctxFields) : {}) };
 }
 
 /** Typed transport receipt for a contextual user acknowledgement. */
@@ -797,7 +799,7 @@ export function closedWorkNoticeSql(alias = 'd') {
 /**
  * SQL for "this endpoint has unread work that justifies a wake": an unread,
  * non-failed delivery that is not a closed-work notice. A notice waiting
- * beside such work rides the same wake, admitted after it (ac-jfv.171).
+ * beside such work rides the same wake, admitted after it.
  */
 export function endpointHasWakingUnreadSql(endpointExpr) {
   return `EXISTS (
@@ -1020,7 +1022,7 @@ export function closeStagedDeliveryConfirmedChain(db, { deliveryId, now }) {
     return null;
   }
   // A selected external-channel fanout is the notification evidence itself: every selected route must deliver before the root
-  // closes; a copy skipped (ac-jfv.55) or with no consumer or route (ac-jfv.243) counts beside a delivered one (resolvedCopySql).
+  // closes; a copy skipped or with no consumer or route counts beside a delivered one (resolvedCopySql).
   // Channel routes are deliberately not conversation participants, so they cannot satisfy the check below.
   if (delivery.channel_route_id !== null) {
     const copies = db
@@ -1118,7 +1120,7 @@ function applyCloseFulfilled(db, ctxFields) {
   // (markStagedDeliveryFailedAttention). The completion mode itself is a fact
   // of the root's own open effect audit — no extra column exists or is
   // needed (plan «Technical Approach 6»).
-  checkHandedOnClose(db, { node, silent: effect.silent }); // ac-jfv.332: a user request's result waits for handed-on work
+  checkHandedOnClose(db, { node, silent: effect.silent }); // A user request's result waits for handed-on work
   const origin = node.role === 'root' ? immutableOriginForRoot(db, node.id) : null;
   if (effect.silent) checkSilentClose(db, { node }); // a silent close skips staging: the result already reached the user
   else if (node.role === 'root' && (rootCompletionMode(db, node.id) === 'delivery_confirmed' || origin?.route_id)) {
@@ -1394,20 +1396,19 @@ function createReplyWaitsForAwaitedMessage(db, { messageId, now }) {
   return count;
 }
 
-const CHANNEL_ROUTE_SELECT = `SELECT r.id, r.app_id, r.principal_id, r.endpoint_id, r.capabilities,
+const CHANNEL_ROUTE_SELECT = `SELECT r.id, r.app_id, r.principal_id, r.endpoint_id, r.selector, r.capabilities,
                                       a.status AS app_status, e.state AS endpoint_state
                                  FROM channel_routes r
                                  JOIN applications a ON a.id = r.app_id
                                  JOIN endpoints e ON e.id = r.endpoint_id
                                 WHERE r.state = 'active'`;
 
-function resolveChannelRoutes(db, { selectors, conversationId, inReplyToMessageId }) {
+function resolveChannelRoutes(db, { selectors, conversationId, inReplyToMessageId, liveness = null }) {
   if (selectors.length === 0) return [];
+  const absent = (route) => liveness && refusesCopy(liveness, route, conversationId);
   if (selectors[0] === 'all') {
-    const routes = db.prepare(`${CHANNEL_ROUTE_SELECT} ORDER BY r.selector ASC`).all().filter((route) => availableRoute(route) && routeSupportsSend(route));
-    if (routes.length === 0) {
-      throw new TightbeamError('no_outbound_channels', 'no active send-capable channel routes are available');
-    }
+    const routes = db.prepare(`${CHANNEL_ROUTE_SELECT} ORDER BY r.selector ASC`).all().filter((route) => availableRoute(route) && routeSupportsSend(route) && !absent(route));
+    if (routes.length === 0) throw new TightbeamError('no_outbound_channels', 'no active send-capable channel routes are available');
     return routes;
   }
   if (selectors[0] === 'origin') {
@@ -1419,7 +1420,7 @@ function resolveChannelRoutes(db, { selectors, conversationId, inReplyToMessageI
       throw new TightbeamError('origin_unavailable', 'the replied-to message has no trusted channel origin', { field: 'in_reply_to_message_id' });
     }
     const route = db.prepare(`${CHANNEL_ROUTE_SELECT} AND r.id = ?`).get(originRouteId);
-    if (!route || !availableRoute(route) || !routeSupportsSend(route)) {
+    if (!route || !availableRoute(route) || !routeSupportsSend(route) || absent(route)) {
       throw new TightbeamError('origin_unavailable', 'the replied-to channel origin is unavailable', { field: 'in_reply_to_message_id' });
     }
     return [route];
@@ -1431,6 +1432,7 @@ function resolveChannelRoutes(db, { selectors, conversationId, inReplyToMessageI
     if (!route) throw new TightbeamError('unknown_channel', `unknown channel selector "${selector}"`, { field: 'channel_selectors' });
     if (!availableRoute(route)) throw new TightbeamError('channel_unavailable', `channel selector "${selector}" is unavailable`, { field: 'channel_selectors' });
     if (!routeSupportsSend(route)) throw new TightbeamError('channel_capability_denied', `channel selector "${selector}" cannot send`, { field: 'channel_selectors' });
+    if (absent(route)) throw consumerAbsentError(selector, () => resolveChannelRoutes(db, { selectors: ['all'], conversationId, liveness }).map((live) => live.selector));
     resolved.push(route);
   }
   return resolved;
@@ -1657,7 +1659,7 @@ function rejectUnreadForActingEndpoint(db, { appId, senderPrincipalId, conversat
   throw new TightbeamError('blocked_unread', 'an unread message must be read before sending on this thread', {
     conversation_id: conversationId,
     latest_unread_message_id: latest.message_id,
-    oldest_unread_message_id: admissionPointer(rows).message_id, // what receive admits first (ac-kf9rt R9, ac-jfv.171)
+    oldest_unread_message_id: admissionPointer(rows).message_id, // what receive admits first
     subject: conversationSubjectForUnreadAdmission(db, conversationId),
     sender_display_name: latest.sender_display_name ?? 'the sender',
     unread_count: rows.length,
@@ -1881,11 +1883,9 @@ export function commitMessageWithEffect(context, connection, request) {
         senderPrincipalId,
         effect,
       });
-      const channelRoutes = resolveChannelRoutes(context.db, {
-        selectors: channelSelectors,
-        conversationId,
-        inReplyToMessageId,
-      });
+      // A delegation reports to its delegator: no message on it reaches a user channel, whatever the caller names.
+      const onDelegation = delegatorEndpointId(context.db, effect.obligation_id) !== undefined;
+      const channelRoutes = resolveChannelRoutes(context.db, { selectors: onDelegation ? [] : channelSelectors, conversationId, inReplyToMessageId, liveness: context });
       const createsReplyWait = validateAwaitReply(context.db, {
         awaitReply,
         sendBranch,
@@ -1922,7 +1922,7 @@ export function commitMessageWithEffect(context, connection, request) {
         inReplyToMessageId,
       });
 
-      // tldr-41: a user's top-level post to one session opens work it holds (inbound_request.mjs).
+      // A user's top-level post to one session opens work it holds (inbound_request.mjs).
       const writerResult = applyCommitEffect(context.db, { applyByType: APPLY_BY_TYPE, fields: {
         appId: connection.appId,
         senderPrincipalId,
@@ -1947,7 +1947,7 @@ export function commitMessageWithEffect(context, connection, request) {
       let liveDeliveries = [];
       let presentations = [];
       let replyWaitCount = 0;
-      if (channelRoutes.length > 0 && !writerResult.quiet) { // quiet (ac-9akau): a status or silent close reaches no channel
+      if (channelRoutes.length > 0 && !writerResult.quiet) { // quiet: a status or silent close reaches no channel
         const routeReason = writerResult.stageDeliveryConfirmedRootId !== undefined
           ? DELIVERY_CONFIRMED_ROUTE_REASON
           : writerResult.stageAcknowledgementRootId !== undefined
@@ -1963,7 +1963,7 @@ export function commitMessageWithEffect(context, connection, request) {
           replyTargetEndpointId: effect.sender_endpoint_id ?? null,
           routeReason,
           sourceObligationId,
-          originRouteId,
+          originRouteId, liveness: context,
         }));
         if (createsReplyWait) {
           replyWaitCount = createReplyWaitsForAwaitedMessage(context.db, { messageId, now });
@@ -2236,7 +2236,7 @@ function findCommandReplay(db, { appId, operation, idempotencyKey, hash }) {
  * admission route exists per command.
  */
 function createRecoveryRoute(db, { root, openingMessageId, target, operation, stateRoot, logger, now }) {
-  // ac-jfv.161: custody may move; an opener abandoned on a dead holder is never delivered late
+  // Custody may move; an opener abandoned on a dead holder is never delivered late
   if (skipAbandonedOpener(db, { messageId: openingMessageId, target, rootId: root.id, operation, logger })) return [];
   const staleDeliveries = db.prepare("SELECT id FROM deliveries WHERE message_id = ? AND endpoint_id = ? AND state IN ('pending', 'claimed')").all(openingMessageId, target.id);
   for (const delivery of staleDeliveries) {
@@ -2832,11 +2832,11 @@ function isHeadlessDaemonProcess(endpoint) {
 
 // subagent-safe-delivery W2: a headless run (non_interactive) whose Stop
 // reports background work in flight parks without tachyon arming, so a
-// message arriving mid-wait still wakes it. ac-jfv.5: this includes
+// message arriving mid-wait still wakes it. This includes
 // daemon-started runs; Claude Code keeps their process alive for the
 // background work, and the resumer defers every wake on that live pid.
 // A daemon resume of an interactive session keeps launch_mode interactive
-// and still allows (out of ac-jfv.5 scope).
+// and still allows (out of scope).
 function isBackgroundWaitPark(endpoint, processGeneration, backgroundWait) {
   return backgroundWait && endpoint.launch_mode === 'non_interactive' && Number.isInteger(processGeneration);
 }

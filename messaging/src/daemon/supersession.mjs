@@ -1,4 +1,4 @@
-// Work supersession (acad-48 T3): an operator names the open work that replaces closed work
+// Work supersession: an operator names the open work that replaces closed work
 // (`agent supersede`). The link is a row of its own, never a change to either root: the old root stays
 // cancelled (or fulfilled), custody moves nowhere, and the old requester only gains a way to follow up
 // on the new thread. One successor per old root (the primary key), recorded with who linked it and when.

@@ -26,7 +26,7 @@ import {
 import { emitRuntimeStoreReadinessFailure } from "./runtime_store_readiness_events.mjs";
 const require = createRequire(import.meta.url);
 let DatabaseSyncClass = null;
-function openDatabaseSync(path) {
+export function openDatabaseSync(path) {
   if (!DatabaseSyncClass) {
     ({ DatabaseSync: DatabaseSyncClass } = require("node:sqlite"));
   }

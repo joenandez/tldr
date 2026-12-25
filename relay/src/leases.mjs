@@ -1,4 +1,4 @@
-// Channel leases (acad-43): one owner host per Slack app / email inbox, self-fencing. The owner holds a
+// Channel leases: one owner host per Slack app / email inbox, self-fencing. The owner holds a
 // lease for LEASE_TTL_MS and renews it; a connector stops its listener at its own valid_until. A different
 // host is granted the key only once now > expires_at + STOP_MARGIN_MS, so the old owner has stopped.
 export const LEASE_TTL_MS = 30_000;

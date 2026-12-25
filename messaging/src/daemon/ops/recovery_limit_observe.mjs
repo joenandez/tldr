@@ -1,4 +1,4 @@
-// tldr-7 `recovery limit-observed`: the durable facts the CLI needs to say whether the notes `recovery limit-ended`
+// `recovery limit-observed`: the durable facts the CLI needs to say whether the notes `recovery limit-ended`
 // wrote resumed their sessions. Read-only and DB only: no transaction write, no ps, no spawn, and no file IO (the
 // daemon loop answers every poll in a few ms). The CLI reads each transcript itself (cli/limit_observe_classify.mjs
 // holds the rules) and classifies with these facts, so nothing here predicts a wake path:

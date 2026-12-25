@@ -75,8 +75,9 @@
 //     these values and the generation fence does all its work.
 //   - Obligation fence. Captured nodes are re-checked under a full CAS
 //     (id + status='open' + custodian_endpoint_id + generation). A retry
-//     or switch replaces the attempt ROW, so late evidence for the old
-//     custody finds it closed and drops out; duplicate evidence across
+//     or switch replaces the attempt ROW (a runtime switch moves it in place,
+//     new custodian and generation), so late evidence for the old custody
+//     drops out; duplicate evidence across
 //     restarts finds everything decided and becomes a zero-write no-op.
 //     A terminal result that won the race leaves nothing open either —
 //     the death evidence loses whole and clean.
@@ -337,7 +338,7 @@ export function reconcileCustodyLoss(context, { endpointId, evidenceKind, observ
         if (!routedNodeIds.has(nodeId)) attentionRoots.add(rootId);
       }
       for (const rootId of attentionRoots) markRootAttention(db, { rootId, now });
-      // ac-4p2j0: an attempt has no parent endpoint to wake; its requester gets
+      // An attempt has no parent endpoint to wake; its requester gets
       // one notice (a delegation's parent already got its custody_lost wake).
       const notices = stageFailedAttemptNotices(context, { closed, routed: routedNodeIds, enabled: notifyRequester, now });
 

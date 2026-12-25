@@ -1,4 +1,4 @@
-// Send once (ac-jfv.326). An agent CLI message key is `agent:<verb>:<content>:<attempt>`: content
+// Send once. An agent CLI message key is `agent:<verb>:<content>:<attempt>`: content
 // digests the command as typed, attempt adds the per-call action id. A retry (a killed client, a
 // masked success, a blind resend) has the same content and a new attempt, so the exact-key replay
 // misses it. This module finds the message the same sender already committed with the same content,

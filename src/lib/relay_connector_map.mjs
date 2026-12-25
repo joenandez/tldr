@@ -43,7 +43,7 @@ const THREAD_COLS = [
 ];
 const now = () => new Date().toISOString();
 
-// log: the connector's `log(entry)`; idleCheckpoint: { idleMs, tickMs } for tests (acad-104).
+// log: the connector's `log(entry)`; idleCheckpoint: { idleMs, tickMs } for tests.
 export function openConnectorMap(stateRoot, { log, idleCheckpoint } = {}) {
   mkdirSync(join(stateRoot, "relay"), { recursive: true, mode: 0o700 });
   const dbPath = join(stateRoot, "relay", "connector.db");

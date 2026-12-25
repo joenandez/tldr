@@ -27,11 +27,26 @@ export function serializeHookSettings(value) {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
-export function atomicWriteHookSettings(file, contents) {
+export function atomicWriteHookSettings(
+  file,
+  contents,
+  { mode, expectedContents } = {},
+) {
   mkdirSync(path.dirname(file), { recursive: true });
   const temporary = `${file}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    writeFileSync(temporary, contents, "utf8");
+    writeFileSync(temporary, contents, {
+      encoding: "utf8",
+      ...(mode === undefined ? {} : { mode }),
+    });
+    if (
+      expectedContents !== undefined &&
+      readFileSync(file, "utf8") !== expectedContents
+    ) {
+      throw new Error(
+        "Codex hooks.json changed concurrently before replacement",
+      );
+    }
     renameSync(temporary, file);
   } catch (error) {
     rmSync(temporary, { force: true });

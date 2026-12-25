@@ -55,7 +55,7 @@ export function markExactDeliveryRead(db, { deliveryId, endpointId, now, complet
   return { message_id: delivery.message_id, completed_resume_request_ids: completedResumeRequests };
 }
 
-// ac-jfv.170: the delivery a takeover decided stays unread while its endpoint is takeover_pending.
+// The delivery a takeover decided stays unread while its endpoint is takeover_pending.
 // A read by thread has no process identity: marking it read completed the takeover request with no
 // adoption and left the endpoint fenced for good. The reader still gets the message; the takeover
 // lifecycle (adoption, or restoreTakeoverPredecessor once attempts are exhausted) ends the row.

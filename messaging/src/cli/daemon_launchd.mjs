@@ -1,8 +1,8 @@
 // The daemon serves every session, so it must not run at the priority of whichever client found it
-// down (ac-jfv.254). Agent sessions run at nice 5; at load 315-333 a nice-5 loop got 2.2-2.6x less
+// down. Agent sessions run at nice 5; at load 315-333 a nice-5 loop got 2.2-2.6x less
 // CPU and ~10x the p99 event-loop lag of a launchd ProcessType=Interactive job, and that starvation
 // was the reply post hop. A process cannot lower its own nice without root; launchd starts its jobs
-// at nice 0, and Interactive is its only unthrottled ProcessType (ac-jfv.121). So on macOS the
+// at nice 0, and Interactive is its only unthrottled ProcessType. So on macOS the
 // daemon for the account's real state root starts as a launchd job. Test worlds and fresh-HOME runs
 // (any other root) never touch launchd. The caller falls back to its own spawn on any failure here.
 //
@@ -12,7 +12,7 @@
 // definition (release, env) is replaced only where the daemon is meant to stop: the install's
 // daemon switch (scripts/lib/local_tightbeam_daemon.mjs) and uninstall boot it out. KeepAlive is
 // false, as a spawned daemon has no restarter either: after a crash the next client kickstarts it.
-// The spawn fallback still relies on daemon.lock (ac-0j860).
+// The spawn fallback still relies on daemon.lock.
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -28,7 +28,7 @@ import {
 export const DAEMON_LAUNCHD_LABEL = "ai.tldr-agent.tightbeam";
 export const DAEMON_PLIST_NAME = "daemon-launchd.plist";
 const LAUNCHCTL = "/bin/launchctl";
-// A client's start (ensureDaemon) bound per call; the install switch passes its own (ac-498gc).
+// A client's start (ensureDaemon) bound per call; the install switch passes its own.
 const LAUNCHCTL_TIMEOUT_MS = 3_000;
 // launchctl print's exit status for a service that is not loaded.
 const NOT_LOADED = 113;
@@ -262,7 +262,7 @@ export function startDaemon(
     spawnDaemon(stateRoot, { nodePath, daemonBin, env });
     return;
   }
-  // env is daemonStartEnv's: its PATH is session_env daemonPath(), the one daemon PATH (ac-z7drh).
+  // env is daemonStartEnv's: its PATH is session_env daemonPath(), the one daemon PATH.
   const launched = hook.start({
     stateRoot,
     nodePath,
@@ -295,7 +295,7 @@ function bootoutJob(call, target) {
 /**
  * Install switch and uninstall: boot out the job (stopping its daemon) if it is loaded. `keepPid`
  * (the switch, once the new daemon serves): keep a job whose running process is that daemon.
- * `timeoutMs` bounds each launchctl call (the switch passes its stop budget, ac-498gc).
+ * `timeoutMs` bounds each launchctl call (the switch passes its stop budget).
  */
 export function removeDaemonLaunchdJob({
   uid = process.getuid(),

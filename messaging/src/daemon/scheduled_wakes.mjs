@@ -72,7 +72,7 @@ export function cancelWakesForAttempt(db, attemptId, now) {
     .run(now, attemptId).changes;
 }
 
-// Cancels only pending rows: a fired row keeps its 1 h check (a quiet user-request status, ac-9akau).
+// Cancels only pending rows: a fired row keeps its 1 h check (a quiet user-request status).
 export function cancelUnfiredWakes(db, attemptId, now) {
   return db
     .prepare(
@@ -137,7 +137,7 @@ export function launchFailed(db, wake) {
 }
 
 // Fired wakes whose 1 h check is due, or whose wake launch already failed for good.
-// ac-4p2j0: a holder resumed after a crash (holder_death.mjs) gets an hour from
+// A holder resumed after a crash (holder_death.mjs) gets an hour from
 // taking its cut-off or limit note (limit_note.mjs) before the silence check; while the note is unread
 // (a usage limit can hold that launch for hours) the requester is not told.
 // Keys 1..3 = MAX_HOLDER_RETRIES (holder_failed_notice.mjs; an import would cycle).

@@ -1,5 +1,5 @@
-// Agent homes (acad-43): claim the host's agents at the relay, keep a verdict per agent, release the home
-// of a deleted agent, and write R/homes.json (contract in the acad-43 notes). State lives in `st`.
+// Agent homes: claim the host's agents at the relay, keep a verdict per agent, release the home
+// of a deleted agent, and write R/homes.json (contract in the agent-homes notes). State lives in `st`.
 import { claim, release } from "./relay_connector_homes_agent_ops.mjs";
 import { readOwnFile } from "./relay_connector_homes_files.mjs";
 import { homesBody, loadHomes } from "./relay_connector_homes_verdict.mjs";

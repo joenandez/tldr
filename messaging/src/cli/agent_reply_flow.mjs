@@ -1,4 +1,4 @@
-// `agent reply` on tracked work (thread-followups A1/A2, ac-9akau). A reply to an open user
+// `agent reply` on tracked work (thread-followups A1/A2). A reply to an open user
 // request is its answer: it completes the request. Acknowledge with `ack`, ask with `ask`. Once the
 // result is sent (staged or closed) a reply is a `none` follow-up with no reply wait, and
 // `send --thread` uses the same commit (agent_follow_up.mjs).
@@ -76,7 +76,20 @@ export async function allRoutesWithOrigin(client, session, originMessageId) {
     : selectors;
 }
 
-// `none`, never a reply wait (await_reply: false is required), to every channel plus the origin's when the thread has one (ac-jfv.50).
+// Channels stored when the work was opened: one that died since must not refuse the whole completion,
+// and when all did, the result goes to the channels that are live now.
+export async function stillLive(client, selectors) {
+  const { routes = [] } = await client.request("channel.route.list", {
+    available_only: true,
+    required_capability: "send",
+  });
+  const live = selectors.filter((selector) =>
+    routes.some((route) => route.selector === selector),
+  );
+  return live.length > 0 ? live : selectedOutboundChannels(client, []);
+}
+
+// `none`, never a reply wait (await_reply: false is required), to every channel plus the origin's when the thread has one.
 export async function commitClosedFollowUp(
   client,
   session,
@@ -115,7 +128,7 @@ export const isRequester = (chain, session) =>
       session.endpoint_id,
     ));
 
-// ac-jfv.158: a requester that holds no open node replies to its delegate in
+// A requester that holds no open node replies to its delegate in
 // thread as a party (a `none` effect), whatever the delegate's custody; the
 // open work still owes its result. Holders keep the custody path.
 export const requesterReplies = (chain, session) =>
@@ -125,14 +138,6 @@ export const requesterReplies = (chain, session) =>
       node.status === "open" &&
       node.custodian_endpoint_id === session.endpoint_id,
   );
-
-const ackOwed = (chain) =>
-  Boolean(chain.ack_due_at) &&
-  !chain.ack_accepted_at &&
-  Boolean(chain.ack_message_id);
-// An ack already on its way to the user is not sent again (521.14).
-export const ackPending = (chain) =>
-  chain.status !== "done" && !chain.ack_in_flight && ackOwed(chain);
 
 const holdsWork = (chain, session) =>
   (chain?.attempts ?? []).some(
@@ -206,7 +211,7 @@ async function closedFollowUp({ client, session }, command, chain) {
   });
 }
 
-// Still-open user work (ac-9akau): a reply is the answer, so it completes the request. Acknowledge
+// Still-open user work: a reply is the answer, so it completes the request. Acknowledge
 // with `ack`, ask with `ask`; a reply never leaves the request open for a second result message.
 // The request's result is already sent: closed, or staged until its channel confirms it.
 const resultSent = (chain) =>
@@ -214,8 +219,8 @@ const resultSent = (chain) =>
 
 async function continueOpenWork(io, command, chain) {
   const { runOnce, client, session } = io;
-  const asAck = await replyOverOpenChildWork(io, command, chain);
-  if (asAck) return asAck;
+  const notResult = await replyOverOpenChildWork(io, command, chain);
+  if (notResult) return notResult;
   try {
     return await runOnce(client, session, {
       ...command,

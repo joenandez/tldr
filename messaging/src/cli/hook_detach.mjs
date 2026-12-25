@@ -14,7 +14,7 @@
 // spawns a worker. A worker killed mid-job (or a child that never started)
 // leaves a lock whose owner pid is dead; the next job reclaims it.
 //
-// ac-os0zc: every launch of a provider session shares the session dir, so a
+// Every launch of a provider session shares the session dir, so a
 // payload and its lock are kept per launch (`paths.lane`, takeover_launch.mjs launchPaths): one
 // launch's newer payload never replaces another's, and each worker runs only
 // its own launch's. Paths with no lane use the shared names, as before.
@@ -98,7 +98,7 @@ export function runDetached(
     },
   );
   // The claim outlives this process: it names the child, which adopts it. No pid: no child will, so give it back.
-  // Null when its worker already ran and released (or a reclaim took it): nothing left to name (ac-jfv.277).
+  // Null when its worker already ran and released (or a reclaim took it): nothing left to name.
   child.pid ? recordOwner(lock, child.pid, claim) : release();
   // The payload stays pending, so the next job's worker runs it.
   child.on("error", (error) => {

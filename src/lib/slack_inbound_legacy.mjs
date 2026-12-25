@@ -98,7 +98,7 @@ const endpointOf = (row) =>
     ? { endpointId: row.endpoint_id, principalId: row.principal_id }
     : {};
 
-// tldr-40: a runtime switch replaces the row's endpoint with one on the agent's current runtime. Follow the
+// A runtime switch replaces the row's endpoint with one on the agent's current runtime. Follow the
 // replacement chain and rebind the row, so the thread's next post goes to the live session. Opt-in (the lane
 // passes ctx.lookupEndpoint); a lookup that fails keeps the stored endpoint, which the daemon still routes
 // to the newest lineage replacement.

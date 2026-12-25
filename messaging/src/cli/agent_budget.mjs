@@ -1,4 +1,4 @@
-// CLI side of the per-request user message budget (ac-9akau): `ack --eta`, `ask`, typed `update`,
+// CLI side of the per-request user message budget: `ack --eta`, `ask`, typed `update`,
 // `park --until`, a bodyless `complete`, and `decline` / `reply` on a user request. The daemon
 // enforces the budget (user_request_state.mjs); this module parses the verbs and labels the result.
 import { workNotFound } from "./agent_commands.mjs";
@@ -23,7 +23,7 @@ export function parseEta(value, now = Date.now()) {
   try {
     return parseWakeAt(value, now);
   } catch (error) {
-    // tldr-41: the wait-timeout bound read "between 1ms and 57600000ms"; say the maximum and what reaches further.
+    // The wait-timeout bound read "between 1ms and 57600000ms"; say the maximum and what reaches further.
     const max = /must be between 1ms and (\d+)ms/.exec(error.message);
     if (max && !/^\+?0+[smhd]?$/i.test(value.trim()))
       throw new RangeError(

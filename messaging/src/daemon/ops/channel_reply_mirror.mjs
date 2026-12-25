@@ -1,5 +1,6 @@
 import { TightbeamError } from "../../protocol/envelope.mjs";
 import { REPLY_MIRROR_ROUTE_SQL } from "../../integrations/subspace_reply_mirror.mjs";
+import { routeConsumerAbsent } from "../channel_consumer_liveness.mjs";
 import { withTransaction } from "../db.mjs";
 import { endpointHasWakingUnreadSql } from "../lifecycle_transition.mjs";
 import {
@@ -13,14 +14,16 @@ import { LIMIT_BACKOFF_OUTCOME, USAGE_LIMIT_REASON } from "./resume_fail.mjs";
 // channel.reply.publish (live) and the recovery.mirror_replies backfill, so both pick routes by one
 // rule and write delivery rows through the same path.
 // Mirror rule: an active route matching integrations/subspace_reply_mirror.mjs, with a live endpoint
-// and the 'send' capability, that is not the origin route and ALREADY holds a delivery in this conversation. No principal scoping: holding
+// and the 'send' capability, not proven to have no consumer (channel_consumer_liveness.mjs), that is
+// not the origin route and ALREADY holds a delivery in this conversation. No principal scoping: holding
 // the thread is the scope. `agentOnlyEvidence` ignores deliveries of inbound messages (mirrors),
-// so the backfill's own writes never make a route a holder.
+// so the backfill's own writes never make a route a holder. A user reply made while a route was dead
+// (or before its first poll after a daemon restart) stays missing there until an operator runs the backfill.
 export function holderRoutesForReply(
-  db,
+  context,
   { conversationId, originRouteId, agentOnlyEvidence = false },
 ) {
-  return db
+  return context.db
     .prepare(
       `SELECT r.id, r.app_id, r.principal_id, r.endpoint_id, r.selector, r.capabilities, e.state AS endpoint_state
          FROM channel_routes r
@@ -40,24 +43,30 @@ export function holderRoutesForReply(
       } catch {
         return false;
       }
-    });
+    })
+    .filter((route) => !routeConsumerAbsent(context, route));
 }
 
 // No reply target and no route reason: a mirror creates no reply binding, obligation, or ack.
 export function mirrorToHolderRoutes(
-  db,
+  context,
   { binding, messageId, conversationId },
 ) {
-  const routes = holderRoutesForReply(db, {
+  const routes = holderRoutesForReply(context, {
     conversationId,
     originRouteId: binding.channel_route_id,
   });
-  if (routes.length > 0)
-    createDeliveriesForChannelRoutes(db, { conversationId, messageId, routes });
-  return routes.length;
+  if (routes.length === 0) return 0;
+  return createDeliveriesForChannelRoutes(context.db, {
+    conversationId,
+    messageId,
+    routes,
+    liveness: context,
+  }).liveDeliveries.length;
 }
 
-function backfillMirrors(db, { dryRun }) {
+function backfillMirrors(context, { dryRun }) {
+  const { db } = context;
   const messages = db
     .prepare(
       `SELECT id, conversation_id, origin_channel_route_id FROM messages
@@ -70,7 +79,7 @@ function backfillMirrors(db, { dryRun }) {
   );
   const perRoute = new Map();
   for (const message of messages) {
-    const routes = holderRoutesForReply(db, {
+    const routes = holderRoutesForReply(context, {
       conversationId: message.conversation_id,
       originRouteId: message.origin_channel_route_id,
       agentOnlyEvidence: true,
@@ -81,6 +90,7 @@ function backfillMirrors(db, { dryRun }) {
         conversationId: message.conversation_id,
         messageId: message.id,
         routes,
+        liveness: context,
       });
     for (const route of routes) {
       const entry = perRoute.get(route.id) ?? {
@@ -102,10 +112,10 @@ function backfillMirrors(db, { dryRun }) {
   };
 }
 
-export function runMirrorBackfill(db, { dryRun }) {
+export function runMirrorBackfill(context, { dryRun }) {
   return dryRun
-    ? backfillMirrors(db, { dryRun })
-    : withTransaction(db, () => backfillMirrors(db, { dryRun }));
+    ? backfillMirrors(context, { dryRun })
+    : withTransaction(context.db, () => backfillMirrors(context, { dryRun }));
 }
 
 export const recoveryMirrorRepliesOp = {
@@ -135,7 +145,7 @@ export const recoveryMirrorRepliesOp = {
     const startedAt = Date.now();
     const result = {
       dry_run: payload.dry_run,
-      ...runMirrorBackfill(context.db, { dryRun: payload.dry_run }),
+      ...runMirrorBackfill(context, { dryRun: payload.dry_run }),
     };
     context.logger?.info?.({
       event: "recovery_mirror_replies",
@@ -152,7 +162,7 @@ export const recoveryMirrorRepliesOp = {
   },
 };
 
-// ac-jfv.165 `recovery rewake`: an operator (or an agent for its user) asks again for wakes a usage
+// `recovery rewake`: an operator (or an agent for its user) asks again for wakes a usage
 // limit ended. (a) A failed wake whose message still wakes gets a FRESH request (the failed row is
 // never reset). (b) A wake held for a limit is released so the next resumer tick relaunches it.
 const ISO_FIELDS = ["since", "until"];

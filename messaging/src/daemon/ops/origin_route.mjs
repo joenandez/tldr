@@ -1,9 +1,12 @@
 // Origin-pinned user effects (ack, terminal outcome) fan out to every selected
 // channel route, but only the immutable origin route's delivery is typed: the
 // other routes receive plain copies that can confirm, close, or fail nothing.
+// An origin with no consumer can confirm nothing, so the live routes are typed
+// instead and the origin gets the plain copy: the work settles on delivery.
 // Every copy still gets its own reply binding to the sending agent endpoint.
 
 import { TightbeamError } from "../../protocol/envelope.mjs";
+import { routeConsumerAbsent } from "../channel_consumer_liveness.mjs";
 import { createDeliveriesForChannelRoutes } from "./message_shared.mjs";
 
 export function requireOriginRoute(routes, originRouteId) {
@@ -27,15 +30,22 @@ export function createChannelDeliveries(
       routeReason,
       sourceObligationId,
     });
+  const live = routes.filter(
+    (route) => !routeConsumerAbsent(rest.liveness ?? { db }, route),
+  );
+  const confirming =
+    live.length === 0 || live.some((route) => route.id === originRouteId)
+      ? routes.filter((route) => route.id === originRouteId)
+      : live;
   const typed = createDeliveriesForChannelRoutes(db, {
     ...rest,
-    routes: routes.filter((route) => route.id === originRouteId),
+    routes: confirming,
     routeReason,
     sourceObligationId,
   });
   const copies = createDeliveriesForChannelRoutes(db, {
     ...rest,
-    routes: routes.filter((route) => route.id !== originRouteId),
+    routes: routes.filter((route) => !confirming.includes(route)),
   });
   return {
     liveDeliveries: [...typed.liveDeliveries, ...copies.liveDeliveries],

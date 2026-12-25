@@ -1,5 +1,5 @@
 // The one terminal notice a requester gets when the holder of its request
-// stopped for good (ac-4p2j0). Staged inside the custody decision's
+// stopped for good. Staged inside the custody decision's
 // transaction (custody_reconciler.mjs), published after commit.
 
 import { requestContext } from "./held_request.mjs";
@@ -10,7 +10,7 @@ export const failedKey = (attemptId) => `holder-failed:${attemptId}`;
 
 // One notice per request: true when the requester of root `rootExpr` was
 // already told it failed, on any attempt: a holder-failed notice, or a
-// daemon resume-failure notice (ac-jfv.165 usage limit, gone folder, or a
+// daemon resume-failure notice (usage limit, gone folder, or a
 // terminal resume notice) that replies to this request's own opening, about
 // relaunching a holder of it or a replacement admitted for one (r19 F1: it
 // may fail before it adopts the request). A notice about another trigger
@@ -99,7 +99,7 @@ export const notesFor = (db, nodeId) => {
     .all(JSON.stringify(keys));
 };
 
-const CAUSES = {
+export const CAUSES = {
   supervised_exit: "its session crashed or was killed",
   usage_limit_expired:
     "its provider usage limit stopped it and named no reset within 24 hours",
@@ -245,7 +245,7 @@ export function stageFailedAttemptNotices(
           text: abandoned
             ? `${failedText(db, attempt, work.root.id)} It was opened ${openedAgo(work.root, now)}.`
             : failedText(db, attempt, work.root.id),
-          // ac-3d5.95 x jfv.161: an FYI about abandoned work starts no session.
+          // An FYI about abandoned work starts no session.
           closedWork: abandoned,
         },
       },

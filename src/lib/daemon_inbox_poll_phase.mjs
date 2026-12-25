@@ -5,7 +5,12 @@ import {
   runInboxPollChild,
   runOutboundDrainChild,
 } from "./daemon_child_commands.mjs";
-import { emailPollGate } from "./daemon_channel_lease.mjs";
+import {
+  refreshBrokerInboxKey,
+  skippedByChild,
+} from "./daemon_broker_inbox_key.mjs";
+import { PLACEHOLDER_INBOX, emailPollGate } from "./daemon_channel_lease.mjs";
+import { reservePollPhase } from "./daemon_inbox_poll_scheduler.mjs";
 import { getHelmHome } from "./helm_home.mjs";
 import { resolveTldrAgentScope } from "./store.mjs";
 
@@ -80,52 +85,55 @@ export async function runInboxPollChildPhase({
   readTldrAgentPollConfig,
   lease = {}, // { stateRoot, now, log }: test seam for the relay state dir and clock
 }) {
-  const target = resolveInboxTarget({
-    scopes,
-    daemonInstanceId,
-    defaultEmailConfigPath,
-    readEmailConfig,
-    appendActivityEvent,
-    pollOnly,
-    readTldrAgentPollConfig,
-  });
-  if (target.skip) return target.skip;
-  const { targetScope, inboxId } = target;
-  // Strict only once the connector has seen a lease; otherwise always allowed.
-  const gate = emailPollGate(inboxId, lease);
-  if (!gate.allowed) return { action: "skipped", reason: "lease_elsewhere" };
-  const decision = inboxPollScheduler.nextDecision(inboxId);
-  if (!decision.shouldPoll && decision.reason === "poll_skipped_in_flight") {
-    emitInboxPollSchedulerSkip({
+  const release = reservePollPhase(inboxPollScheduler);
+  if (!release) return { action: "skipped", reason: "poll_skipped_in_flight" };
+  try {
+    const target = resolveInboxTarget({
+      scopes,
       daemonInstanceId,
-      targetScope,
-      inboxId,
-      decision,
+      defaultEmailConfigPath,
+      readEmailConfig,
+      appendActivityEvent,
+      pollOnly,
+      readTldrAgentPollConfig,
     });
-    return {
-      action: "skipped",
-      reason: "poll_skipped_in_flight",
-    };
+    if (target.skip) return target.skip;
+    const { targetScope, inboxId } = target;
+    const decision = inboxPollScheduler.nextDecision(inboxId);
+    if (inboxId === PLACEHOLDER_INBOX)
+      await refreshBrokerInboxKey({ ...lease, due: () => decision.shouldPoll });
+    // Strict only once the connector has seen a lease; otherwise always allowed.
+    const gate = emailPollGate(inboxId, lease);
+    if (!gate.allowed) return { action: "skipped", reason: "lease_elsewhere" };
+    if (!decision.shouldPoll && decision.reason === "poll_skipped_in_flight") {
+      emitInboxPollSchedulerSkip({
+        daemonInstanceId,
+        targetScope,
+        inboxId,
+        decision,
+      });
+      return { action: "skipped", reason: "poll_skipped_in_flight" };
+    }
+    if (!decision.shouldPoll)
+      return { action: "skipped", reason: decision.reason || "poll_not_due" };
+    return runScheduledPoll({
+      inboxId,
+      targetScope,
+      schedulerScriptPath,
+      daemonInstanceId,
+      signal,
+      childTimeoutMs,
+      decision,
+      inboxPollScheduler,
+      appendActivityEvent,
+      runInboxPoll,
+      leaseDeadlineMs: gate.deadlineMs,
+      inboxKey: gate.inboxKey,
+      lease,
+    });
+  } finally {
+    release();
   }
-  if (!decision.shouldPoll) {
-    return {
-      action: "skipped",
-      reason: decision.reason || "poll_not_due",
-    };
-  }
-  return runScheduledPoll({
-    inboxId,
-    targetScope,
-    schedulerScriptPath,
-    daemonInstanceId,
-    signal,
-    childTimeoutMs,
-    decision,
-    inboxPollScheduler,
-    appendActivityEvent,
-    runInboxPoll,
-    leaseDeadlineMs: gate.deadlineMs,
-  });
 }
 
 async function runScheduledPoll({
@@ -140,6 +148,8 @@ async function runScheduledPoll({
   appendActivityEvent,
   runInboxPoll,
   leaseDeadlineMs,
+  inboxKey,
+  lease,
 }) {
   const startedAt = Date.now();
   const started = inboxPollScheduler.recordPollStarted(inboxId, {
@@ -155,6 +165,7 @@ async function runScheduledPoll({
       dispatchCaptured: true,
       timeoutMs: childTimeoutMs,
       leaseDeadlineMs,
+      inboxKey,
     });
     if (!child.ok) {
       // A tick can fail after inbound mail was already polled (an outbound
@@ -173,8 +184,8 @@ async function runScheduledPoll({
       });
     }
     const data = child.data || {};
-    if (data.skipped === "lease_expired")
-      return { action: "skipped", reason: "lease_expired" };
+    const skipped = skippedByChild(data, lease.stateRoot);
+    if (skipped) return skipped;
     // pollChannel nests the inbound counts beside the outbound result.
     const inbound = data.inbound || {};
     const candidateFound =
@@ -270,7 +281,7 @@ function pollResult(data, started, candidateFound) {
 
 // Outbound lane: no due gate, only an own in-flight key so it never overlaps
 // itself. It never feeds poll health; only the inbound result stamps that.
-// answerOnly is the answer email lane's drain (tier 1, ac-jfv.74.1): its own key, so a hung
+// answerOnly is the answer email lane's drain (tier 1): its own key, so a hung
 // ordinary drain never holds it, and its own events. An idle tick is silent.
 export async function runOutboundDrainChildPhase({
   scopes,

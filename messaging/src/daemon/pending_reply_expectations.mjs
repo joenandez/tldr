@@ -193,7 +193,7 @@ function latestEffectId(db, obligationId) {
   );
 }
 
-// Stop demands `accept` only where accept would succeed (ac-jfv.160): the shared
+// Stop demands `accept` only where accept would succeed: the shared
 // recipient rule, an open conversation (commit refuses a closed one), and never the
 // session that made the offer or its lineage successor, which would take back handed-off work.
 export function callerActionForPendingOffer(db, endpoint, principalId) {

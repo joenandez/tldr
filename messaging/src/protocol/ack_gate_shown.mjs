@@ -1,4 +1,4 @@
-// ac-kf9rt R4: an armed record's body_shown only ever turns on. Split from
+// An armed record's body_shown only ever turns on. Split from
 // ack_gate.mjs (its complexity limit); layout and rules: the ack_gate.mjs header.
 
 import { randomBytes } from "node:crypto";

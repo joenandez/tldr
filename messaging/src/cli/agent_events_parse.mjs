@@ -1,4 +1,4 @@
-// Flags of the conversation-event verbs (tldr-21): `agent events append|follow`, `agent interrupt --operator`,
+// Flags of the conversation-event verbs: `agent events append|follow`, `agent interrupt --operator`,
 // and `--message-key` on send/reply. Import-free so agent_commands.mjs can use it without a cycle; the
 // agent parser's own helpers (`takeFlag`, `required`, `usage`) are passed in, like agent_operator_parse.mjs.
 

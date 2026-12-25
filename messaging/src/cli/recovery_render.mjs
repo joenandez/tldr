@@ -1,4 +1,4 @@
-// The replacement SessionStart's recovery text (moved out of hook_commands.mjs, ac-kf9rt, to keep that file under its size baseline).
+// The replacement SessionStart's recovery text (moved out of hook_commands.mjs, to keep that file under its size baseline).
 import { shortId } from "../protocol/ids.mjs";
 
 /**

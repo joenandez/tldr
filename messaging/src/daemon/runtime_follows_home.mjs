@@ -1,9 +1,10 @@
-// tldr-40: an Academy wake runs on the runtime the agent's home names now, never the stored one: a moved home gets a
+// An Academy wake runs on the runtime the agent's home names now, never the stored one: a moved home gets a
 // cold replacement on the live runtime, an unreadable one defers, a refused one ends the wake.
 
 import { tightbeamRecipeCommand } from "../cli/package_context.mjs";
 import { generateId, shortId } from "../protocol/ids.mjs";
 import { withTransaction } from "./db.mjs";
+import { rootRequesterLineage } from "./lifecycle_transition.mjs";
 import {
   retireAbandonedRequest,
   routeExistingMessage,
@@ -95,7 +96,7 @@ export function runtimeSwitchWake(db, request) {
   if (!row) return null;
   const thread = shortId(row.conversation_id);
   return {
-    briefLead: `This thread was already in progress on another runtime and now continues with you. Before you act, read the thread for context: run \`${tightbeamRecipeCommand()} agent thread --thread ${thread}\` (its earlier messages are also in your session-start recovery context).\n\n`,
+    briefLead: `This thread was already in progress in another session and now continues with you. Before you act, read the thread for context: run \`${tightbeamRecipeCommand()} agent thread --thread ${thread}\` (its earlier messages are also in your session-start recovery context).\n\n`,
   };
 }
 
@@ -111,43 +112,18 @@ export function academyPrincipalRef(db, request) {
   );
 }
 
-// The old endpoint never wakes again: its custody moves, attempts superseded as recovery does (old closes, next generation opens).
+// The old endpoint never wakes again: its custody moves in place, a generation bump fencing its stale evidence. An attempt
+// moves too: closing it would make every wake about its work (a custody-lost offer copy) read as closed work.
 function moveHeldWork(db, { from, to, now }) {
   const held = db
     .prepare(
-      "SELECT * FROM obligations WHERE custodian_endpoint_id = ? AND status = 'open'",
+      "SELECT id FROM obligations WHERE custodian_endpoint_id = ? AND status = 'open'",
     )
     .all(from);
-  for (const obligation of held) {
-    if (obligation.role !== "attempt") {
-      db.prepare(
-        "UPDATE obligations SET custodian_endpoint_id = ?, generation = generation + 1, updated_at = ? WHERE id = ?",
-      ).run(to, now, obligation.id);
-      continue;
-    }
-    db.prepare(
-      "UPDATE obligations SET status = 'closed', resolution = 'superseded', resolution_replacement_id = ?, resolution_source = ?, updated_at = ? WHERE id = ?",
-    ).run(obligation.parent_id, RUNTIME_SWITCHED, now, obligation.id);
-    const generation =
-      db
-        .prepare(
-          "SELECT MAX(generation) AS n FROM obligations WHERE parent_id = ? AND role = 'attempt'",
-        )
-        .get(obligation.parent_id).n + 1;
-    db.prepare(
-      `INSERT INTO obligations (id, conversation_id, parent_id, role, status, generation, accountable_principal_id, custodian_endpoint_id, created_at, updated_at)
-       VALUES (?, ?, ?, 'attempt', 'open', ?, ?, ?, ?, ?)`,
-    ).run(
-      generateId("obligation"),
-      obligation.conversation_id,
-      obligation.parent_id,
-      generation,
-      obligation.accountable_principal_id,
-      to,
-      now,
-      now,
-    );
-  }
+  const moveObligation = db.prepare(
+    "UPDATE obligations SET custodian_endpoint_id = ?, generation = generation + 1, updated_at = ? WHERE id = ?",
+  );
+  for (const obligation of held) moveObligation.run(to, now, obligation.id);
   // The new endpoint has no session yet: its expectations carry none until adoption stamps them (restampMovedExpectations).
   const move = (sql) => db.prepare(sql).run(to, from);
   move(
@@ -162,6 +138,11 @@ function moveHeldWork(db, { from, to, now }) {
   move(
     "UPDATE reply_waits SET endpoint_id = ?, provider_session_id = NULL, process_generation = NULL WHERE endpoint_id = ? AND state IN ('pending_delivery', 'eligible')",
   );
+  // A moved attempt's scheduled wakes go with it, so its due or re-wake check wakes the new holder (invariant D);
+  // a wake of an attempt that stayed (closed failed after its wake fired) keeps its owed re-wake notice.
+  db.prepare(
+    "UPDATE scheduled_wakes SET endpoint_id = ? WHERE endpoint_id = ? AND cancelled_at IS NULL AND attempt_id IN (SELECT id FROM obligations WHERE custodian_endpoint_id = ?)",
+  ).run(to, from, to);
   return held.length;
 }
 
@@ -180,13 +161,19 @@ function admitRuntimeSwitch(db, { requestId, runtime, now, launchable }) {
        SELECT ?, principal_id, authority_name, NULL, 'dead', ?, launch_mode, authority_reference, academy_agent_name, academy_permission_mode, created_by_app_id, ?, ?
          FROM endpoints WHERE id = ?`,
     ).run(endpointId, runtime, now, now, request.endpoint_id);
-    // A thread may have no root, so the delivery carries no obligation: the same typed route, no source.
+    // The copy keeps the trigger delivery's typed route (a custody-lost or scheduled wake), so it is judged and
+    // presented as the same wake; an untyped trigger (a thread may have no root) stays untyped.
+    const trigger = db
+      .prepare(
+        "SELECT route_reason, source_obligation_id FROM deliveries WHERE message_id = ? AND endpoint_id = ? AND state IN ('pending', 'claimed')",
+      )
+      .get(request.message_id, request.endpoint_id);
     const routed = routeExistingMessage(db, {
       messageId: request.message_id,
       endpointId,
       subjectId: request.endpoint_id,
-      routeReason: null,
-      sourceObligationId: null,
+      routeReason: trigger?.route_reason ?? null,
+      sourceObligationId: trigger?.source_obligation_id ?? null,
       now,
     });
     if (routed === null) {
@@ -213,6 +200,94 @@ function admitRuntimeSwitch(db, { requestId, runtime, now, launchable }) {
       ...superseded,
     };
   });
+}
+
+// The message and its reply ancestors, nearest first.
+const LINEAGE = `WITH RECURSIVE lineage(id, parent, depth) AS (
+    SELECT id, in_reply_to_message_id, 0 FROM messages WHERE id = ?
+    UNION ALL
+    SELECT m.id, m.in_reply_to_message_id, depth + 1 FROM messages m JOIN lineage ON m.id = lineage.parent WHERE depth < 1000)`;
+
+// The root of the nearest work the message or a reply ancestor names, or null; `opens`: the message itself opened it.
+function reportedRoot(db, messageId) {
+  const work = db
+    .prepare(
+      `${LINEAGE} SELECT me.obligation_id AS id, me.effect = 'open' AND lineage.depth = 0 AS opens
+         FROM lineage JOIN message_effects me ON me.message_id = lineage.id AND me.obligation_id IS NOT NULL
+        ORDER BY lineage.depth LIMIT 1`,
+    )
+    .get(messageId);
+  if (!work || work.opens) return null;
+  return db
+    .prepare(
+      `WITH RECURSIVE chain(id, parent_id) AS (
+         SELECT id, parent_id FROM obligations WHERE id = ?
+         UNION ALL SELECT p.id, p.parent_id FROM obligations p JOIN chain ON p.id = chain.parent_id)
+       SELECT o.* FROM obligations o JOIN chain ON chain.id = o.id WHERE o.role = 'root'`,
+    )
+    .get(work.id);
+}
+
+// A report is mail about work this agent asked for (it opened the root; the root's accountable principal is the
+// worker), or a late word on its own finished work. An open root of its own is recovered with the root.
+function isReport(db, request) {
+  const root = reportedRoot(db, request.message_id);
+  if (!root) return false;
+  const requester = rootRequesterLineage(db, root.id);
+  if (root.accountable_principal_id !== request.principal_id)
+    return requester?.principal_id === request.principal_id;
+  // Its own agent works on it too: while that is open, only the session that asked is the requester.
+  return (
+    root.status !== "open" ||
+    [
+      requester?.endpoint_id,
+      ...(requester?.replacement_endpoint_ids ?? []),
+    ].includes(request.endpoint_id)
+  );
+}
+
+// Ends the wake's own hold on its request, so what follows starts from an unclaimed one (a hold can be found after the claim).
+function releaseRequest(db, { requestId, state, now }) {
+  withTransaction(db, () => {
+    db.prepare(
+      "UPDATE claims SET state = 'released', outcome = 'failed', released_at = ? WHERE resource_type = 'resume_request' AND resource_id = ? AND state = 'claimed'",
+    ).run(now, requestId);
+    db.prepare(
+      "UPDATE resume_requests SET state = ?, updated_at = ? WHERE id = ? AND state IN ('pending', 'claimed')",
+    ).run(state, now, requestId);
+  });
+}
+
+/**
+ * The wake's own message was already read at this endpoint: a replacement would deliver it a second time, so the request is
+ * done. Mail still unread there gets its own wake (the resumer's successor pass). True when it ended the request.
+ */
+export function endReadWake(db, { request, now }) {
+  const read = db
+    .prepare(
+      "SELECT MAX(read_at IS NOT NULL) AS yes FROM deliveries WHERE message_id = ? AND endpoint_id = ?",
+    )
+    .get(request.message_id, request.endpoint_id).yes;
+  if (!read) return false;
+  releaseRequest(db, { requestId: request.id, state: "completed", now });
+  return true;
+}
+
+/**
+ * A report whose requester's session is held for good goes to a new session of the same agent, in the same home and on the
+ * same runtime, exactly as a runtime switch moves a thread. The held endpoint is superseded, so there is one replacement:
+ * its other unread mail moves too, and later reports are routed to it. Null when the message is no report, or was abandoned.
+ */
+export function admitHeldReport(db, { request, now }) {
+  if (!isReport(db, request)) return null;
+  releaseRequest(db, { requestId: request.id, state: "pending", now });
+  const admitted = admitRuntimeSwitch(db, {
+    requestId: request.id,
+    runtime: request.runtime,
+    now,
+    launchable: () => true,
+  });
+  return admitted === "busy" ? null : admitted;
 }
 
 // The trigger message was abandoned on its dead holder, so it is never delivered late. Retire the request like

@@ -6,7 +6,7 @@ import { tightbeamStateRootFor } from "./store.mjs";
 const POLL_MS = 1000;
 export const FALLBACK_MS = 30_000;
 
-// Written by the Tightbeam daemon on every user-route delivery insert (ac-jfv.74.1); we poll its stat key.
+// Written by the Tightbeam daemon on every user-route delivery insert; we poll its stat key.
 export const urgentWatermarkPath = (stateRoot = tightbeamStateRootFor()) =>
   userRouteSignalPath(stateRoot);
 
@@ -35,9 +35,9 @@ async function runTick(tick, reason) {
 }
 
 // Why the lane ticks now, or null: the watermark moved, a probe is due, or the fallback period passed.
-function wakeReason({ moved, probeAt, sinceTickMs, nowMs, fallbackMs }) {
+function wakeReason({ moved, probes, sinceTickMs, nowMs, fallbackMs }) {
   if (moved) return "watermark";
-  if (nowMs >= probeAt) return "probe";
+  if (probes.some((at) => nowMs >= at)) return "probe";
   return sinceTickMs >= fallbackMs ? "fallback" : null;
 }
 
@@ -46,7 +46,7 @@ async function pollOnce(state, { tick, watermarkPath, fallbackMs, now }) {
   const current = watermarkKeyOf(watermarkPath);
   const reason = wakeReason({
     moved: current !== null && current !== state.seen,
-    probeAt: state.probeAt,
+    probes: state.probes,
     sinceTickMs: now() - state.lastTickAt,
     nowMs: now(),
     fallbackMs,
@@ -55,9 +55,9 @@ async function pollOnce(state, { tick, watermarkPath, fallbackMs, now }) {
   state.seen = current ?? state.seen;
   // A probe is not a fallback claim: the 30 s cadence goes on from the last one.
   if (reason !== "probe") state.lastTickAt = now();
-  if (now() >= state.probeAt) state.probeAt = Infinity; // served by this tick
-  const wakeInMs = await runTick(tick, reason);
-  if (wakeInMs > 0) state.probeAt = Math.min(state.probeAt, now() + wakeInMs);
+  state.probes = state.probes.filter((at) => at > now()); // the due ones are served by this tick
+  const wakes = [await runTick(tick, reason)].flat().filter((ms) => ms > 0);
+  state.probes.push(...wakes.map((ms) => now() + ms));
 }
 
 // The wake shared by the four user-route lanes (Slack and email, answer and notice). Each `pollMs`
@@ -66,7 +66,7 @@ async function pollOnce(state, { tick, watermarkPath, fallbackMs, now }) {
 // last tick's start. One tick at a time: the lane's next poll waits for it, and a move that lands
 // during a tick is served right after it (the watermark seen is taken before the tick). A long
 // answer send holds only its own lane, never a notice lane (each tier has its own consumer).
-// A tick may return a number of ms (daemon_retry_wake.mjs): one more tick, a "probe", runs then, for
+// A tick may return ms, one or several (daemon_retry_wake.mjs): one more tick, a "probe", runs at each, for
 // a delivery it failed that becomes offerable before the fallback. Idle lanes never probe.
 // Stop (or --once) waits for the tick in flight. `waitFn` and `now` are injectable for tests.
 export function createWatermarkWakeLane({
@@ -85,7 +85,7 @@ export function createWatermarkWakeLane({
     const state = {
       seen: watermarkKeyOf(watermarkPath),
       lastTickAt: -Infinity,
-      probeAt: Infinity,
+      probes: [],
     };
     do {
       // Yield a macrotask so an instant waitFn can never starve the other lanes.

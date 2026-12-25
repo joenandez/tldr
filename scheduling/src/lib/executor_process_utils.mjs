@@ -8,7 +8,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-const TRUNCATION_MARKER = "\n[... helm output truncated ...]\n";
+export const TRUNCATION_MARKER = "\n[... helm output truncated ...]\n";
 
 export function positiveIntegerEnv(name, fallback = null, env = process.env) {
   const raw = env[name];

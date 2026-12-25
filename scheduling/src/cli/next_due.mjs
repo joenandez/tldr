@@ -1,4 +1,4 @@
-// acad-53 (N8): `tasks next-due` tells a cloud host's daemon when Helm next
+// `tasks next-due` tells a cloud host's daemon when Helm next
 // needs the host, so the control plane can resume a stopped host for
 // schedules. File-only (no systemctl, user bus or XDG): the host daemon runs
 // outside the user session.

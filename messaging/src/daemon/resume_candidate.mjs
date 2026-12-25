@@ -2,7 +2,7 @@
 // candidate query). One rule, two readers: the resumer itself, and the
 // stalled-holder catch-all (holder_stall.mjs), which must never call work
 // "stopped" while a launch the resumer will run is pending, nor "coming"
-// when no such launch exists (ac-4p2j0 r9).
+// when no such launch exists.
 
 import { copilotWakeScopeSql } from "./copilot_wake.mjs";
 import { endpointHasWakingUnreadSql } from "./lifecycle_transition.mjs";
@@ -61,7 +61,7 @@ export function selectablePendingSql(alias, runtimes, nowIso) {
           -- launch fence. Its completion/failure/expiry releases eligibility
           -- without adding another lease or endpoint state.
           -- Starts from this endpoint's claimed requests (a seek), then asks each for its live
-          -- claim, so the fence never walks claim history (ac-srg29.5).
+          -- claim, so the fence never walks claim history.
           AND NOT EXISTS (
             SELECT 1
               FROM resume_requests active

@@ -1,4 +1,4 @@
-// The user-route delivery signal (user priority lane, ac-jfv.74.1).
+// The user-route delivery signal (user priority lane).
 //
 // Whenever the daemon inserts a delivery on a channel route (a user-facing one; agent-to-agent
 // deliveries have no route), it appends an ISO timestamp and a newline to

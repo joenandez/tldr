@@ -1,4 +1,4 @@
-// The ack-first gate's verdict (ac-jfv.156): expiry, a clock behind arming,
+// The ack-first gate's verdict: expiry, a clock behind arming,
 // corruption and the refusal cap are decided here, PER MESSAGE ID, from the lock-free files
 // of ack_gate.mjs (see its header for the layout and the invariant). One id
 // spending its 3 refusals or 5 minutes escapes alone; the others keep gating.

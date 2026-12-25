@@ -11,12 +11,10 @@ import { join } from "node:path";
 import {
   appendJsonLine,
   canonicalEventsPathFor,
-  daemonHealthStatePath,
   ensureGlobalRuntimeDirs,
   eventsRoot,
-  readJsonIfExists,
-  writeJsonAtomic,
 } from "./store.mjs";
+import { recordHealthState } from "./health_state.mjs";
 import { appendPublicEvent } from "./read_store.mjs";
 import {
   publicEventFromActivity,
@@ -314,20 +312,6 @@ export function tailEventsByType(
     .slice(0, max);
 }
 
-function loadHealthState() {
-  return (
-    readJsonIfExists(daemonHealthStatePath(), {
-      version: "1.0",
-      states: {},
-    }) || { version: "1.0", states: {} }
-  );
-}
-
-function saveHealthState(states) {
-  ensureGlobalRuntimeDirs();
-  writeJsonAtomic(daemonHealthStatePath(), { version: "1.0", states });
-}
-
 function healthEventType(nextState) {
   if (nextState === "dispatch_stale") return "runtime_health_dispatch_stale";
   if (nextState === "service_not_running")
@@ -336,23 +320,22 @@ function healthEventType(nextState) {
   return null;
 }
 
+// A first "ok" is not news; any other change of state is.
+function transitionEventType(previous, nextState) {
+  if (previous === nextState || (nextState === "ok" && !previous)) return null;
+  return healthEventType(nextState);
+}
+
+// partial.healthBatch (from loadHealthStateBatch) defers the write to
+// saveHealthStateBatch; it is not part of the event.
 export function trackHealthTransition(key, nextState, partial = {}) {
   if (!key || !nextState) return null;
-  const current = loadHealthState();
-  const previous = current.states[key] || null;
-  current.states[key] = nextState;
-  saveHealthState(current.states);
-
-  if (nextState === "ok") {
-    if (!previous || previous === "ok") return null;
-  } else if (previous === nextState) {
-    return null;
-  }
-
-  const type = healthEventType(nextState);
+  const { healthBatch = null, ...fields } = partial;
+  const previous = recordHealthState(key, nextState, healthBatch);
+  const type = transitionEventType(previous, nextState);
   if (!type) return null;
   return appendActivityEvent({
-    ...partial,
+    ...fields,
     type,
     level: nextState === "ok" ? "info" : "error",
     status: nextState === "ok" ? "success" : "failure",

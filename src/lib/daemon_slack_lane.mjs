@@ -210,7 +210,7 @@ export function recordLaneResult({
 }
 
 // One outbound channel per daemon process and credentials file, so the owner and route it
-// resolved are reused by later ticks (ac-jfv.97). New credentials (a Slack re-setup) get a new one.
+// resolved are reused by later ticks. New credentials (a Slack re-setup) get a new one.
 let outboundChannel = null;
 export function slackOutboundChannel(home) {
   const key = `${home}\0${slackCredentialsIdentity(home)}`;
@@ -235,7 +235,7 @@ async function runSteps({ home, daemonInstanceId, steps }) {
 
 // The tick has its own deadline (postTimeoutMs, started once the claim is in hand), not the
 // daemon phase's signal: that signal is the shared 35 s limit, and it cut off posts Slack
-// already held (ac-jfv.59). The phase budgets claim + deadline + look + settle; an overrun only
+// already held. The phase budgets claim + deadline + look + settle; an overrun only
 // frees the lane, and the tick runs on under its own deadline inside its lease.
 export function runSlackOutboundOnce({
   home,
@@ -264,7 +264,7 @@ export function runSlackOutboundOnce({
 }
 
 // Inbound on its own lane and phase: a slow or aborted outbound send cannot use up
-// its budget and retry the waiting inbox lines (ac-jfv.74).
+// its budget and retry the waiting inbox lines.
 export function runSlackInboundOnce({ home, daemonInstanceId, signal }) {
   const channel = createTightbeamSlackChannel({ home });
   return runSteps({
@@ -335,7 +335,7 @@ export async function slackTickOnce({
 
 // Returns a slack lane (outbound, inbound, or the working sweep); the loop supplies
 // its own cadence and stop state. Only the inbound lane supervises the listener:
-// its phase stays short, while an outbound tick can hold its lane for minutes (ac-jfv.59).
+// its phase stays short, while an outbound tick can hold its lane for minutes.
 export function createSlackLane({
   once,
   isStopped,

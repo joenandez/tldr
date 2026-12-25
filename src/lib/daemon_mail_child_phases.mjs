@@ -81,7 +81,7 @@ export async function runDaemonMailSequence({
 
 // The outbound lane: one drain child on its own timeout. It writes no poll
 // health, so an outbound result never stamps last_successful_poll_at. answerOnly
-// is the answer email lane's drain (tier 1, ac-jfv.74.1): its own phase and short timeout.
+// is the answer email lane's drain (tier 1): its own phase and short timeout.
 export async function runDaemonOutboundSequence({
   runPhase,
   scopes,

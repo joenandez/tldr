@@ -1,4 +1,4 @@
-// What a held request's wake or resume note asks of its holder (ac-9akau): deliver, slip once, or
+// What a held request's wake or resume note asks of its holder: deliver, slip once, or
 // park silently. Never "say what you're doing": that is the message the user budget forbids.
 import { tightbeamCommandName } from "../cli/package_context.mjs";
 

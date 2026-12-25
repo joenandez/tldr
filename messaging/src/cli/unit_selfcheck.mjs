@@ -1,4 +1,4 @@
-// Startup self-check for tldr-tightbeam.service (acad-35). The unit runs this as ExecStartPost=, so
+// Startup self-check for tldr-tightbeam.service. The unit runs this as ExecStartPost=, so
 // it fires on every unit start, boot and cold resume included, with no ensureDaemon caller around.
 // It exits 1 when no Tightbeam socket answers within SELFCHECK_TIMEOUT_MS, which fails the start.
 // "Final" is decided here, not by systemd's counters (NRestarts and StartLimitBurst also count
@@ -16,6 +16,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { boundRuntimeSocket } from "../protocol/daemon_socket_path.mjs";
 
 export const SELFCHECK_TIMEOUT_MS = 30_000;
 // Restarts allowed after the first failed check, then the unit ends `failed`.
@@ -99,6 +100,12 @@ function unitFacts(run) {
   }
 }
 
+// The socket clients use: the runtime one when bound, else the legacy one.
+const clientSocket = (stateRoot) => {
+  const legacy = path.join(stateRoot, "tightbeam.sock");
+  return boundRuntimeSocket(legacy) ?? legacy;
+};
+
 // In the state root the daemon owns: $XDG_RUNTIME_DIR was unreadable from the unit on a real host (EACCES).
 export const markerPath = (stateRoot) =>
   path.join(stateRoot, "unit-selfcheck.marker");
@@ -136,7 +143,7 @@ const logDefault = (fields) =>
 /** Run the check. Resolves the exit code: 0 the socket answered, 1 it did not. Logs one line. */
 export async function runSelfcheck({
   stateRoot,
-  probe = () => probeSocket(path.join(stateRoot, "tightbeam.sock")),
+  probe = () => probeSocket(clientSocket(stateRoot)),
   run = spawnSync,
   log = logDefault,
   marker,

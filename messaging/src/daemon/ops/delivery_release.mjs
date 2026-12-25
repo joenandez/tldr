@@ -9,7 +9,7 @@
 // no longer held cannot be released again; it fails closed with
 // claim_expired.
 //
-// Optional `outcome: "aborted_unsent"` (ac-jfv.87): the claimant was cut off
+// Optional `outcome: "aborted_unsent"`: the claimant was cut off
 // before it sent anything. The claim then gives its attempt back, and
 // delivery.claim auto-select offers the delivery again with no backoff.
 
@@ -53,7 +53,7 @@ export const deliveryReleaseOp = {
     if (releaseOutcome !== null && releaseOutcome !== UNSENT_ABORT_OUTCOME) {
       throw new TightbeamError('malformed_request', `outcome must be "${UNSENT_ABORT_OUTCOME}" when present`, { field: 'outcome' });
     }
-    // Optional on a plain release (ac-9glj): why the claimant gave the claim up.
+    // Optional on a plain release: why the claimant gave the claim up.
     const cause = readConsumerCause(payload, { allowed: releaseOutcome === null, rule: 'on a plain release' });
 
     const now = new Date();

@@ -6,6 +6,7 @@
 import { TightbeamError } from "../../protocol/envelope.mjs";
 import { SCHEDULED_WAKE_ROUTE_REASON } from "../scheduled_wakes.mjs";
 import { LIMIT_BACKOFF_OUTCOME } from "./resume_fail.mjs";
+import { lastFailure } from "./operator_last_failure.mjs";
 import { holderNoteVisibleSql } from "./reserved_notice.mjs";
 import { stagedResolutionFacts } from "./staged_resolution_facts.mjs";
 
@@ -53,9 +54,9 @@ function heldUntil(db, { conversationId, ids }) {
 
 /**
  * @param {{root: object, nodes: object[], attention: object|null}} chain the rows projectionForRoot already read
- * @returns {{updated_at: string, last_progress_at: string|null, held_until: string|null, wakes: {since_progress: number, next_at: string|null, last_reason: string|null}, attention: 'needs_attention'|null, staged_resolution: object|null}}
+ * @returns {{updated_at: string, last_progress_at: string|null, held_until: string|null, wakes: {since_progress: number, next_at: string|null, last_reason: string|null}, attention: 'needs_attention'|null, staged_resolution: object|null, last_failure: {code: string, at: string}|null}}
  */
-export function operatorFacts(db, { root, nodes, attention }) {
+export function operatorFacts(db, { root, nodes, attention, logger }) {
   const ids = nodes.map((node) => node.id);
   const progress = ids.length
     ? db
@@ -77,7 +78,7 @@ export function operatorFacts(db, { root, nodes, attention }) {
     : [];
   const pending = live.filter((wake) => wake.fired_at === null);
   // Emissions, not rows: the one-hour re-wake reuses its row and sends another wake delivery. The route reason is a
-  // literal so the read opts into deliveries_scheduled_wake (ac-srg29.5): one root's wakes after a time, not a scan.
+  // literal so the read opts into deliveries_scheduled_wake: one root's wakes after a time, not a scan.
   const emitted = db
     .prepare(
       `SELECT COUNT(DISTINCT d.message_id) AS n FROM deliveries d JOIN messages m ON m.id = d.message_id
@@ -99,18 +100,19 @@ export function operatorFacts(db, { root, nodes, attention }) {
     attention: attention && root.status === "open" ? "needs_attention" : null,
     staged_resolution:
       root.status === "open" ? stagedResolutionFacts(db, root.id) : null,
+    last_failure: lastFailure(db, { root, nodes, logger }),
   };
 }
 
 const SHORT_MESSAGE_ID = /^msg_[0-9a-f]{8,31}$/;
 
-// message.operator_show (ac-3d5.153.1): an operator, outside any session,
+// message.operator_show: an operator, outside any session,
 // reads one message by id: who wrote it (origin agent|inbound), when, and what.
 // Strictly read-only: one SELECT, never message.read or message.receive (which
 // mark read, claim, complete resumes and wake). Visible when the caller's app
 // created the sender or a recipient, the same app trust as operator_cancel;
 // any other id, existing or not, is the same refusal. A `msg_` + 8..31 hex
-// prefix resolves to the one visible id it starts (ac-3d5.166); two or more is
+// prefix resolves to the one visible id it starts; two or more is
 // message_ambiguous.
 export const messageOperatorShowOp = {
   name: "message.operator_show",

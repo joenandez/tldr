@@ -1,6 +1,6 @@
-// Schema 32 (ac-jfv.239): `deliveries.failure_cause`, a failed copy's durable cause (claims_shared.mjs
+// Schema 32: `deliveries.failure_cause`, a failed copy's durable cause (claims_shared.mjs
 // owns the vocabulary). Before it, the only record was the delivery's latest claim outcome, so the
-// migration fills every failed row from that. A channel copy with any other outcome (a pre-ac-votvj
+// migration fills every failed row from that. A channel copy with any other outcome (an earlier
 // exhaustion left only `expired`) keeps it as legacy:<outcome>, which counts unresolved. An endpoint
 // delivery has no cause unless it was skipped.
 import {

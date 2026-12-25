@@ -64,7 +64,7 @@ export const BUSY_LINE_CANDIDATES_SQL = `
   SELECT m.id, m.created_at, json_extract(m.metadata, '$.provider_metadata.provider_received_at') AS provider_received_at,
          e.id AS endpoint_id, e.academy_agent_name, e.state AS endpoint_state, MAX(d.rowid) AS latest_delivery,
          -- Owner exit proof, or a headless run that already settled idle: a manifest runtime (pi)
-         -- records no owner pid, and "busy" was false for it (ops-31). Mid-turn still reads busy.
+         -- records no owner pid, and "busy" was false for it. Mid-turn still reads busy.
          (${ownerGoneSql("e")} OR (e.state = 'idle' AND e.launch_mode IS 'non_interactive')) AS stopped,
          EXISTS (SELECT 1 FROM deliveries rcv WHERE rcv.message_id = m.id AND rcv.channel_route_id IS NULL
                     AND rcv.state <> 'failed' AND rcv.read_at IS NOT NULL) AS received,

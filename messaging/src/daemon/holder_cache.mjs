@@ -1,4 +1,4 @@
-// The holder cache (ac-srg29): a synchronous read of an async lsof probe of
+// The holder cache: a synchronous read of an async lsof probe of
 // one Codex thread-writer lock, so deciders inside a transaction never wait on
 // a child process. codex_thread_host.mjs turns its answers into host answers.
 

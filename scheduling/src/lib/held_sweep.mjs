@@ -32,8 +32,9 @@ function nextSlotMs(job, slot) {
 }
 
 // The run's final agent (AC-15): same precedence as holdAtExit, then the job's provider.
-// The completed event records the deciding agent (held_at_exit decidingAgent / the handed-off marker's agent).
-const finalAgent = (job, event) => event.payload?.agent || providerOf(job);
+// The completed event records the deciding runtime (held_at_exit decidingRuntime / the marker's fallback agent), else the captured one.
+const finalAgent = (job, event) =>
+  event.payload?.agent || event.payload?.actual_runtime || providerOf(job);
 
 async function tryHold(scope, { job, event, nextSlot }, now) {
   const outcome = await mutateJobs(scope, "held_sweep", (jobs) => {

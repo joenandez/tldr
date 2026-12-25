@@ -12,7 +12,7 @@ export const UNSENT_OUTCOME = "aborted_unsent";
 // How a failed attempt settles: `aborted_unsent` first, before any terminal failure, so an
 // abort that cut an awaited pre-write step short (sender lookup, target resolution) cannot
 // read as that step's permanent failure. Only a failure that cannot heal is final: a cut
-// overflow keeps its receipt and resumes on retry (ac-jfv.59).
+// overflow keeps its receipt and resumes on retry.
 export function failureOutcome(ctx, error) {
   if (ctx.signal?.aborted && !ctx.sent) return UNSENT_OUTCOME;
   const permanent = error instanceof SlackApiError && error.permanent;
@@ -20,8 +20,8 @@ export function failureOutcome(ctx, error) {
 }
 
 // The bound of one settle call. The user-route lanes bound it shorter than the normal 30 s
-// (ac-jfv.74.1). On those lanes a complete runs to the lease end: Tightbeam accepts it until then
-// (claim_expired after), and a killed complete leaves a posted reply undelivered (ac-jfv.81).
+// On those lanes a complete runs to the lease end: Tightbeam accepts it until then
+// (claim_expired after), and a killed complete leaves a posted reply undelivered.
 // Trade-off: the next answer waits up to the rest of the lease (~20 s), not 8 s. The end is read
 // from lease_expires_at, capped at the lane's lease length so a bad value does not stretch it;
 // this host's clock against Tightbeam's can skew it, so a complete may still run past the real

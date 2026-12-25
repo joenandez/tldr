@@ -18,7 +18,7 @@
 # this front door and every surface exposes one command (W6 lane L).
 #
 # The command is `tldr-agents`, not `tldr`, because the tldr-pages CLI
-# installs `tldr` (Joe, 2026-09-28). FRONT_DOOR below is the only place this
+# installs `tldr`. FRONT_DOOR below is the only place this
 # script spells its own name.
 #
 # The plugin's hooks.json runs `tldr-agents messaging hook <event>` for every session
@@ -129,7 +129,7 @@ verb	messaging	agent inbox	component	List received messages.
 usage	messaging	agent inbox	agent inbox [--unread]
 verb	messaging	agent status	component	Show work state, holder, who it waits on, and delivery step, or outbound delivery status.
 usage	messaging	agent status	agent status (--work <work_id>|--message <message_id>) [--wait-delivery <duration>] [--timeout <ms>]
-usage	messaging	agent status	agent status --work <work_id> --operator [--timeout <ms>]
+usage	messaging	agent status	agent status --work <work_id> [--work <work_id> ...] --operator [--timeout <ms>]
 verb	messaging	agent sessions	component	List live or resumable agent sessions, this folder first.
 usage	messaging	agent sessions	agent sessions [--agent <name> | --here | --cwd <path>] [--runtime <runtime>] [--state <busy|idle|stopped|ended|unknown>] [--all]
 verb	messaging	agent threads	component	List the threads you started or take part in, and who each is waiting on.
@@ -425,7 +425,7 @@ area_for() { # <word>; prints the area an invocation word selects
   esac
 }
 
-# `recover` (tldr-7): one command after a usage limit or an account switch. Helm releases held runs,
+# `recover`: one command after a usage limit or an account switch. Helm releases held runs,
 # then Tightbeam re-fires limit wakes and resumes sessions a limit cut off mid-turn. One summary; the
 # exit status is nonzero when either step fails. Helm's release-held has no dry run, so --dry-run
 # skips it and says so; Tightbeam's step does dry-run.
@@ -536,7 +536,7 @@ if [ "$#" -ge 3 ] && [ "$1" = messaging ] && [ "$2" = hook ]; then
           TIGHTBEAM_CLI=${TIGHTBEAM_CLI:-${libexec_dir}/tightbeam}
           export TIGHTBEAM_CLI
           # Sourced, not exec'd: a second /bin/sh costs 0.1-0.5 s on a loaded
-          # host (ac-jfv.254.2). The gate ends in `exit` and is written for a
+          # host. The gate ends in `exit` and is written for a
           # plain shell, so -e and -u come off first. A missing gate keeps the
           # exec's exit status (`.` would exit 1 in bash, 2 in dash).
           set +eu
@@ -604,7 +604,7 @@ elif mode=$(help_after 1 "$@"); then
 fi
 
 # Slack and email live in this layer, not Tightbeam: the operator's JSON read of one
-# message gets its thread links from tldr (ac-3d5.166); the entry runs Tightbeam itself.
+# message gets its thread links from tldr; the entry runs Tightbeam itself.
 is_operator_show() { # [args...]: `agent show` as the first two tokens, --operator and --json as whole tokens
   [ "${1:-}" = agent ] && [ "${2:-}" = show ] || return 1
   have_operator=0

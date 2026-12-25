@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 
 // launchd's `bootout` returns while the job is still draining: `launchctl
 // print` keeps reporting it (state = SIGTERMed, old pid listed) until the
@@ -75,4 +76,86 @@ export function bootoutLaunchdJob(target, options = {}) {
     );
   }
   return waitForLaunchdRelease(target, options);
+}
+
+const LAUNCHD_EIO = 5;
+const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+function programArguments(plistPath) {
+  const plist = readFileSync(plistPath, "utf8");
+  const list = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(
+    plist,
+  )?.[1];
+  return [...(list || "").matchAll(/<string>([\s\S]*?)<\/string>/g)].map(
+    ([, value]) =>
+      value.replace(/&(amp|lt|gt|quot|apos);/g, (_all, name) => ENTITIES[name]),
+  );
+}
+
+// Whether the loaded job is the one this plist defines. Its script path names the build.
+function loadedFrom(printed, plistPath) {
+  const output = `${printed.stdout || ""}`;
+  const expected = programArguments(plistPath);
+  return (
+    expected.length > 0 &&
+    expected.every((argument) => output.includes(argument))
+  );
+}
+
+// The job loaded now, or null when it is unloaded or on its way out: launchd only needs time then.
+function loadedJob(run, target) {
+  const printed = run("launchctl", ["print", target], { encoding: "utf8" });
+  const settled =
+    Number(printed?.status ?? 1) === 0 &&
+    !/state = SIG/.test(`${printed.stdout || ""}`);
+  return settled ? printed : null;
+}
+
+function bootstrapOnce(run, target, plistPath) {
+  const domain = target.slice(0, target.lastIndexOf("/"));
+  const { status, stderr, stdout } = run(
+    "launchctl",
+    ["bootstrap", domain, plistPath],
+    { encoding: "utf8" },
+  );
+  if (status === 0) return { result: "bootstrapped" };
+  const loaded = status === LAUNCHD_EIO ? loadedJob(run, target) : null;
+  if (loaded && loadedFrom(loaded, plistPath)) {
+    return { result: "already_loaded" };
+  }
+  return {
+    status,
+    loaded_from_another_definition: Boolean(loaded),
+    message: `${stderr || stdout || "launchctl bootstrap failed"}`.trim(),
+  };
+}
+
+// Error 5 (EIO) from bootstrap has two causes. launchd is still releasing the old job: try again.
+// Or another client (the sentinel) loaded the job first: keep it if it runs this plist's program,
+// else boot it out and try again.
+export function bootstrapLaunchdJob(target, plistPath, options = {}) {
+  const {
+    timeoutMs = LAUNCHD_RELEASE_TIMEOUT_MS,
+    run = spawnSync,
+    sleep = sleepMs,
+    now = Date.now,
+  } = options;
+  const startedAt = now();
+  for (let attempts = 1; ; attempts += 1) {
+    const { message, ...outcome } = bootstrapOnce(run, target, plistPath);
+    const latency_ms = now() - startedAt;
+    const params = { target, ...outcome, attempts, latency_ms };
+    if (outcome.result) {
+      logLaunchd("info", "launchd_bootstrap_settled", params);
+      return { result: outcome.result, attempts };
+    }
+    if (outcome.status !== LAUNCHD_EIO || latency_ms >= timeoutMs) {
+      logLaunchd("error", "launchd_bootstrap_failed", params);
+      throw new Error(message);
+    }
+    if (outcome.loaded_from_another_definition) {
+      bootoutLaunchdJob(target, options);
+    }
+    sleep(LAUNCHD_RELEASE_POLL_MS);
+  }
 }

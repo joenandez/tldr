@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-// The tier echo (ac-jfv.74.1, review r5 finding 2). A lane that claims `--tier N` expects the
+// The tier echo (review r5 finding 2). A lane that claims `--tier N` expects the
 // result's `tier_filter` to be N. An older Tightbeam ignores `--tier` (no echo), and would hand a
 // notice to an ordinary lane or an ordinary delivery to a notice lane: the lane then releases the
 // claim unsent, backs off, and warns once per backoff period. A missing echo on claim_held is

@@ -126,7 +126,7 @@ export function activeListenerForEndpoint(db, { endpointId, processGeneration, p
 }
 
 // An arrival that found no usable listener while a non-ended row exists for the
-// endpoint says why (ac-jfv.103); no row at all is the ordinary case and stays silent.
+// endpoint says why; no row at all is the ordinary case and stays silent.
 export function logListenerPresentationSkipped(logger, db, { endpointId, processGeneration, providerSessionId, messageId = null, nowMs = Date.now() }) {
   const row = db
     .prepare("SELECT * FROM listeners WHERE endpoint_id = ? AND state != 'ended' ORDER BY listener_generation DESC LIMIT 1")
@@ -159,7 +159,7 @@ export function logListenerPresentationSkipped(logger, db, { endpointId, process
 /**
  * A live listener with no pending presentation is handed the oldest unread
  * delivery of its endpoint and process generation, the same pick the Stop
- * park makes, when arrival missed it (ac-jfv.103). A delivery this listener
+ * park makes, when arrival missed it. A delivery this listener
  * generation already presented in any state is left alone so a miss never
  * loops. Runs inside the caller's transaction; the caller publishes the result.
  */

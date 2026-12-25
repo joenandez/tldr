@@ -63,7 +63,7 @@ function summarize(results, timings) {
       ? {
           cause: "claim_failed",
           tightbeam_code: last.tightbeam_code ?? null,
-          // Only when every failed claim of the tick was a deadline miss (ac-jfv.266).
+          // Only when every failed claim of the tick was a deadline miss.
           ...(failures
             .filter((r) => r?.code === "claim_failed")
             .every((r) => r.timed_out === true) && { timed_out: true }),

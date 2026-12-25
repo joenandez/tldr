@@ -85,7 +85,7 @@ export function asRendered(before, entry, { prefix } = {}) {
  * A hook block carries a body only for the leading run of user messages: past
  * the first entry without one, bodies are dropped, so the receipt order never
  * leaves a shown body behind an unread message it would have to wait for.
- * ac-kf9rt v2 R2c: and one per thread (its oldest unread): a later same-thread
+ * And one per thread (its oldest unread): a later same-thread
  * entry is bodiless and ends the run. An entry with no thread_id counts as one thread.
  */
 export function withBodyPrefix(entries) {
@@ -123,7 +123,7 @@ function renderNoticeLines(entry, prefix) {
   ];
 }
 
-// tldr-41: a request names only what its first reply needs, ids filled in: the
+// A request names only what its first reply needs, ids filled in: the
 // ack (an update for work that owes no user ack) and the result. Every other verb
 // is one --help away, so the block stays the same size on every runtime.
 const pointerLine = (prefix) =>
@@ -164,7 +164,7 @@ function renderMessageLines(entry, prefix) {
     ...renderBodyLines(entry, prefix),
   ];
   lines.push(`Message: ${entry.message_id}`);
-  // ac-jfv.254: a shown body needs no receive round (the gate's R4 copy says reply first); a truncated one names receive in its marker.
+  // A shown body needs no receive round (the gate's R4 copy says reply first); a truncated one names receive in its marker.
   if (!hasBody(entry) || typeof entry.delegation_id === "string")
     lines.push(
       `Receive command: ${prefix} agent receive --message ${entry.message_id}`,
@@ -192,7 +192,7 @@ function renderMessageLines(entry, prefix) {
     typeof entry.work_id === "string" ||
     (hasBody(entry) && entry.reply_required)
   ) {
-    // Tracked work this session holds (F23), or a shown user message whose work id is not known yet (ac-jfv.334).
+    // Tracked work this session holds (F23), or a shown user message whose work id is not known yet.
     lines.push(...requestLines(entry, prefix));
   } else if (entry.reply_required) {
     lines.push(

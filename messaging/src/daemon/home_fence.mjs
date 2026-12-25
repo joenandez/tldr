@@ -1,4 +1,4 @@
-// acad-43 AC3 (tldr part): an Academy agent whose home is on another host
+// An Academy agent whose home is on another host
 // (homes.json verdict 'elsewhere') is never woken or spawned here. The caller
 // runs this before any launch path (academy-wrapped, null-name, hosted Codex
 // queue). No homes.json, or any other verdict, means not fenced.
@@ -91,6 +91,7 @@ export function refuseFencedHome({
     failRequest,
     surfaceLaunchFailure,
     stageTerminalFailureNotice,
+    tellSendersNotWoken,
     releaseExhaustedTakeover,
   },
 }) {
@@ -102,13 +103,18 @@ export function refuseFencedHome({
       attentionSource: "resume.home_elsewhere",
     },
   });
-  surfaceLaunchFailure(context, {
+  const failed = surfaceLaunchFailure(context, {
     requestId: request.id,
     reason: REFUSAL_HOME_ELSEWHERE,
     attentionSource: "resume.home_elsewhere",
     cwdGone: true,
   });
   stageTerminalFailureNotice(context, { requestId: request.id });
+  if (failed)
+    tellSendersNotWoken(context, request, {
+      reason: REFUSAL_HOME_ELSEWHERE,
+      cause: "the agent's home is on another computer now",
+    });
   if (request.reason === "availability_takeover")
     releaseExhaustedTakeover(context, { request, now });
   context.logger?.warn({

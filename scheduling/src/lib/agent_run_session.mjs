@@ -10,6 +10,7 @@ import {
 import { dirname, join } from "node:path";
 import { helmHome } from "./store.mjs";
 import { sessionDir } from "./identity_state.mjs";
+import { runtimeFields } from "./identity_runtime_fields.mjs";
 
 function safeSegment(value) {
   return String(value || "")
@@ -65,20 +66,45 @@ export function readSessionOrigin(sessionId) {
   if (!path) return null;
   const row = safeReadJson(path);
   if (!row?.origin_job_id || !row?.origin_run_id) return null;
-  return row;
+  // An identity the run rejected (late conflict, malformed) is no origin at all.
+  const link = safeReadJson(
+    runSessionPath({ jobId: row.origin_job_id, runId: row.origin_run_id }),
+  );
+  return link?.identity_state === "failed" && link.session_id === row.session_id
+    ? null
+    : row;
 }
 
-function recordSessionOrigin({ jobId, runId, sessionId, cwd }) {
+function recordSessionOrigin({
+  jobId,
+  runId,
+  sessionId,
+  cwd,
+  provider = null,
+  actualRuntime = null,
+}) {
   if (isResumeJobId(jobId)) return;
   const path = originRecordPath(sessionId);
-  if (!path || existsSync(path)) return;
+  if (!path) return;
+  // Kept as written unless it was rejected, or this same run learned the runtime later.
+  const kept = readSessionOrigin(sessionId);
+  const sameRun =
+    kept?.origin_job_id === String(jobId) &&
+    kept?.origin_run_id === String(runId);
+  if (
+    kept &&
+    !(sameRun && actualRuntime && kept.actual_runtime !== actualRuntime)
+  )
+    return;
   atomicWriteJson(path, {
     version: "1.0",
     session_id: String(sessionId),
     origin_job_id: String(jobId),
     origin_run_id: String(runId),
     cwd: cwd || null,
-    recorded_at: new Date().toISOString(),
+    provider: provider || null,
+    actual_runtime: actualRuntime || null,
+    recorded_at: kept?.recorded_at || new Date().toISOString(),
   });
 }
 
@@ -89,6 +115,9 @@ export function writeAgentRunSession({
   agent = null,
   pid = null,
   cwd = null,
+  provider = null,
+  actualRuntime = null,
+  identityState = null,
 } = {}) {
   if (!jobId || !runId || !sessionId)
     return { ok: false, error: "missing_agent_run_session_fields" };
@@ -101,6 +130,11 @@ export function writeAgentRunSession({
     run_id: String(runId),
     session_id: String(sessionId),
     agent: agent || existing.agent || null,
+    // The outer provider and the runtime that actually ran, apart; the state says how far
+    // the identity is trusted: provisional, confirmed (start confirmed) or failed.
+    provider: provider || existing.provider || null,
+    actual_runtime: actualRuntime || existing.actual_runtime || null,
+    identity_state: identityState || existing.identity_state || null,
     pid: pid !== null && pid !== undefined ? Number(pid) : existing.pid || null,
     cwd: cwd || existing.cwd || null,
     updated_at: new Date().toISOString(),
@@ -111,8 +145,45 @@ export function writeAgentRunSession({
     runId: row.run_id,
     sessionId: row.session_id,
     cwd: row.cwd,
+    provider: row.provider,
+    actualRuntime: row.actual_runtime,
   });
   return { ok: true, path, row };
+}
+
+// Moves a written link along provisional -> confirmed | failed, and refreshes the runtime
+// (and the origin's) when later evidence names it. Never moves a failed link back.
+export function setAgentRunSessionState({
+  jobId,
+  runId,
+  identityState = null,
+  actualRuntime = null,
+  identityReason = null,
+} = {}) {
+  const path = runSessionPath({ jobId, runId });
+  const existing = path && safeReadJson(path);
+  if (!existing?.session_id || existing.identity_state === "failed") {
+    return { ok: false, error: "agent_run_session_not_found" };
+  }
+  const row = {
+    ...existing,
+    identity_state: identityState || existing.identity_state,
+    actual_runtime: actualRuntime || existing.actual_runtime,
+    ...((identityReason || existing.identity_reason) && {
+      identity_reason: identityReason || existing.identity_reason,
+    }),
+    updated_at: new Date().toISOString(),
+  };
+  atomicWriteJson(path, row);
+  recordSessionOrigin({
+    jobId: row.job_id,
+    runId: row.run_id,
+    sessionId: row.session_id,
+    cwd: row.cwd,
+    provider: row.provider,
+    actualRuntime: row.actual_runtime,
+  });
+  return { ok: true };
 }
 
 export function readAgentRunSession({ jobId, runId } = {}) {
@@ -122,6 +193,11 @@ export function readAgentRunSession({ jobId, runId } = {}) {
   if (!row?.session_id)
     return { ok: false, error: "agent_run_session_not_found" };
   return { ok: true, path, row, session_id: row.session_id };
+}
+
+// The provider and actual runtime Helm bound to a run (null before the fields existed).
+export function runtimeFieldsOfRun({ jobId, runId } = {}) {
+  return runtimeFields(readAgentRunSession({ jobId, runId }).row);
 }
 
 // TASK-C2AD2E9E — the reverse of readAgentRunSession.

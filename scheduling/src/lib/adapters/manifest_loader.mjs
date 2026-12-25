@@ -2,97 +2,29 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { expandArgv, expandTemplate } from "./template.mjs";
-import {
-  mintSessionId,
-  parseCapturedSessionId,
-  resolveSidecarDiff,
-} from "./capture.mjs";
+import { mintSessionId, resolveSidecarDiff } from "./capture.mjs";
+import { captureIdentity } from "./identity_capture.mjs";
+import { validateSessionIdBlock } from "./manifest_session_id.mjs";
 import {
   assertDelegatedRuntimeOptions,
+  effectiveRuntimeOptions,
   insertRuntimeOptionArgv,
 } from "../runtime_options.mjs";
-import { delegationOf, validateDelegates } from "../provider_delegation.mjs";
+import {
+  delegatedRuntime,
+  delegationOf,
+  validateDelegates,
+} from "../provider_delegation.mjs";
 
 // never-wait 5.2: a hosted adapter launches the run host by path; scheduling never imports it.
 const RUN_HOST = fileURLToPath(
   new URL("../../../../messaging/src/cli/run_host.mjs", import.meta.url),
 );
 
-const VALID_CAPTURE_STRATEGIES = new Set(["stdout_parse", "sidecar_diff"]);
-const VALID_PARSE_FORMATS = new Set(["json", "jsonl", "regex"]);
 const SESSION_ID_TOKEN_RE = /\{\{\s*session_id(\s*\|[^}]*)?\s*\}\}/;
 
 function containsSessionIdToken(value) {
   return typeof value === "string" && SESSION_ID_TOKEN_RE.test(value);
-}
-
-function validateSessionIdBlock(sid) {
-  if (!sid || typeof sid !== "object") {
-    throw new Error("manifest: session_id block required");
-  }
-  const hasMintable = sid.mintable === true;
-  const hasCapture = sid.capture && typeof sid.capture === "object";
-  if (!hasMintable && !hasCapture) {
-    throw new Error(
-      "manifest: session_id must declare mintable:true or capture",
-    );
-  }
-  if (hasCapture) {
-    const strategy = sid.capture.strategy;
-    if (
-      typeof strategy !== "string" ||
-      !VALID_CAPTURE_STRATEGIES.has(strategy)
-    ) {
-      throw new Error(
-        `manifest: capture.strategy must be one of [${[...VALID_CAPTURE_STRATEGIES].join("|")}]; got ${JSON.stringify(strategy)}`,
-      );
-    }
-    if (strategy === "stdout_parse") {
-      if (!VALID_PARSE_FORMATS.has(sid.capture.parse)) {
-        throw new Error(
-          `manifest: capture.parse must be one of [${[...VALID_PARSE_FORMATS].join("|")}]`,
-        );
-      }
-      if (
-        sid.capture.parse === "regex" &&
-        typeof sid.capture.pattern !== "string"
-      ) {
-        throw new Error("manifest: capture.pattern required for regex parse");
-      }
-      if (
-        sid.capture.parse !== "regex" &&
-        typeof sid.capture.path !== "string"
-      ) {
-        throw new Error("manifest: capture.path required for json/jsonl parse");
-      }
-    }
-    if (strategy === "sidecar_diff") {
-      if (
-        !sid.capture.snapshot ||
-        !Array.isArray(sid.capture.snapshot.argv) ||
-        !sid.capture.snapshot.argv.length
-      ) {
-        throw new Error(
-          "manifest: capture.snapshot.argv required for sidecar_diff",
-        );
-      }
-      if (typeof sid.capture.snapshot.id_path !== "string") {
-        throw new Error(
-          "manifest: capture.snapshot.id_path required for sidecar_diff",
-        );
-      }
-    }
-    if (sid.capture.value_pattern !== undefined) {
-      if (typeof sid.capture.value_pattern !== "string") {
-        throw new Error("manifest: capture.value_pattern must be a string");
-      }
-      try {
-        new RegExp(sid.capture.value_pattern);
-      } catch {
-        throw new Error("manifest: capture.value_pattern must be valid regex");
-      }
-    }
-  }
 }
 
 function validateNoSessionIdLeakInCommand(doc) {
@@ -237,6 +169,14 @@ function resolveSessionIdSpec(doc, variant) {
   return variant?.session_id || doc.session_id;
 }
 
+// The runtime a launch runs: the delegated one for a delegating provider, else the adapter itself.
+function resolveRuntime(doc, job) {
+  const delegation = delegationOf(doc);
+  return delegation
+    ? delegatedRuntime(delegation, resolveProviderConfig(job))
+    : doc.name;
+}
+
 function compilePrepare(doc) {
   return function prepare({ job, run, prompt, model } = {}) {
     assertDelegatedRuntimeOptions(job, doc);
@@ -250,6 +190,7 @@ function compilePrepare(doc) {
       rawArgv: command.argv,
       provider: doc.name,
       providerConfig: ctx.provider_config,
+      options: effectiveRuntimeOptions(job),
     });
     const env = {};
     if (command.env && typeof command.env === "object") {
@@ -267,6 +208,7 @@ function compilePrepare(doc) {
       injected_via: "user_prompt_prefix",
       session_id: sessionId,
       run_id: run?.run_id || null,
+      runtime: resolveRuntime(doc, job),
       strategy: sid.mintable ? "external_mint" : sid.capture.strategy,
       session_id_spec: sid,
       sidecar:
@@ -291,6 +233,8 @@ function compileFinalize(doc) {
     const sid = prepared?.session_id_spec || doc.session_id;
     const job = extra.job || {};
     let session_id = null;
+    let runtime = prepared?.runtime || doc.name;
+    let identity_failure = null;
     let resume_confidence = null;
     let resume_candidates = [];
 
@@ -299,7 +243,17 @@ function compileFinalize(doc) {
       resume_confidence = session_id ? "high" : null;
       resume_candidates = session_id ? [session_id] : [];
     } else if (sid.capture.strategy === "stdout_parse") {
-      session_id = parseCapturedSessionId(sid.capture, { stdout, stderr });
+      const captured = captureIdentity(
+        sid.capture,
+        { stdout, stderr },
+        {
+          runtime,
+          bind: { job_id: job.id, run_id: prepared?.run_id },
+        },
+      );
+      session_id = captured.identity?.session_id || null;
+      runtime = captured.identity?.runtime || runtime;
+      identity_failure = captured.failure;
       resume_confidence = session_id ? "high" : null;
       resume_candidates = session_id ? [session_id] : [];
     } else if (sid.capture.strategy === "sidecar_diff") {
@@ -331,6 +285,8 @@ function compileFinalize(doc) {
 
     return {
       session_id,
+      runtime,
+      identity_failure,
       resume_command,
       resume_cwd,
       resume_confidence,

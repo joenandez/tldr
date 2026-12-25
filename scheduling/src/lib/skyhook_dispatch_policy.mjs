@@ -18,7 +18,7 @@ function isManagedProviderJob(job) {
 }
 
 // declaredMs: the provider manifest's own timeouts.startup_sec, when it declares one. A provider that
-// runs work before its runtime starts (Academy's heartbeat checks, ac-jfv.95) knows that cost; Helm does not.
+// runs work before its runtime starts (Academy's heartbeat checks) knows that cost; Helm does not.
 export function skyhookStartupWindowMs(job = null, declaredMs = null) {
   const raw = Number.parseInt(process.env.HELM_SKYHOOK_STARTUP_WINDOW_MS, 10);
   if (Number.isFinite(raw) && raw > 0) return raw;

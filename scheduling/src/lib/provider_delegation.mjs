@@ -10,6 +10,7 @@ import {
   getBuiltinRegistry,
   getRegistry,
 } from "./adapters/builtin_registry.mjs";
+import { RUNTIME_ONLY_SPECS } from "./runtime_option_catalog.mjs";
 
 const compiled = new WeakMap();
 
@@ -94,6 +95,18 @@ export function compileDelegation(provider, delegates) {
       };
     }
   }
+  // A runtime with no direct provider brings its own strict specs unless the manifest declares them.
+  for (const runtime of delegates.runtimes) {
+    const own = RUNTIME_ONLY_SPECS[runtime];
+    if (!own || specs[runtime]) continue;
+    specs[runtime] = own;
+    rules[runtime] = Object.fromEntries(
+      Object.entries(own).map(([field, option]) => [
+        field,
+        { required: option.required === true, slug: option.slug || field },
+      ]),
+    );
+  }
   const delegation = Object.freeze({
     provider,
     config_key: delegates.config_key,
@@ -142,16 +155,17 @@ export function delegatedRuntime(delegation, providerConfig) {
   return delegation.runtimes.includes(runtime) ? runtime : delegation.default;
 }
 
-// The structured start event a delegated runtime's manifest variant matches on, or null.
-// An override that omits the signature keeps the built-in manifest's.
-export function delegatedSessionEvent(agent) {
-  const matchOf = (raw) => raw?.variants?.[agent]?.session_id?.capture?.match;
+// The capture spec a delegating provider's manifest variant declares for a delegated runtime, or null.
+// An override that omits the start-event signature keeps the built-in manifest's.
+export function delegatedCaptureSpec(agent) {
+  const captureOf = (raw) => raw?.variants?.[agent]?.session_id?.capture;
   for (const adapter of getRegistry().list()) {
     if (!delegationOf(adapter.raw)) continue;
-    const match =
-      matchOf(adapter.raw) ??
-      matchOf(getBuiltinRegistry().get(adapter.name)?.raw);
-    if (match) return match;
+    const own = captureOf(adapter.raw);
+    const builtin = captureOf(getBuiltinRegistry().get(adapter.name)?.raw);
+    if (own || builtin) {
+      return { ...builtin, ...own, match: own?.match ?? builtin?.match };
+    }
   }
   return null;
 }

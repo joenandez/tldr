@@ -28,6 +28,7 @@ export function nativeBridgeExchange({
   timeoutMs,
   requestId,
   project,
+  expectedKind = "inbound_batch",
 }) {
   return new Promise((resolve, reject) => {
     const startedAt = Date.now();
@@ -106,7 +107,7 @@ export function nativeBridgeExchange({
         fail(brokerCode, "broker_error", { brokerCode });
         return;
       }
-      if (response.result.kind !== "inbound_batch") {
+      if (response.result.kind !== expectedKind) {
         fail("INVALID_REQUEST", "bridge_response_invalid");
         return;
       }

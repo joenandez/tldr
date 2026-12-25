@@ -1,4 +1,4 @@
-// lifecycle.supersede (acad-48 T3): an operator, outside any session, links closed work to the open
+// lifecycle.supersede: an operator, outside any session, links closed work to the open
 // work that replaces it, so a follow-up on the old thread reaches the new holder. Administrative like
 // lifecycle.operator_cancel: no message row and no notice, custody moves nowhere. One transaction: both
 // roots are this application's (an unknown and a foreign root are indistinguishable), the old root is

@@ -1,4 +1,4 @@
-// tldr-7 `recovery limit-ended`: the command a person runs to reopen a session by hand, and the owner facts it
+// `recovery limit-ended`: the command a person runs to reopen a session by hand, and the owner facts it
 // depends on. Shared by the survey (an interactive session it lists) and the observation (a note nobody took).
 // No `ps` and no spawn: the owner is the one the daemon recorded.
 

@@ -2,13 +2,14 @@
 // A live daemon whose event loop lags stops accepting; once its accept queue is full (macOS caps it at
 // kern.ipc.somaxconn, 128) the kernel refuses new connects (ECONNREFUSED; EAGAIN on Linux). That is
 // load, not death, so while daemon.lock names a live pid the connect retries with backoff inside a
-// bounded budget. A dead or missing pid fails at once, as before (ac-jfv.313).
+// bounded budget. A dead or missing pid fails at once, as before.
 // Imports nothing from src/daemon/ or src/cli/: src/client/ and src/cli/ both use it.
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 
 import { lockHolderLiveRecent, readDaemonLock } from "./daemon_identity.mjs";
+import { boundRuntimeSocket } from "./daemon_socket_path.mjs";
 
 // A stale positive only costs a few extra connect retries; it never authorizes a signal.
 const CONNECT_POSITIVE_TTL_MS = 2_000;
@@ -62,6 +63,17 @@ function connectOnce(socketPath) {
   });
 }
 
+// A runtime socket bound for this state root (tmpfs, never lazy) wins; any failure there
+// falls back to the legacy path, so a daemon from before B, or one that could not bind it, still answers.
+async function connectPreferred(socketPath) {
+  const runtime = boundRuntimeSocket(socketPath);
+  if (runtime) {
+    const result = await connectOnce(runtime);
+    if (result.socket) return result;
+  }
+  return connectOnce(socketPath);
+}
+
 // The boundary line goes to a state-root file, never stderr: hooks that exit 2 hand their stderr
 // to the model. Only when the file cannot be written does it fall back to stderr.
 function logToStateRoot(stateRoot, fields) {
@@ -110,14 +122,14 @@ export async function connectDaemonSocket(
   const remaining = () => started + budget - Date.now();
   let attempts = 1;
   let backoff = FIRST_BACKOFF_MS;
-  let result = await connectOnce(socketPath);
+  let result = await connectPreferred(socketPath);
   while (result.error && retryable(result.error, stateRoot, remaining())) {
     // eslint-disable-next-line no-await-in-loop -- bounded backoff between attempts
     await sleep(Math.min(backoff, remaining()));
     backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
     attempts += 1;
     // eslint-disable-next-line no-await-in-loop -- each attempt waits for the one before it
-    result = await connectOnce(socketPath);
+    result = await connectPreferred(socketPath);
   }
   if (pooled && attempts > 1)
     processPoolMs = Math.max(0, processPoolMs - (Date.now() - started));

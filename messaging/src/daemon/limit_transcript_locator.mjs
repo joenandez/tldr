@@ -1,4 +1,4 @@
-// Finds a provider session's transcript file (tldr-7, `recovery limit-ended`). The fs lookups are thin and take
+// Finds a provider session's transcript file (`recovery limit-ended`). The fs lookups are thin and take
 // `env` and `home`, so tests use temp dirs.
 
 import fs from "node:fs";

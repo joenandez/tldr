@@ -1,4 +1,4 @@
-// Per-conversation append-only event stream (conversation.events.v1, tldr-21). Schema 34.
+// Per-conversation append-only event stream (conversation.events.v1). Schema 34.
 // `seq` comes from a counter row (conversation_event_heads), never MAX(seq): compacting deltas
 // leaves holes in replay but never frees a number. `message_key` is storage only (set on
 // message_delta rows) so message-landing compaction is an indexed delete; `append_id` is the writer's retry

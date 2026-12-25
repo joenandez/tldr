@@ -1,4 +1,4 @@
-// endpoint.held_work (tldr-27): the open requests a few listed sessions hold, so a caller can tell what each
+// endpoint.held_work: the open requests a few listed sessions hold, so a caller can tell what each
 // is working on. Holding is the daemon's own rule (thread_owed_by): the work rests on the deepest open node
 // with a bound custodian (an offer not yet accepted leaves it with the offerer), and that custodian's newest
 // replacement (forward resume lineage) holds it. Read-only. At most MAX_ENDPOINTS ids and HELD_WORK_PER_ENDPOINT

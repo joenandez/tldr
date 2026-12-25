@@ -33,7 +33,7 @@ export function psEnvironment() {
 }
 
 // ps by absolute path: a bare name makes libuv try one spawn per PATH entry, and a woken
-// run's 130-entry PATH turned each ps call into 0.15-0.5 s under load (ac-pm0ny).
+// run's 130-entry PATH turned each ps call into 0.15-0.5 s under load.
 // /usr/bin/ps covers Linux layouts without /bin/ps; PATH lookup only when neither exists.
 export const psCommand = (exists = fs.existsSync) => ['/bin/ps', '/usr/bin/ps'].find((file) => exists(file)) ?? 'ps';
 export const PS_COMMAND = psCommand();

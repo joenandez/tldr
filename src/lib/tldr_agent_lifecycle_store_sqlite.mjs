@@ -55,8 +55,9 @@ export function secureLifecycleStore(path) {
 }
 
 export function configureLifecycleWritableDatabase(db, path) {
+  // busy_timeout first: switching to WAL can itself meet another writer's lock.
   db.exec(
-    `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${LIFECYCLE_STORE_BUSY_TIMEOUT_MS};`,
+    `PRAGMA busy_timeout = ${LIFECYCLE_STORE_BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;`,
   );
   secureLifecycleStore(path);
 }

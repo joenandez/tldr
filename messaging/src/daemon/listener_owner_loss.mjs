@@ -1,4 +1,4 @@
-// Listener endings tied to the loss of the endpoint's owner process (ac-jfv.155).
+// Listener endings tied to the loss of the endpoint's owner process.
 // A background-wait listener is shielded only while its current-generation owner lives;
 // a parked or attached listener of a dead or exited owner never takes a presentation.
 
@@ -30,7 +30,7 @@ export function ownerGoneSql(alias = "e") {
   return `(${alias}.state = 'dead' OR (${alias}.owner_process_exited_at IS NOT NULL AND ${alias}.launch_mode IS 'non_interactive'))`;
 }
 
-// ac-jfv.155 successor branch (resumer.mjs successorEligiblePredicate; one `?`: the headless launch
+// Successor branch (resumer.mjs successorEligiblePredicate; one `?`: the headless launch
 // mode): a DEAD non_interactive endpoint with owner-exit proof. A headless run killed with a reply
 // presented or acked (an orphaned stop-hold ACK, or a hook-ended listener) keeps unread work, no
 // listener and no request, and no ingress route runs for it again.
@@ -195,8 +195,8 @@ function goneOwnerWake({ context, listener, presentation, now }) {
 }
 
 // A presentation missed while its owner is gone (the owner died before the ACK) has no live run to
-// read it later, and nothing else wakes the endpoint. A miss while the run is alive is not this
-// (ac-jfv.115) and never reaches here.
+// read it later, and nothing else wakes the endpoint. A miss while the run is alive is not this case
+// and never reaches here.
 function resumeMissedForGoneOwner(args) {
   const { context, listener, presentation } = args;
   const wake = goneOwnerWake(args);

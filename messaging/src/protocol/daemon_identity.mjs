@@ -1,7 +1,7 @@
 // Who a daemon.lock names: is its pid still the daemon that wrote it, or a reused pid (reboot, crash)?
 // Reads exactly one pid, only when a caller decides whether a lock is stale: Linux /proc/<pid>/{cmdline,stat},
 // macOS `ps -p <pid> -o command=`. Never a process-table scan (`ps -A`, `ps ax`): a sync full `ps` on the
-// event loop is open P0 ac-srg29. Readers are injectable so each platform path runs on any host.
+// event loop is an open P0 issue. Readers are injectable so each platform path runs on any host.
 // Imports nothing from src/daemon/ or src/cli/: socket_connect.mjs, state_root.mjs and bootstrap.mjs share it.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";

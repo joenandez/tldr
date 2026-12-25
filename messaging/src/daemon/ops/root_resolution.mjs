@@ -1,5 +1,5 @@
 // A closed root's immutable resolution as lifecycle.view projects it, plus who
-// closed it and when (ac-2ih35): update/complete/park on closed work refuse
+// closed it and when: update/complete/park on closed work refuse
 // with work_closed naming this, instead of sending agents to recovery.
 
 import {
@@ -19,15 +19,15 @@ export function rootResolution(db, root) {
   // root write is guarded by status = 'open', so root.updated_at is the close
   // time. A completion names its message. A cancel closed either in the
   // transaction that wrote its effect (direct: no staged confirmation) or in
-  // the one that completed (or policy-skipped, ac-jfv.55) its confirmation
+  // the one that completed (or policy-skipped) its confirmation
   // delivery's claim (staged), both stamping the same now; a released claim is
   // never rewritten (a delivery's own updated_at moves on read). A staged copy
   // the sweep or a route retire ended closes with no claim, and its failed row
-  // is stamped with that now and never read again (ac-jfv.239). An operator
+  // is stamped with that now and never read again. An operator
   // cancel writes no effect.
-  // `created_at >= ''` (true of every row, '' included) opts the staged CTE into deliveries_close_copy (ac-srg29.5):
+  // `created_at >= ''` (true of every row, '' included) opts the staged CTE into deliveries_close_copy:
   // one root's staged copies, not a scan of every delivery.
-  // shortcut: two staged confirmations completing in the same millisecond tie, and state export/import drops claims (ac-vup83); store the closing message id if that matters.
+  // shortcut: two staged confirmations completing in the same millisecond tie, and state export/import drops claims; store the closing message id if that matters.
   const closing =
     root.resolution === "fulfilled"
       ? db
@@ -70,7 +70,7 @@ export function rootResolution(db, root) {
 
 /**
  * The WHERE of the roots lifecycle.view lists, from the filters present: a `(? IS NULL OR col = ?)` term
- * cannot be sought, so a conversation or root filter scanned every obligation (ac-srg29.5). A work id
+ * cannot be sought, so a conversation or root filter scanned every obligation. A work id
  * resolves up parent_id to its root first, then the root is read by primary key; an id with no root lists
  * nothing.
  */

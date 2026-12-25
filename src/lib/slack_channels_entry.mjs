@@ -10,7 +10,7 @@ import { runThreadsEntry } from "./slack_thread_resolve.mjs";
 import { tldrAgentHomeFor } from "./store.mjs";
 
 // `tldr-agents slack channels add <name>...` or `--agents-json <file|->` [--json]
-// `tldr-agents slack threads --url <permalink>... [--json]` (tldr-13)
+// `tldr-agents slack threads --url <permalink>... [--json]`
 const usage = [
   "tldr-agents slack channels add <name>... [--launch-cwd <dir> [--launch-runtime <claude-code|codex>]] [--json]",
   "tldr-agents slack channels add --agents-json <file|-> [--json]",

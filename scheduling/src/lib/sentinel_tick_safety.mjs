@@ -5,14 +5,28 @@ function errorDetails(err) {
   };
 }
 
+const stoodDownLine = (install, ts) =>
+  JSON.stringify({
+    ts,
+    level: "info",
+    event: "sentinel_stood_down",
+    params: { installer_pid: install.pid, held_ms: install.heldMs },
+  });
+
 export async function runSentinelTickSafely({
   tick,
+  standDown = () => null,
   recordFailure,
   now = () => new Date().toISOString(),
   writeFallback = (line) => process.stderr.write(`${line}\n`),
 } = {}) {
   try {
-    return { ok: true, result: await tick() };
+    // A local install is moving the scheduler: a repair now would fight it.
+    const install = standDown();
+    if (install) writeFallback(stoodDownLine(install, now()));
+    return install
+      ? { ok: true, stood_down: true }
+      : { ok: true, result: await tick() };
   } catch (err) {
     const failure = {
       ts: now(),

@@ -44,7 +44,7 @@ const SHELL_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/;
 
 // A local install links ~/.local/bin/<front door> to the current snapshot's
 // front door, and the next install moves the link; a recipe that names the
-// link stays runnable after this snapshot is replaced (ac-jfv.254: agents
+// link stays runnable after this snapshot is replaced (agents
 // copied old snapshot paths from earlier notices). The hook admits the link
 // as its own front door. Any other install keeps its package path.
 function stableFrontDoor(frontDoor) {

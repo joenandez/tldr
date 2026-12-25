@@ -13,11 +13,11 @@ export const PERMANENT_BROKER_CODES = new Set([
   "UNAUTHORIZED",
 ]);
 
-// ac-9glj: the installed Aegis mail helper rejects any input field over its cap before any network
+// The installed Aegis mail helper rejects any input field over its cap before any network
 // call, and the broker reports that as PROVIDER_UNAVAILABLE, so the copy fails on every attempt. An
 // app that states AegisProviderFieldLimit carries a helper whose cap admits every broker field; an
 // older one (the 11-23 install) caps each field at 65,536 B. An unreadable plist reads as older.
-// shortcut: replaces an oversized HTML twin on old brokers; remove once every install states the cap (ac-9glj.1).
+// shortcut: replaces an oversized HTML twin on old brokers; remove once every install states the cap.
 const LEGACY_PROVIDER_FIELD_LIMIT = 65_536;
 export function installedProviderFieldLimit(
   plistPath = join(FIXED_SETUP_APP, "Contents", "Info.plist"),

@@ -1,17 +1,7 @@
 // runtime_options — per-provider agent runtime options for scheduled work.
 //
-// A job's provider decides which runtime knobs exist: Claude takes a permission
-// mode and an --effort level, Codex takes a reasoning effort and a sandbox
-// mode, and a delegating provider uses whichever runtime it wraps. Callers
-// cannot know that mapping, so Helm owns it here: one table
-// (runtime_option_catalog.mjs) drives validation,
-// the published capability surface (`runtime-options`), and the argv rendered
-// into the launch. A value that survives validation always reaches the process;
-// an option the provider does not accept is rejected, never dropped.
-//
-// The table lives in code rather than in the adapter manifests because these
-// values are validated and published, not merely expanded — a manifest can only
-// describe argv, it cannot describe an accepted-value set.
+// The runtime option catalog drives validation, published capabilities and
+// launch arguments. Reject unsupported values instead of silently dropping them.
 //
 // Stored under `execution_hints.provider_config.runtime_options`. Assignment
 // creation requires permission_mode; the other launch argv only changes for
@@ -19,7 +9,7 @@
 // it because that is Helm's canonical model field.
 
 import { ASSIGNMENTS_COMMAND } from "./helm_context.mjs";
-import { PROVIDER_SPECS } from "./runtime_option_catalog.mjs";
+import { modelFits, PROVIDER_SPECS } from "./runtime_option_catalog.mjs";
 import {
   delegationOf,
   delegatingProviders,
@@ -32,7 +22,7 @@ export const RUNTIME_OPTION_FIELDS = Object.freeze([
   "permission_mode",
 ]);
 
-export const ASSIGNMENTS_CONTRACT_VERSION = "1.8";
+export const ASSIGNMENTS_CONTRACT_VERSION = "1.9";
 export const ASSIGNMENTS_CAPABILITIES = Object.freeze([
   "assignments.list.all-scopes",
   "assignments.runs.all-scopes",
@@ -51,6 +41,7 @@ export const ASSIGNMENTS_CAPABILITIES = Object.freeze([
   "assignments.list.tags",
   "assignments.list.metadata",
   "helm.next-work-check.v1",
+  "assignments.academy-pi.v1",
 ]);
 
 export const RUNTIME_OPTION_FLAGS = Object.freeze({
@@ -252,6 +243,27 @@ export function storedRuntimeOptions(providerConfig) {
   return stored;
 }
 
+// A model is pinned in two places: execution_hints.model (Helm's canonical field; `helm-tasks --model` writes only
+// this) and provider_config.runtime_options.model (`assignments --model` writes both). Where they differ, only a direct
+// write to the canonical field can have made them differ, and it is the later one, so it wins; the typed option is the
+// fallback. Launch, the model fit and the resume binding all read the model here, once.
+export function effectiveModel(job) {
+  const hints = job?.execution_hints;
+  return (
+    hints?.model ??
+    job?.execution?.model ??
+    storedRuntimeOptions(hints?.provider_config)?.model ??
+    null
+  );
+}
+
+// The stored options with the effective model resolved in: what a launch renders and a binding stamps.
+export function effectiveRuntimeOptions(job) {
+  const stored = storedRuntimeOptions(job?.execution_hints?.provider_config);
+  const model = effectiveModel(job);
+  return model === null ? stored : { ...stored, model };
+}
+
 // Problems with the declared options: a missing required value, or one outside the manifest's values.
 function declaredOptionErrors({ prefix, rules, specs, options }) {
   const errors = [];
@@ -259,7 +271,10 @@ function declaredOptionErrors({ prefix, rules, specs, options }) {
     const value = options?.[field];
     if (value === undefined || value === null) {
       if (rule.required) errors.push(`${prefix}_${rule.slug}_required`);
-    } else if (!specs[field].values.includes(value)) {
+    } else if (
+      !specs[field].free_form &&
+      !specs[field].values.includes(value)
+    ) {
       errors.push(`${prefix}_${rule.slug}_invalid`);
     }
   }
@@ -282,6 +297,15 @@ export function delegatedRuntimeOptionErrors(job, manifest = null) {
   const errors = [];
   if (!rules.model && hints.model !== undefined && hints.model !== null) {
     errors.push(`${prefix}_model_unsupported`);
+  }
+  const model = effectiveModel(job);
+  if (
+    delegate.provider === "academy" &&
+    rules.model &&
+    model !== null &&
+    !modelFits(model, runtime)
+  ) {
+    errors.push(`${prefix}_model_invalid`);
   }
   errors.push(
     ...declaredOptionErrors({
@@ -350,8 +374,8 @@ export function insertRuntimeOptionArgv({
   rawArgv,
   provider,
   providerConfig,
+  options = storedRuntimeOptions(providerConfig),
 }) {
-  const options = storedRuntimeOptions(providerConfig);
   if (!options || !Array.isArray(argv)) return argv;
   const target = resolveOptionTarget(provider, providerConfig);
   const rendered = [];

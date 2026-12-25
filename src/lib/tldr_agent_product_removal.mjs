@@ -184,7 +184,7 @@ export function createProductStateRemoval({
     return String(listed?.stdout || "").includes("tightbeam-daemon");
   }
 
-  // The real root's daemon may run as a launchd job (ac-jfv.254): boot it out first, which also
+  // The real root's daemon may run as a launchd job: boot it out first, which also
   // stops its daemon, so nothing is left loaded once the root is gone.
   function bootOutDaemonJob(root) {
     if (!daemonJob.applies(root)) return;

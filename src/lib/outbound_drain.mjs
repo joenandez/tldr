@@ -15,7 +15,7 @@ const outOfTime = (deadlineMs) =>
 const isIdle = (outcome) =>
   outcome?.ok !== true && outcome?.code === "claim_unavailable";
 
-// One claim of the drain's tier (ac-jfv.74.1: the ordinary drain is tier 2, the answer drain tier
+// One claim of the drain's tier (the ordinary drain is tier 2, the answer drain tier
 // 1; none: all tiers): its claim and send times go to `timings`; the outcome or the thrown error
 // comes back.
 async function claimOnce(state) {
@@ -44,7 +44,7 @@ function tally(state, outcome) {
   if (outcome?.ok === true) state.counts.delivered += 1;
   // Released to Tightbeam for its backoff retry: not a failure.
   else if (outcome?.released === true) state.released += 1;
-  // Skipped by policy: another channel delivered the message (ac-jfv.55).
+  // Skipped by policy: another channel delivered the message.
   else if (outcome?.skipped === true) state.skipped += 1;
   else {
     state.counts.failed += 1;

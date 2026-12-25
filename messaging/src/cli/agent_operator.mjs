@@ -1,28 +1,21 @@
-// Operator verbs outside a session (ac-3d5.95, drive-liveness T5):
+// Operator verbs outside a session (drive-liveness T5):
 // `agent status --work <id> --operator`, `agent cancel --work <id> --operator
-// --reason <text>`, and `agent show --message <id> --operator` (ac-3d5.153.1). Same trust as `agent sessions` without a caller: the same
+// --reason <text>`, and `agent show --message <id> --operator`. Same trust as `agent sessions` without a caller: the same
 // user, over the local socket, with the state root's credentials. Nothing here
 // registers a session.
 
 import os from "node:os";
 
-import {
-  AgentCommandError,
-  runAgentCommand,
-  workChain,
-} from "./agent_commands.mjs";
+import { AgentCommandError, workChain } from "./agent_commands.mjs";
 import { operatorInterrupt } from "./agent_events.mjs";
 import { operatorNudge } from "./agent_nudge.mjs";
+import { operatorStatus, runStatusBatch } from "./agent_operator_status.mjs";
 import { operatorSupersede } from "./agent_supersede.mjs";
-import { deriveSessionState, ownerFacts } from "./agent_sessions.mjs";
 
-// No caller: nothing is "you", so waiting-on reads "them" and no offer is pending.
-const NO_CALLER = Object.freeze({
-  principal_id: null,
-  endpoint_id: null,
-  process_generation: null,
-  session_id: null,
-});
+export {
+  operatorStatus,
+  operatorStatusBatch,
+} from "./agent_operator_status.mjs";
 
 /** Runs `run()` but fails with a named timeout when `command.deadlineMs` passes first. */
 export function withDeadline(command, run) {
@@ -44,101 +37,6 @@ export function withDeadline(command, run) {
       .then(resolve, reject)
       .finally(() => clearTimeout(timer));
   });
-}
-
-const holderOwner = (endpoints, holder) => {
-  const row =
-    holder &&
-    endpoints.find((endpoint) => endpoint.endpoint_id === holder.endpoint_id);
-  const facts = row ? ownerFacts(row, deriveSessionState(row).state) : {};
-  return {
-    owner_alive: facts.owner_alive ?? null,
-    activity: facts.activity ?? null,
-  };
-};
-
-// How long the staged result can hold the work, so a refused cancel is never a dead end.
-function stagedLine(staged) {
-  const bound = staged.unbounded_reason
-    ? `no give-up (${staged.unbounded_reason}): ${staged.unblocked_by}`
-    : `gives up at ${staged.gives_up_at}, next retry ${staged.next_retry_at}`;
-  return `staged result ${staged.message_id}: delivery ${staged.delivery_id} ${staged.delivery_state}, attempts ${staged.attempts}; ${bound}`;
-}
-
-function operatorLine(result) {
-  const wakes = result.wakes;
-  return [
-    `updated_at: ${result.updated_at}`,
-    `last_progress_at: ${result.last_progress_at}`,
-    `held_until: ${result.held_until}`,
-    `wakes: ${wakes.since_progress} since progress, next ${wakes.next_at}, last reason ${wakes.last_reason}`,
-    `attention: ${result.attention}`,
-    ...(result.staged_resolution?.delivery_id
-      ? [stagedLine(result.staged_resolution)]
-      : []),
-    ...(result.holder
-      ? [
-          `holder owner_alive: ${result.holder.owner_alive}, activity: ${result.holder.activity}`,
-        ]
-      : []),
-  ].join("\n");
-}
-
-export async function operatorStatus(client, command) {
-  let operator = null;
-  let endpoints = [];
-  // The ordinary status read, with the operator extension asked for on the one lifecycle.view it already makes.
-  const spy = {
-    async request(op, payload) {
-      const reply = await client.request(
-        op,
-        op === "lifecycle.view" ? { ...payload, operator: true } : payload,
-      );
-      if (op === "lifecycle.view")
-        operator = reply.chains?.[0]?.operator ?? null;
-      if (op === "endpoint.list") endpoints = reply.endpoints ?? [];
-      return reply;
-    },
-  };
-  let result;
-  try {
-    result = await runAgentCommand(spy, NO_CALLER, command);
-  } catch (error) {
-    if (
-      error?.code === "malformed_request" &&
-      /"operator"/.test(error.message ?? "")
-    ) {
-      throw new AgentCommandError(
-        "daemon_too_old",
-        "the running daemon predates agent status --operator; restart it on the current build",
-        { details: { daemon_message: error.message } },
-      );
-    }
-    throw error;
-  }
-  if (!operator)
-    throw new AgentCommandError(
-      "operator_facts_unavailable",
-      "the daemon returned no operator facts for this work",
-    );
-  const { staged_resolution: operatorStaged, ...operatorFacts } = operator;
-  const merged = {
-    ...result,
-    ...operatorFacts,
-    // The plain view's staged_resolution keeps its fields; the operator's timing facts join it.
-    staged_resolution: operatorStaged
-      ? { ...result.staged_resolution, ...operatorStaged }
-      : (result.staged_resolution ?? null),
-    ...(result.holder
-      ? {
-          holder: {
-            ...result.holder,
-            ...holderOwner(endpoints, result.holder),
-          },
-        }
-      : {}),
-  };
-  return { ...merged, rendered: `${result.rendered}\n${operatorLine(merged)}` };
 }
 
 export async function operatorCancel(client, command) {
@@ -230,6 +128,7 @@ const OPERATOR_VERBS = {
 
 /** Builds its own client (the verb is session-less), runs the verb, logs the boundary, and always closes the client. */
 export async function runOperatorVerb(command, openClient, log = () => {}) {
+  if (command.workIds) return runStatusBatch(command, openClient, log);
   const startedAt = Date.now();
   const params = {
     verb: command.command,

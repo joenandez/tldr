@@ -1,4 +1,4 @@
-// ac-kf9rt v2 R1: a mid-session body is read at the reply (message.read with
+// A mid-session body is read at the reply (message.read with
 // endpoint_id) or an ack (message.acknowledge), not only at message.receive.
 // After such a read the endpoint's next unread admission opens for its live
 // current owner and that delivery's notice is published, as message.receive

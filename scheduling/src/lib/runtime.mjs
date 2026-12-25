@@ -1,11 +1,18 @@
 import { join } from "node:path";
 import {
+  dispatchIdleObservationsPath,
   helmHome,
-  loadRuntime,
   readJsonIfExists,
+  runtimePath,
   saveRuntime,
+  writeJsonAtomic,
 } from "./store.mjs";
 import { isProcessAlive, isSameProcessAlive } from "./process_liveness.mjs";
+
+// Writers read the raw record: the idle-observation overlay is a reader view.
+function loadRuntime(scope) {
+  return readJsonIfExists(runtimePath(scope), null);
+}
 
 // Opportunity #6 (reliability review 2026-06-11): health must bind PID
 // liveness to start-time identity. A bare kill(pid, 0) probe reported a
@@ -94,6 +101,50 @@ export function markDispatchFinished(
   };
   saveRuntime(scope, next);
   return next;
+}
+
+// Carry earlier stamps forward while they can still matter: a scope that
+// misses one tick (deferred, in flight) keeps its last idle time, as it did
+// when runtime.json held it. Older stamps read as stale either way.
+function carriedIdleStamps(pid) {
+  const prior = readJsonIfExists(dispatchIdleObservationsPath(), null);
+  if (Number(prior?.daemon_pid) !== pid) return {};
+  const keepAfterMs = nowMs() - staleThresholdSec() * 1000;
+  return Object.fromEntries(
+    Object.entries(prior.scopes || {}).filter(
+      ([, stampedAt]) => Date.parse(stampedAt) > keepAfterMs,
+    ),
+  );
+}
+
+function isSettledIdle(runtime, pid) {
+  return (
+    runtime?.last_dispatch_status === "idle" &&
+    runtime.last_dispatch_observed_reason === "idle" &&
+    Number(runtime.daemon_pid) === pid
+  );
+}
+
+// One idle-observation write per daemon tick for all idle scopes.
+// A scope whose runtime.json does not already record an idle observation from
+// this daemon process (pid) gets a normal transition write; the rest share one
+// stamp file.
+export function markDispatchObservedIdle(scopes, daemonInstanceId = null) {
+  const at = nowIso();
+  const pid = Number(process.env.HELM_DAEMON_PID || process.pid);
+  const stamps = carriedIdleStamps(pid);
+  for (const scope of scopes) {
+    if (isSettledIdle(loadRuntime(scope), pid)) stamps[scope.scope_id] = at;
+    else markDispatchObserved(scope, "idle", daemonInstanceId);
+  }
+  writeJsonAtomic(dispatchIdleObservationsPath(), {
+    version: "1.0",
+    daemon_instance_id: daemonInstanceId,
+    daemon_pid: pid,
+    observed_at: at,
+    scopes: stamps,
+  });
+  return { stamped: Object.keys(stamps).length };
 }
 
 export function markDispatchObserved(

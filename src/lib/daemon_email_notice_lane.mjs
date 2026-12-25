@@ -1,5 +1,6 @@
 import { resolveInboxTarget } from "./daemon_inbox_poll_phase.mjs";
 import { createSkipWarner } from "./daemon_lane_skip_warn.mjs";
+import { retryWakeInMs } from "./daemon_retry_wake.mjs";
 import { createWatermarkWakeLane } from "./daemon_urgent_wake.mjs";
 import { createWarmNoticeChild } from "./email_notice_warm_child.mjs";
 import { tldrAgentEmailNoticeKillMs } from "./tldr_agent_daemon_phase_timeouts.mjs";
@@ -49,7 +50,7 @@ function tickEvent(target, reply, latency_ms) {
   };
 }
 
-// The notice email lane (tier 0, ac-jfv.74.1): a busy or resume_failed notice must reach the user
+// The notice email lane (tier 0): a busy or resume_failed notice must reach the user
 // within 2:15 of the message, and a cold drain child measured 8-11 s from staged to claimed at
 // load 100. So this lane keeps ONE warm child (email_notice_warm_child.mjs): a wake is one claim
 // CLI call plus the send. It wakes on the user-route watermark (or its 30 s fallback), one tick at
@@ -121,7 +122,7 @@ export function createEmailNoticeLane({
         );
       emit(logged.event_type, logged.extra);
     }
-    return undefined;
+    return retryWakeInMs([reply.outbound]);
   }
 
   const wake = createWatermarkWakeLane({

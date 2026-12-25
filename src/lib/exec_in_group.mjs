@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 
-// execFile with a hard bound that kills the whole process group (ac-jfv.74.1, review r4 #4).
+// execFile with a hard bound that kills the whole process group (review r4 #4).
 // execFile drops `detached`, so its own timeout kills only the direct child and a hung CLI's own
 // children keep the pipes open: the call never returns and the processes outlive it. Here the
 // command is its own group leader, `timeoutMs` SIGKILLs the group, and the call settles at the

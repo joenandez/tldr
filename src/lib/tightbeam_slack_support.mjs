@@ -56,7 +56,7 @@ export function tightbeamCodeOf(result) {
 
 // The options of a call that must end by `deadlineAt` (an absolute ms time; null: no limit). The
 // call runs as its own process group and the timeout kills the group: a hung CLI and the processes
-// it started (a launcher's child) die together at the deadline (ac-jfv.81 r5).
+// it started (a launcher's child) die together at the deadline.
 export const leftOf = (deadlineAt) =>
   deadlineAt
     ? { timeoutMs: Math.max(1, deadlineAt - Date.now()), killGroup: true }

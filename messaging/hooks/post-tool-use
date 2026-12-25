@@ -27,7 +27,7 @@ digits_only() {
 }
 
 # The two ids without a process when the payload has Claude Code's shape;
-# why this is exact, and the 64 KiB bound: pre-tool-use, ac-jfv.254.2.
+# why this is exact, and the 64 KiB bound: pre-tool-use.
 # plutil refuses a payload with a lone surrogate, which JSON.stringify writes
 # as \udXXX for an emoji cut in half; any \uD800-\uDFFF escape goes to the parser.
 fast_parseable() {

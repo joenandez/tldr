@@ -1,66 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import { captureIdentity } from './identity_capture.mjs';
 
 export function mintSessionId() {
   return randomUUID();
 }
 
-function resolveJsonPath(obj, path) {
-  if (!path || typeof path !== 'string') return undefined;
-  const cleaned = path.startsWith('$.') ? path.slice(2) : path.startsWith('$') ? path.slice(1) : path;
-  if (cleaned === '') return obj;
-  const parts = cleaned.split('.').filter(Boolean);
-  let cur = obj;
-  for (const part of parts) {
-    if (cur === null || cur === undefined) return undefined;
-    cur = cur[part];
-  }
-  return cur;
-}
-
-function matchesPredicate(record, match) {
-  if (!match || typeof match !== 'object') return true;
-  return Object.entries(match).every(([k, v]) => record?.[k] === v);
-}
-
-function formatValue(value, spec) {
-  if (value === undefined || value === null) return null;
-  const text = String(value);
-  if (spec.value_pattern && !new RegExp(spec.value_pattern).test(text)) {
-    return null;
-  }
-  return text;
-}
-
-export function parseCapturedSessionId(spec, { stdout = '', stderr = '' } = {}) {
-  const source = spec.from === 'stderr' ? stderr : stdout;
-  if (!source) return null;
-  if (spec.parse === 'json') {
-    try {
-      const obj = JSON.parse(source);
-      const v = resolveJsonPath(obj, spec.path);
-      return formatValue(v, spec);
-    } catch {
-      return null;
-    }
-  }
-  if (spec.parse === 'jsonl') {
-    for (const line of source.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let record;
-      try { record = JSON.parse(trimmed); } catch { continue; }
-      if (!matchesPredicate(record, spec.match)) continue;
-      const value = formatValue(resolveJsonPath(record, spec.path), spec);
-      if (value !== null) return value;
-    }
-    return null;
-  }
-  if (spec.parse === 'regex') {
-    const re = new RegExp(spec.pattern);
-    const m = source.match(re);
-    return m && m[1] !== undefined ? formatValue(m[1], spec) : null;
-  }
-  return null;
+// The first session id a captured output names; null when it names none or fails strict capture.
+export function parseCapturedSessionId(spec, io = {}) {
+  return captureIdentity(spec, io).identity?.session_id ?? null;
 }
 
 export function resolveSidecarDiff({ before = [], after = [] } = {}) {

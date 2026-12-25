@@ -31,8 +31,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { ownedHookCount } from './codex_legacy_hooks_plan.mjs';
 
-import { TIGHTBEAM_MARKER, recordSettingsPath } from './hooks_install.mjs';
+import { TIGHTBEAM_MARKER, TIGHTBEAM_MARKERS, recordSettingsPath } from './hooks_install.mjs';
 import { HOOK_CREDENTIALS_FILENAME } from './hook_credentials.mjs';
 import { tightbeamCommandName } from './package_context.mjs';
 import { expectedCodexHooks, expectedCodexPluginTrust } from './codex_plugin_trust.mjs';
@@ -124,7 +125,7 @@ function probeSocket(socketPath) {
       clearTimeout(timer);
       resolve(value);
     };
-    // A live daemon that refuses (full accept queue) gets the client's retry budget first (ac-jfv.313).
+    // A live daemon that refuses (full accept queue) gets the client's retry budget first.
     const timer = setTimeout(() => done('ETIMEDOUT'), REFUSED_RETRY_BUDGET_MS + SOCKET_PROBE_TIMEOUT_MS);
     connectDaemonSocket(socketPath).then((socket) => done(null, socket), (err) => done(err.code ?? 'ECONNFAILED'));
   });
@@ -140,7 +141,7 @@ function containsHookMarker(value, seen = new Set()) {
   if (!value || typeof value !== 'object') return false;
   if (seen.has(value)) return false;
   seen.add(value);
-  if (!Array.isArray(value) && value._tightbeam === TIGHTBEAM_MARKER) return true;
+  if (!Array.isArray(value) && TIGHTBEAM_MARKERS.includes(value._tightbeam)) return true;
   return Object.values(value).some((child) => containsHookMarker(child, seen));
 }
 
@@ -192,7 +193,7 @@ const installedAs = (file, settingsFile) => (file === settingsFile ? 'marker' : 
 
 // Codex runs a hook only when it trusts it, so only its own hooks/list answer can pass: every expected
 // tldr hook of every installed file (the plugin's, and hooks.json when it carries the marker) is
-// trusted. Wiring on disk or no answer never passes (ac-8v19).
+// trusted. Wiring on disk or no answer never passes.
 function codexTrustCheck({ configRoot, files, settingsFile, verdict }) {
   const expected = (file) => (file === settingsFile ? expectedCodexHooks(file) : expectedCodexPluginTrust(configRoot, file));
   const distrusted = files.find((file) => !hookFileTrusted(verdict.hooks, file, expected(file)?.map((hook) => hook.key) ?? []));
@@ -239,10 +240,29 @@ async function codexHookCheck(record, { home, pathEnv, codexVerdict }, { file, m
   const settingsFile = missing ? null : file;
   const onDisk = [...active, settingsFile].filter(Boolean);
   const verdict = await codexVerdict({ codexHome: configRoot, timeoutMs: DOCTOR_VERDICT_TIMEOUT_MS, env: { ...process.env, PATH: pathEnv } });
-  if (verdict.source !== 'codex') return unansweredCheck(record, { missing, onDisk, verdict });
-  const { check, files } = codexHookFiles({ configRoot, active, settingsFile, verdict });
-  if (check) return check;
-  return files.length === 0 ? markerMissing(record, missing) : codexTrustCheck({ configRoot, files, settingsFile, verdict });
+  let check;
+  if (verdict.source !== 'codex') {
+    check = unansweredCheck(record, { missing, onDisk, verdict });
+  } else {
+    const result = codexHookFiles({ configRoot, active, settingsFile, verdict });
+    check = result.check ?? legacyDuplicateCheck(settingsFile, verdict) ??
+      (result.files.length === 0 ? markerMissing(record, missing) : codexTrustCheck({ configRoot, files: result.files, settingsFile, verdict }));
+  }
+  return check;
+}
+
+function legacyDuplicateCheck(settingsFile, verdict) {
+  let check;
+  if (pluginState(verdict.config, HOOKS_PLUGIN_ID) === 'enabled' && settingsFile && fs.existsSync(settingsFile)) {
+    try {
+      if (ownedHookCount(JSON.parse(fs.readFileSync(settingsFile, 'utf8')))) {
+        check = fail('hook-marker', 'CODEX_LEGACY_HOOKS_DUPLICATE', `Codex has the frozen tldr hooks plugin and legacy tldr handlers in ${settingsFile}`, `rerun npm run local:update to remove the duplicate user hooks safely, then ${tightbeamCommandName()} doctor`);
+      }
+    } catch {
+      // The regular hook config check below reports malformed settings with its exact repair.
+    }
+  }
+  return check;
 }
 
 // Codex gave no answer: nothing installed is a missing install; otherwise trust is unconfirmed.
@@ -285,7 +305,9 @@ function loadHookConfig(record, home) {
 async function hookMarkerCheck(record, wiringOptions) {
   const { check, file, value } = loadHookConfig(record, wiringOptions.home);
   if (check) return check;
-  const marked = value !== undefined && containsHookMarker(value);
+  const marked = value !== undefined && (record.id === 'codex'
+    ? ownedHookCount(value) > 0
+    : containsHookMarker(value));
   const absent = value === undefined ? `${record.id} has no hook config at ${file}` : `${record.id} config at ${file} carries no ${TIGHTBEAM_MARKER} marker`;
   if (record.id === 'codex') return codexHookCheck(record, wiringOptions, { file, missing: marked ? null : absent });
   return wiringCheck(record, wiringOptions.home, { markedFile: marked ? file : null, absent });
@@ -371,6 +393,19 @@ function checkStateRoot({ paths, home }) {
   }
 }
 
+// On a Boat host (/var/lib/ascii-lazy holds its lazy-restore mounts), a plain stop saves only
+// files whose size or mtime changed, so SQLite pages written through mmap can come back old. An exact stop
+// (Boat reads /etc/boat-exact-stop) checks every file. Required on every tldr host there; other hosts
+// get no line (null), so their report is unchanged.
+export const BOAT_LAZY_DIR = '/var/lib/ascii-lazy';
+export const BOAT_EXACT_STOP = '/etc/boat-exact-stop';
+
+export function checkExactStop({ exists = fs.existsSync } = {}) {
+  if (!exists(BOAT_LAZY_DIR)) return null;
+  if (exists(BOAT_EXACT_STOP)) return pass('exact-stop', `${BOAT_EXACT_STOP} is set: every stop is exact`);
+  return fail('exact-stop', 'EXACT_STOP_MISSING', `lazily restored host (${BOAT_LAZY_DIR}) without ${BOAT_EXACT_STOP}: a plain stop can bring SQLite files back old`, `sudo touch ${BOAT_EXACT_STOP}`);
+}
+
 export async function runDoctorChecks({
   paths,
   home,
@@ -390,6 +425,10 @@ export async function runDoctorChecks({
 
   // 3. Socket reachable — connectability only, no handshake, no op.
   await checkSocket(checks, { paths });
+
+  // 4. Boat hosts stop exactly.
+  const exactStop = checkExactStop();
+  if (exactStop) checks.push(exactStop);
 
   // Registered runtimes, in registry order (builtins plus any persisted
   // manifests the caller loaded read-only). Two passes so output groups

@@ -1,6 +1,7 @@
 import { codexExecEvent } from "./holdable_failure.mjs";
 import { readIdentity } from "./identity.mjs";
-import { delegatedSessionEvent } from "./provider_delegation.mjs";
+import { captureSpecForAgent } from "./agent_capture_spec.mjs";
+import { captureIdentity } from "./adapters/identity_capture.mjs";
 
 export {
   agentFromCommand,
@@ -10,8 +11,6 @@ export {
 
 const SUPPORTED_AGENTS = new Set(["claude", "codex", "copilot"]);
 export const FALLBACK_POLICIES = new Set(["always", "never"]);
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const CODEX_TOOL_ITEM_TYPES = new Set([
   "command_execution",
@@ -47,36 +46,14 @@ function parseJsonLines(text) {
   return out;
 }
 
-// Copilot starts through a delegating provider that announces its session with a
-// structured event; the provider's manifest variant names the event to match.
-function copilotSessionId(event) {
-  const start = delegatedSessionEvent("copilot");
-  if (
-    !start ||
-    JSON.stringify([event.type, event.version, event.provider]) !==
-      JSON.stringify([start.type, start.version, start.provider])
-  )
-    return null;
-  if (
-    typeof event.session_id !== "string" ||
-    !UUID_PATTERN.test(event.session_id)
-  )
-    return null;
-  return event.session_id;
-}
-
-const SESSION_ID_EXTRACTORS = {
-  claude: (event) => event.session_id,
-  codex: (event) => event.thread_id,
-  copilot: copilotSessionId,
-};
-
+// The session id a finished stdout names, read with the shared strict capture (conflicts,
+// malformed and cut-off records name none).
 export function extractAgentSessionId(agent, text) {
-  return (
-    parseJsonLines(text)
-      .map((event) => SESSION_ID_EXTRACTORS[agent]?.(event))
-      .find(Boolean) || null
-  );
+  const spec = captureSpecForAgent(agent);
+  return spec
+    ? (captureIdentity(spec, { stdout: text }, { runtime: agent }).identity
+        ?.session_id ?? null)
+    : null;
 }
 
 function summarizeError(value) {
@@ -347,11 +324,10 @@ export function classifyAgentRun(agent, result = {}) {
   let terminalFailure = result.status !== "success";
   let failureSummary = result.error || null;
   let rawErrorClass = result.error ? "process_error" : null;
-  let sessionId = null;
+  const sessionId = extractAgentSessionId(agent, result.stdout);
 
   for (let event of events) {
     if (agent === "claude") {
-      if (!sessionId && event.session_id) sessionId = event.session_id;
       if (claudeSawToolCall(event)) sawModelToolCall = true;
       if (
         event.type === "rate_limit_event" &&
@@ -377,7 +353,6 @@ export function classifyAgentRun(agent, result = {}) {
       }
     } else if (agent === "codex") {
       event = codexExecEvent(event);
-      if (!sessionId && event.thread_id) sessionId = event.thread_id;
       if (codexSawToolCall(event)) sawModelToolCall = true;
       if (event.type === "error" || event.type === "turn.failed") {
         terminalFailure = true;

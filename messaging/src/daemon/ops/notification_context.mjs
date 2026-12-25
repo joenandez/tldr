@@ -306,7 +306,7 @@ export function notificationContext(db, messageId, { deliveryId = null } = {}) {
     ...(session?.from_cwd ? { from_cwd: session.from_cwd } : {}),
     subject: typeof subject === 'string' && subject.trim().length > 0 ? subject : '(no subject)',
     thread_id: row.conversation_id,
-    // A requester's reply-required reply to its delegate is a `none` that asks (ac-jfv.158).
+    // A requester's reply-required reply to its delegate is a `none` that asks.
     reply_required: fromUser || REPLY_REQUIRED_EFFECTS.has(row.effect) || (row.effect === 'none' && parseJson(row.metadata)?.reply_expected === true),
   };
   const delivery = noticeDelivery(db, messageId, deliveryId);

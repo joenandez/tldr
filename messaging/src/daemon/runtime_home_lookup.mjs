@@ -1,8 +1,12 @@
-// tldr-40: which Academy homes to ask the directory about, the asking, and the resumer tick that carries the answers.
+// Which Academy homes to ask the directory about, the asking, and the resumer tick that carries the answers.
 
 import fs from "node:fs";
 
-import { lookupAcademyAgentAt } from "../integrations/academy_directory.mjs";
+import {
+  claimsHome,
+  homeFileReader,
+  lookupAcademyAgentAt,
+} from "../integrations/academy_directory.mjs";
 import { isSafeSessionId } from "../protocol/session_paths.mjs";
 import { createRuntimeRegistry } from "../runtimes/registry.mjs";
 import {
@@ -43,6 +47,7 @@ export function academyHomesWithPendingWake(
       `SELECT e.academy_agent_name AS name, r.authority_reference AS cwd, r.endpoint_id AS endpoint_id, r.session_id AS session_id
          FROM resume_requests r JOIN endpoints e ON e.id = r.endpoint_id
         WHERE ${selectable.sql} AND e.academy_agent_name IS NOT NULL AND r.authority_reference IS NOT NULL
+          AND r.created_at >= '' -- opts in to resume_requests_pending, as the resumer's candidates read does
         ORDER BY r.created_at, r.id`,
     )
     .iterate(...selectable.params);
@@ -70,16 +75,17 @@ function isLookupWorthy(context, row, now) {
   );
 }
 
-// One lookup per home for the tick that follows; a failure is kept as {error}, never thrown.
+// One lookup per home for the tick that follows; a failure is kept as {error}, never thrown. Only a folder that
+// claims to be this agent's home must still be it (a moved home is refused); any other is where it works, so the name alone is asked.
 export async function lookUpHomes(context, homes) {
   const lookup = context.lookupAcademyAgentAt ?? lookupAcademyAgentAt;
   const found = await Promise.all(
     homes.map(async ({ name, cwd }) => {
       try {
-        const { runtime } = await lookup(name, cwd, {
+        const row = await lookup(name, claimsHome(name, cwd) ? cwd : null, {
           signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
         });
-        return [homeKey(name, cwd), { runtime }];
+        return [homeKey(name, cwd), { cwd: row.cwd, runtime: row.runtime }];
       } catch (error) {
         return [homeKey(name, cwd), { error }];
       }
@@ -88,32 +94,48 @@ export async function lookUpHomes(context, homes) {
   return new Map(found);
 }
 
-// The resumer's interval tick: runs at once, looks Academy homes up in the background, runs the answered tick after; nothing after stop().
+// The homes whose own agent.yaml names their runtime: answered in this tick, so a slow `academy` never holds their wakes.
+function readHomes(homes) {
+  const known = new Map();
+  const read = homeFileReader();
+  for (const { name, cwd } of homes) {
+    const row = read(name, cwd);
+    if (row) known.set(homeKey(name, cwd), row);
+  }
+  return known;
+}
+
+// The resumer's interval tick: runs at once on what the homes' files say, asks Academy about the rest in the background and
+// runs the answered tick after; nothing after stop().
 export function homeAwareTick(context, runTick) {
   const state = { stopped: false, lookingUp: false };
   const lookUp = (homes) => {
     state.lookingUp = true;
     lookUpHomes(context, homes).then((found) => {
       state.lookingUp = false;
-      if (!state.stopped) runTick(found);
+      // A file that names a runtime by now is newer than Academy's answer.
+      if (!state.stopped) runTick(new Map([...found, ...readHomes(homes)]));
     });
   };
   const tick = () => {
     if (!state.stopped) {
-      let homes = []; // a failed read leaves every Academy wake deferred this tick, never launched on a stored runtime
-      if (!state.lookingUp) {
-        try {
-          homes = academyHomesWithPendingWake(context);
-        } catch (err) {
-          context.logger?.error({
-            event: "resume_home_read_failed",
-            message: err.message,
-            stack: err.stack,
-          });
-        }
+      let homes = [];
+      let known = new Map(); // a failed read leaves every Academy wake deferred this tick, never launched on a stored runtime
+      try {
+        homes = academyHomesWithPendingWake(context);
+        known = readHomes(homes);
+      } catch (err) {
+        context.logger?.error({
+          event: "resume_home_read_failed",
+          message: err.message,
+          stack: err.stack,
+        });
       }
-      runTick(new Map());
-      if (homes.length > 0) lookUp(homes);
+      runTick(known);
+      const unknown = homes.filter(
+        ({ name, cwd }) => !known.has(homeKey(name, cwd)),
+      );
+      if (unknown.length > 0 && !state.lookingUp) lookUp(unknown);
     }
   };
   return {

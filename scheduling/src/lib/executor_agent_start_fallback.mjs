@@ -1,3 +1,4 @@
+import { confirmDirectRunIdentity } from "./direct_run_identity.mjs";
 import {
   classifyAgentRun,
   continuationPrompt,
@@ -82,6 +83,15 @@ export async function launchManagedAgentUntilStartedWithFallback({
     runId,
     jobId,
   });
+  // The start is confirmed here: the launch's own stdout named the session.
+  confirmDirectRunIdentity({
+    agent,
+    args: captureArgs,
+    wrapper,
+    result: primaryRaw,
+    cwd,
+    env: trackedEnv,
+  });
   const primary = classifiedResult(agent, primaryRaw);
   if (
     primaryRaw.status === "started" ||
@@ -135,6 +145,7 @@ export async function launchManagedAgentUntilStartedWithFallback({
       },
     };
   }
+  const fallbackEnv = agentExecutionEnv(trackedEnv);
   const fallbackRaw = await launchAgentUntilStarted({
     agent: fallbackAgent,
     command: fallbackSpec.command,
@@ -142,13 +153,20 @@ export async function launchManagedAgentUntilStartedWithFallback({
     cwd,
     timeoutSec,
     stdinText: null,
-    extraEnv: agentExecutionEnv(trackedEnv),
+    extraEnv: fallbackEnv,
     memoryMode,
     onSpawn,
     logPaths,
     startupWindowMs,
     runId,
     jobId,
+  });
+  confirmDirectRunIdentity({
+    agent: fallbackAgent,
+    args: fallbackSpec.args,
+    result: fallbackRaw,
+    cwd,
+    env: fallbackEnv,
   });
   return {
     ...fallbackRaw,

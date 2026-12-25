@@ -1,6 +1,6 @@
 import { readLink } from "./transports/email/render/markdown_inline.mjs";
 
-// Slack mrkdwn shows a markdown link [text](url) as raw text (ac-jfv.314). One markdown body goes
+// Slack mrkdwn shows a markdown link [text](url) as raw text. One markdown body goes
 // to every channel, so the Slack boundary rewrites each link to Slack's <url|text>. Code spans and
 // fenced blocks stay literal; bare URLs and links Slack cannot open (relative, #anchor) are untouched.
 const SLACK_SCHEME = /^(https?:\/\/|mailto:)/i;

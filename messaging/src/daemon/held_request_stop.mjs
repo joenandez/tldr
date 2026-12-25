@@ -46,7 +46,7 @@ export function hasActiveStagedResolution(db, rootId) {
 // block for a request it has not read. When that path lets Stop pass (its
 // escape, or only notices it skips), skipping would drop the request.
 // `covered` decides what else lets the attempt go: any pending wake for coverage, and for Stop a
-// user request's park or ask but not its eta wake (ac-jfv.332). Open child work always covers: a
+// user request's park or ask but not its eta wake. Open child work always covers: a
 // delegation under the node, or, for the root's attempt only, a request opened with --parent-work for
 // its root (its report goes to that holder, not to a delegate under the root).
 function heldAttempts(
@@ -103,7 +103,7 @@ export function ensureHeldCoverage(db, { endpoint, now, rootOf, logger }) {
   return woken.length;
 }
 
-// A user request (ac-9akau) waiting on the user gets no wake; one with an eta ahead wakes at it.
+// A user request waiting on the user gets no wake; one with an eta ahead wakes at it.
 function coverAttempt(db, { attemptId, endpointId, now }) {
   const state = userRequestState(db, attemptId);
   if (state?.waitingOnUser) return null;
@@ -189,7 +189,7 @@ export function heldRequestStop(
   db,
   { endpoint, now, trace, cap, rootOf, recordBlock, unreadFirst, logger },
 ) {
-  // An ack alone never lets a session stop (ac-jfv.332): only a park, an ask or open child work
+  // An ack alone never lets a session stop: only a park, an ask or open child work
   // covers a user request; its eta wake is the backstop, not cover.
   const held =
     endpoint.state === "retiring"

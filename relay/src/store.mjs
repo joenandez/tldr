@@ -10,6 +10,7 @@ import { mailboxApi } from "./mailbox.mjs";
 import { mailboxMetaApi } from "./mailbox_meta.mjs";
 import { mailboxReadApi } from "./mailbox_read.mjs";
 import { retireApi } from "./retire.mjs";
+import { signedApi } from "./signed_hosts.mjs";
 
 export { RelayError } from "./errors.mjs";
 
@@ -48,9 +49,11 @@ export function openStore(
   const mailbox = mailboxApi(ctx);
   const meta = mailboxMetaApi(ctx);
   const retire = retireApi({ ...ctx, ...mailbox, ...meta });
+  const hosts = hostsApi({ ...ctx, retireIn: retire.retireIn });
   return {
     epochFloor: epochs.epochFloor,
-    ...hostsApi({ ...ctx, retireIn: retire.retireIn }),
+    ...hosts,
+    ...signedApi({ ...ctx, retireIn: retire.retireIn, peersOf: hosts.peersOf }),
     ...homesApi(ctx),
     ...leasesApi(ctx),
     ...mailbox,

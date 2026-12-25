@@ -1,5 +1,5 @@
 // The notes tldr sends a holder whose process stopped under open work
-// (ac-4p2j0): the cut-off retry (holder_death.mjs, one of MAX_HOLDER_RETRIES
+// the cut-off retry (holder_death.mjs, one of MAX_HOLDER_RETRIES
 // slots) and the free "recheck" for an exit whose cause is unknown.
 import { limitKey } from "./limit_note.mjs";
 import { MAX_HOLDER_RETRIES, retryKey } from "./holder_failed_notice.mjs";

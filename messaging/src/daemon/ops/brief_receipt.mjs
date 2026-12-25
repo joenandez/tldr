@@ -1,4 +1,4 @@
-// ac-kf9rt v2: the read of an idle-wake brief's bodies. The resumer stamped
+// The read of an idle-wake brief's bodies. The resumer stamped
 // `deliveries.brief_launch_token` on the ids its stdin brief showed with a body
 // (resumer.mjs stampBriefLaunch); that launch's busy mark, sent by its own
 // UserPromptSubmit pass, proves the brief was submitted to the model. Here the
@@ -38,7 +38,7 @@ function receiptRows(db, owner, appId) {
       ORDER BY ${receiveOrderBy("d")}`,
     )
     .all(owner.id, owner.owner_launch_token)
-    // Admission order (ac-jfv.171): what still asks something, then closed work.
+    // Admission order: what still asks something, then closed work.
     .sort((a, b) => a.asks_nothing - b.asks_nothing);
   const receipted = [];
   let wake = null;
@@ -61,7 +61,7 @@ function receiptRows(db, owner, appId) {
     );
     // Oldest first: a row this owner cannot receipt now holds every later one.
     // shortcut: a stamped body whose own work closed after the brief, behind an
-    // older closed notice, stops here and stays unread (safe, ac-jfv.254.2.4);
+    // older closed notice, stops here and stays unread (safe);
     // upgrade if `stopped_at` shows up in endpoint_busy_brief_receipt logs.
     if (!outcome) {
       stoppedAt = messageId;

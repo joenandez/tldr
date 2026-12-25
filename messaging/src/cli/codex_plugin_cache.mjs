@@ -1,4 +1,4 @@
-// Which cached Codex tldr plugin versions matter to doctor (ac-8vngz): the one
+// Which cached Codex tldr plugin versions matter to doctor: the one
 // Codex loads, and any a killed tldr install left immutable.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -34,7 +34,7 @@ export function compareCodexPluginVersions(left, right) {
 
 // Codex loads only the highest version dir of each cached plugin ("local"
 // wins); a tldr install keeps older versions for sessions still running them
-// (ac-8vngz). Picks the active dir from the cache listing, so a broken higher
+// Picks the active dir from the cache listing, so a broken higher
 // version is not hidden by an older one with valid hooks. Keeps the hook files
 // (<root>/<version>/<wrapper>/hooks/hooks.json) of active versions only.
 function activeCodexVersion(base) {
@@ -64,7 +64,7 @@ export function activeCodexPluginHookFiles(files) {
  * The active hook file doctor must judge, as { file }. `state` is Codex's own config for the local
  * plugin ("enabled", "disabled", "absent"). The local tldr plugin, when enabled, is
  * the only candidate: another marketplace's copy never stands in for it, and { missing } names its
- * cache dir when Codex has it enabled but no active hook file exists (ac-8v19).
+ * cache dir when Codex has it enabled but no active hook file exists.
  */
 export function tldrCodexHookFile(configRoot, activeFiles, state) {
   const base = path.join(configRoot, "plugins", "cache", "tldr-local", "tldr");
@@ -81,7 +81,7 @@ export function tldrCodexHookFile(configRoot, activeFiles, state) {
  * for tldr's two local plugins ({ local, hooks }: "enabled" | "disabled" | "absent"). When the frozen
  * tldr-hooks plugin is enabled it owns tldr's hooks: its active file must exist; the main plugin's file
  * is judged too when an older or rolled-back build still ships one. Otherwise the main plugin's rule
- * above applies (ac-8v19).
+ * above applies.
  */
 export function tldrCodexHookFiles(configRoot, activeFiles, states) {
   const hooksBase = path.join(
@@ -107,8 +107,8 @@ export function tldrCodexHookFiles(configRoot, activeFiles, states) {
   };
 }
 
-// Codex plugin cache dirs a killed tldr install left immutable (chflags uchg,
-// ac-8vngz): the versions in the tldr-local cache and in any backup Codex made
+// Codex plugin cache dirs a killed tldr install left immutable (chflags uchg):
+// the versions in the tldr-local cache and in any backup Codex made
 // of it. Codex still installs and updates, but `codex plugin remove` fails
 // until they are cleared.
 export function lockedCodexPluginDirs(

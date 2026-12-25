@@ -1,4 +1,4 @@
-// `agent request --parent-work <work>` (acad-48 T1), CLI side: the flag, the open effect's field, the
+// `agent request --parent-work <work>`, CLI side: the flag, the open effect's field, the
 // status field. The daemon decides whether the caller may name that work (parent_work.mjs).
 
 // Diagnostics go to stderr only under TIGHTBEAM_HOOK_DEBUG, like the other agent CLI logs; they never change the result.

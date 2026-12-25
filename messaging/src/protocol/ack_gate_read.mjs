@@ -1,4 +1,4 @@
-// The ack gate's read/ markers (ac-jfv.156): what `agent receive` keeps for the
+// The ack gate's read/ markers: what `agent receive` keeps for the
 // read refusal, and the received snapshot a reply/ack/park takes before its
 // first daemon request. Split from ack_gate.mjs (its complexity limit); that
 // module never imports this one. Layout and rules: the ack_gate.mjs header.

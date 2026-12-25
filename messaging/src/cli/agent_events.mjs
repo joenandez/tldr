@@ -1,4 +1,4 @@
-// Conversation events from the CLI (tldr-21; contract: .spectre/features/conversation-events/contract.md):
+// Conversation events from the CLI (contract: .spectre/features/conversation-events/contract.md):
 //   agent events append --thread <id>              agent_events_append.mjs
 //   agent events follow --thread <id> [--after n]  agent_events_follow.mjs
 //   agent interrupt --thread <id> --operator       here: append interrupt_requested with no session

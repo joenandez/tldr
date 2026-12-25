@@ -11,7 +11,7 @@ export const MAX_BODY_BYTES = 256 * 1024;
 export const PULL_MAX_LIMIT = 50;
 export const PING_INTERVAL_MS = 10_000;
 export const PONG_TIMEOUT_MS = 20_000;
-// How long the relay lets the waker hook run before it SIGKILLs it (acad-102). A Boat resume takes
+// How long the relay lets the waker hook run before it SIGKILLs it. A Boat resume takes
 // about 26 s to return and the host connected 28.6 s after the wake (2026-12-12); a hook that is
 // killed or gives up before then reports a failure for a wake that worked. This sits a full resume
 // tail above that, and above the hook's own abort with 15 s to spare: the hook's abort (Subspace:
@@ -23,6 +23,10 @@ export const ERROR_CODES = Object.freeze([
   "auth_failed",
   "revoked",
   "duplicate_host",
+  // Sent only to hosts enrolled by a signed token, which only a new connector can have.
+  "token_invalid",
+  "token_revoked",
+  "key_rotated",
 ]);
 
 const AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -219,7 +223,7 @@ const ACCEPTED_PEER = {
   held: req((v) => v === null || codeStr(v)),
 };
 
-// acad-43 (additive, no WIRE_VERSION bump): connector-initiated requests, each answered by one status frame.
+// Additive, no WIRE_VERSION bump: connector-initiated requests, each answered by one status frame.
 export const MAX_CLAIM_AGENTS = 200;
 const HOME_ID = { id: req(re(AGENT_ID_RE)), uid: req(re(AGENT_UID_RE)) };
 const HOME_STATUS = {
@@ -236,6 +240,7 @@ const FRAMES = {
     v: req(eq(WIRE_VERSION)),
     host_id: req(isHostId),
     sig: req(re(SIG_RE)),
+    token: opt((v) => isStr(v) && v.length <= 4096), // Signed-issuer hosts only
   },
   welcome: {
     ...frameT("welcome"),

@@ -1,5 +1,5 @@
 // The agent that owes a thread's caller (plan §2.4 `send --thread` step 1), split out of thread.history.
-// When the caller's own work is closed and an operator superseded it (acad-48 T3), the debt follows the
+// When the caller's own work is closed and an operator superseded it, the debt follows the
 // supersede chain to the open work that replaced it, and `owed_by` names that work's holder and thread.
 
 import { chainNodes } from "./lifecycle_view.mjs";

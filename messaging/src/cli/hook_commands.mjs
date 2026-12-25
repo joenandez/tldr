@@ -14,6 +14,7 @@ import {
   classifyHookPayload,
   defaultPrincipalRef,
   readStdinSync,
+  resolveHelmRunBinding,
   resolveHostBinding,
   resolveLaunchMode,
   resolveRuntime,
@@ -223,6 +224,7 @@ export function resolveIdentity({ payload, env, flags, credentials, sessionId, r
     placeholder_endpoint_id: env.TIGHTBEAM_PLACEHOLDER_ENDPOINT_ID || null,
     ...academyLaunchStamp(env, { record: copilotRecord, log }),
     ...resolveHostBinding(env, { log }),
+    ...resolveHelmRunBinding(env),
     ...(flags.reviveDeadGeneration ? { revive_dead_generation: flags.reviveDeadGeneration } : {}),
     ...principalRef({ flags, env, credentials, runtime, cwd }),
   };
@@ -248,7 +250,7 @@ async function storedEndpoint(client, id) {
 }
 
 /**
- * One claim per session (ac-7bjbg): the folder a session first registered
+ * One claim per session: the folder a session first registered
  * under is its claim for life. A live session re-registers on compact,
  * resume and the agent CLI's refresh from wherever its shell now is (a
  * subfolder it cd-ed into, a symlinked spelling claimed before fb0617a4);
@@ -259,7 +261,7 @@ export async function registerSession(client, ctx) {
   const { identity: id } = ctx;
   const stored = await storedEndpoint(client, id);
   const claimed = typeof stored?.authority_reference === 'string' ? stored.authority_reference : null;
-  // A session already bound to an endpoint keeps that endpoint's principal (tldr-40: a hand-resumed runtime-switch replacement
+  // A session already bound to an endpoint keeps that endpoint's principal (a hand-resumed runtime-switch replacement
   // would otherwise derive its own runtime's principal and be refused as identity_conflict).
   const principalId = id.principal_ref_derived ? (stored?.principal_id ?? null) : null;
   if (claimed === null || claimed === id.cwd) return registerClaim(client, ctx, principalId);
@@ -297,6 +299,8 @@ async function registerClaim(client, { paths, identity, app_id: appId, runtimeRe
     academy_agent_name: identity.academy_agent_name,
     academy_permission_mode: identity.academy_permission_mode,
     ...(identity.host_name ? { host_name: identity.host_name, ...(identity.host_ref ? { host_ref: identity.host_ref } : {}) } : {}),
+    ...(identity.helm_run_id ? { helm_run_id: identity.helm_run_id } : {}),
+    ...(identity.helm_job_id ? { helm_job_id: identity.helm_job_id } : {}),
     ...(identity.placeholder_endpoint_id ? { placeholder_endpoint_id: identity.placeholder_endpoint_id } : {}),
     ...(identity.revive_dead_generation ? { revive_dead_generation: identity.revive_dead_generation } : {}),
     ...(ownerProcess ? { owner_process: ownerProcess } : {}),
@@ -310,7 +314,7 @@ async function registerClaim(client, { paths, identity, app_id: appId, runtimeRe
     authority_name: identity.authority_name,
     authority_reference: identity.cwd,
     launch_mode: identity.launch_mode,
-    // The launch this generation belongs to (ac-x09n0): another launch of the same session must not reuse it.
+    // The launch this generation belongs to: another launch of the same session must not reuse it.
     launch_token: identity.launch_token ?? null,
     // Absent until runtime adoption stamps it (wave 4); carried once the
     // registration response exposes it so session.stop can fence exactly.
@@ -1106,7 +1110,7 @@ export const HANDLERS = {
       throw new HookError('the cached session endpoint has no exact process generation');
     }
     const notification = await nextNotificationUnlessFenced(endpoint, { endpoint_id: endpoint.endpoint_id, process_generation: endpoint.process_generation, provider_session_id: ctx.identity.session_id, ...callerLaunch(ctx) }, launchDeps(client, ctx));
-    if (!notification) { // fenced (ac-x09n0): defer, so the worker does not spin and the owner still drains it
+    if (!notification) { // fenced: defer, so the worker does not spin and the owner still drains it
       recordDrainDeferred(ctx.paths, watermark);
       return { staged: 0, message_ids: [], deferred: 'takeover_fenced' };
     }
@@ -1222,7 +1226,7 @@ async function gateStop(client, ctx) {
   };
   const decision = await unlessSuperseded(endpoint, () => requestSessionStop(client, request, { backgroundWait, sessionId: ctx.identity.session_id, log: debugLog }), launchDeps(client, ctx));
   if (!decision) {
-    if (handoff) recordStopHandoffBestEffort(ctx, { decision: 'allow' }); // ac-x09n0: not this process's endpoint to idle
+    if (handoff) recordStopHandoffBestEffort(ctx, { decision: 'allow' }); // Not this process's endpoint to idle
     return { endpoint_id: endpoint.endpoint_id, state: 'takeover_pending', gate: 'takeover-fenced' };
   }
   if (ctx.waitMode === 'explicit') setPendingReplyGuard(ctx, endpoint, decision);
@@ -1604,7 +1608,7 @@ function runBackgroundHookVerb(verb, options) {
   }
   const paths = workerPaths(sessionPaths(options.stateRoot, options.flags.background), options.flags.detachLane);
   const job = (jobPaths, needsAnotherPass, claim) => runDetachedWorker({ verb, paths: jobPaths, run: (stdin) => runResolvedHookVerb(verb, { ...options, stdin, jobPaths }), needsAnotherPass, ...(claim === undefined ? {} : { claim }) });
-  // ac-os0zc: a payload an earlier build left under the shared name runs first, once, as its own launch (it carries its identity).
+  // A payload an earlier build left under the shared name runs first, once, as its own launch (it carries its identity).
   const legacy = paths.lane && legacyPending(paths, verb) ? job(legacyPaths(paths), () => false, null).catch(() => null) : Promise.resolve();
   return legacy.then(() => job(paths, DETACHED_PASS_NEEDED[verb]));
 }
@@ -1756,7 +1760,7 @@ async function runResolvedHookVerb(verb, { stateRoot, flags = {}, env = process.
   try {
     ctx.identity = (flags.background && payload?.[DETACHED_IDENTITY]) || resolveIdentity({ payload: hookPayload, env, flags, credentials, sessionId, runtime, verb, copilotRecord: copilotRuntime });
     if (flags.background && !payload?.[DETACHED_IDENTITY]) Object.assign(ctx, workerLaunch(ctx.identity, payload));
-    ctx.paths = flags.background ? jobPaths : launchPaths(ctx.paths, ctx.identity.launch_token); // ac-os0zc: a worker reads and acks the prompt record of the files it runs from (a lane, or the shared names)
+    ctx.paths = flags.background ? jobPaths : launchPaths(ctx.paths, ctx.identity.launch_token); // A worker reads and acks the prompt record of the files it runs from (a lane, or the shared names)
 
     if (verb === 'stop' && !isCopilot && !flags.background) {
       const local = localStopExit(ctx, { readCache, log: debugLog, stateRoot, runtime, payload, recordHandoff: (fields) => recordStopHandoffBestEffort(ctx, fields) });

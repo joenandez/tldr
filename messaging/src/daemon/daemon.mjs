@@ -3,6 +3,7 @@
 // §2, §3; the state ownership contract "State root layout".
 
 import fs from 'node:fs';
+import path from 'node:path';
 import { DAEMON_DRAIN_DEADLINE_MS, DAEMON_EXIT_MARGIN_MS } from '../protocol/daemon_stop_policy.mjs';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 
@@ -21,7 +22,7 @@ import { startResumer, resolveResumerSettings } from './resumer.mjs';
 import { startListenerReconciler } from './listener_reconciler.mjs';
 import { startListenerWatchdog } from './listener_watchdog.mjs';
 import { resolveResumeStaleAfterMs } from './ops/message_shared.mjs';
-import { registerUserRouteSignal } from '../protocol/user_route_signal.mjs';
+import { registerUserRouteSignal, signalUserRouteDelivery } from '../protocol/user_route_signal.mjs';
 
 const LOG_LEVELS = { error: 0, warn: 1, info: 2, debug: 3 };
 
@@ -66,9 +67,9 @@ export async function startDaemon({
   // test/conformance/helpers/daemon_process.mjs constructs its daemon with
   // `withResumer: false`.
   withResumer = true,
-  // How long stop() waits for in-flight reconcile passes (ac-498gc); tests pass a short one.
+  // How long stop() waits for in-flight reconcile passes; tests pass a short one.
   drainDeadlineMs = DAEMON_DRAIN_DEADLINE_MS,
-  // Idle WAL checkpoint timing ({ idleMs, tickMs }); tests pass short ones (acad-104).
+  // Idle WAL checkpoint timing ({ idleMs, tickMs }); tests pass short ones.
   idleCheckpoint = {},
 } = {}) {
   const paths = ensureStateRoot(stateRoot);
@@ -132,6 +133,20 @@ export async function startDaemon({
     const opTable = buildOpTable();
     handle = createServer({ opTable, context, logger });
     await handle.listen(paths.socket);
+    signalUserRouteDelivery(db); // deliveries committed before a restart wait for no lane's fallback
+    // Also listen on tmpfs, which a lazy restore never serves; clients prefer it
+    // (protocol/socket_connect.mjs). Without it the legacy socket alone still serves every client.
+    let runtimeSocket = null;
+    if (paths.runtimeSocket) {
+      try {
+        fs.mkdirSync(path.dirname(paths.runtimeSocket), { recursive: true, mode: 0o700 });
+        await handle.listen(paths.runtimeSocket);
+        runtimeSocket = paths.runtimeSocket;
+        logger.info({ event: 'runtime_socket_bound', params: { path: runtimeSocket }, status: 'ok' });
+      } catch (err) {
+        logger.warn({ event: 'runtime_socket_unavailable', params: { path: paths.runtimeSocket }, result: { code: err.code, error: err.message }, status: 'legacy_only' });
+      }
+    }
 
     // The resume tick (src/daemon/resumer.mjs): the daemon's own pass over
     // the durable resume-request queue, and the only place Tightbeam
@@ -180,10 +195,10 @@ export async function startDaemon({
         const startedAt = Date.now();
         clearInterval(loopLagTimer);
         loopDelay.disable();
-        // ac-498gc: a reconcile pass ran p90 54 s, max 93 s under load, and stop() used to wait for
+        // A reconcile pass ran p90 54 s, max 93 s under load, and stop() used to wait for
         // it with no bound, past launchd's kill. Past the drain deadline the pass is abandoned: it
-        // is re-runnable work the next daemon redoes. The database stays open under it (ac-srg29:
-        // no teardown under a pass); the process exit right after this stop ends both.
+        // is re-runnable work the next daemon redoes. The database stays open under it
+        // (no teardown under a pass); the process exit right after this stop ends both.
         let deadline;
         const drained = await Promise.race([
           listenerReconciler.stop().then(() => true),
@@ -195,10 +210,12 @@ export async function startDaemon({
         }
         resumer.stop();
         await handle.close();
-        try {
-          fs.unlinkSync(paths.socket);
-        } catch (err) {
-          if (err.code !== 'ENOENT') logger.warn({ event: 'socket_unlink_failed', message: err.message });
+        for (const socketPath of [paths.socket, runtimeSocket].filter(Boolean)) {
+          try {
+            fs.unlinkSync(socketPath);
+          } catch (err) {
+            if (err.code !== 'ENOENT') logger.warn({ event: 'socket_unlink_failed', params: { path: socketPath }, message: err.message });
+          }
         }
         if (drained) db.close();
         lock.release();
@@ -208,7 +225,7 @@ export async function startDaemon({
       return stopping;
     };
 
-    return { stateRoot, paths, context, logger, resumer, listenerReconciler, stop };
+    return { stateRoot, paths, runtimeSocket, context, logger, resumer, listenerReconciler, stop };
   } catch (err) {
     // Startup failed after the lock was acquired: release everything we
     // opened so a retry (or the caller's own cleanup) is not blocked by a
@@ -234,7 +251,7 @@ export async function startDaemon({
 /**
  * Wires SIGINT/SIGTERM to a graceful stop() + process.exit(0), and logs an
  * uncaughtException / unhandledRejection as a lifecycle error before
- * re-throwing. Also starts the listener watchdog (acad-102): a daemon whose
+ * re-throwing. Also starts the listener watchdog: a daemon whose
  * own socket stopped answering while its event loop is healthy stops the
  * same way and exits 1, so systemd (Restart=always) starts a fresh one; on
  * macOS the next client's ensureDaemon does. Kept separate from startDaemon
@@ -255,7 +272,8 @@ export function attachProcessLifecycle(daemon, { exit = process.exit, listener =
       });
   };
   const watchdog = startListenerWatchdog({
-    socketPath: daemon.paths.socket,
+    // The socket clients use: a deaf legacy socket beside a live runtime one is not a dead daemon.
+    socketPath: daemon.runtimeSocket ?? daemon.paths.socket,
     logger: daemon.logger,
     ...listener,
     onDead: () => {

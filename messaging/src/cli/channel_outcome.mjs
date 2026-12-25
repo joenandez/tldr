@@ -1,4 +1,4 @@
-// Channel delivery outcome for the CLI. ac-jfv.55: a failed copy with a reason was skipped by
+// Channel delivery outcome for the CLI. A failed copy with a reason was skipped by
 // policy (another channel carries the message), so it reads as skipped, never as a failure.
 export const channelStates = (deliveries) =>
   deliveries

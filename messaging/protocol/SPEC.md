@@ -202,7 +202,7 @@ capability is listed. Version 1.1 lists:
 `resume.assert-active.v1`, `resume.copilot-wake.v1`, `messaging.sender-cwd`,
 `messaging.operator.v1`, `messaging.request-action-id.v1`,
 `delivery.claim-effect.v1`, `messaging.cross-host.v1`,
-`conversation.events.v1`.
+`conversation.events.v1`, `messaging.operator-status-batch.v1`.
 
 The messaging core described in this document needs `messaging.v1`,
 `obligations.v1`, `delivery.v1` and `messaging.events.v1`. The others describe
@@ -460,20 +460,20 @@ host that has not answered within 20 seconds counts as disconnected.
 
 `t` names the frame. C is the connector, R is the relay.
 
-| Dir    | Frame                                                                     | Notes                                                                                             |
-| ------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| R to C | `{ t: "challenge", nonce }`                                               | 32 to 128 lowercase hex                                                                           |
-| C to R | `{ t: "hello", v: 1, host_id, sig }`                                      | `sig` is the base64 Ed25519 signature over the UTF-8 text `tldr-relay-hello\n<host_id>\n<nonce>`  |
-| R to C | `{ t: "welcome", host_id, label, peers, acked_seq, head_seq, conflict? }` | `peers` is `[{ host_id, label }]`; `conflict: true` tells the live socket a duplicate was refused |
-| R to C | `{ t: "error", code }` then close                                         | `auth_failed`, `revoked`, `duplicate_host`                                                        |
-| C to R | `{ t: "push", env }`                                                      | `env` is a relay envelope or a relay receipt                                                      |
-| R to C | `{ t: "accepted", id, seq, peer: { online, held } }`                      | `held` is `null` or a reason code. A repeated push gets the same `seq`                            |
-| R to C | `{ t: "rejected", id, code }`                                             | `code` is snake_case                                                                              |
-| C to R | `{ t: "pull", after_seq, limit }`                                         | `limit` 1 to 50                                                                                   |
-| R to C | `{ t: "mail", seq, env }`, repeated, then `{ t: "drained", head_seq }`    | `seq` starts at 1; sequence numbers are safe integers (at most 9007199254740991)                  |
-| C to R | `{ t: "ack", through_seq }`                                               | cumulative                                                                                        |
-| R to C | `{ t: "acked", through_seq }`                                             |                                                                                                   |
-| R to C | `{ t: "nudge", head_seq }`                                                | new mail for a connected host                                                                     |
+| Dir    | Frame                                                                     | Notes                                                                                                                                                                   |
+| ------ | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R to C | `{ t: "challenge", nonce }`                                               | 32 to 128 lowercase hex                                                                                                                                                 |
+| C to R | `{ t: "hello", v: 1, host_id, sig }`                                      | `sig` is the base64 Ed25519 signature over the UTF-8 text `tldr-relay-hello\n<host_id>\n<nonce>`                                                                        |
+| R to C | `{ t: "welcome", host_id, label, peers, acked_seq, head_seq, conflict? }` | `peers` is `[{ host_id, label }]`; `conflict: true` tells the live socket a duplicate was refused                                                                       |
+| R to C | `{ t: "error", code }` then close                                         | `auth_failed`, `revoked`, `duplicate_host` ; signed-issuer hosts only: `token_invalid`, `token_revoked` (connector waits for a new token file), `key_rotated` (exit 78) |
+| C to R | `{ t: "push", env }`                                                      | `env` is a relay envelope or a relay receipt                                                                                                                            |
+| R to C | `{ t: "accepted", id, seq, peer: { online, held } }`                      | `held` is `null` or a reason code. A repeated push gets the same `seq`                                                                                                  |
+| R to C | `{ t: "rejected", id, code }`                                             | `code` is snake_case                                                                                                                                                    |
+| C to R | `{ t: "pull", after_seq, limit }`                                         | `limit` 1 to 50                                                                                                                                                         |
+| R to C | `{ t: "mail", seq, env }`, repeated, then `{ t: "drained", head_seq }`    | `seq` starts at 1; sequence numbers are safe integers (at most 9007199254740991)                                                                                        |
+| C to R | `{ t: "ack", through_seq }`                                               | cumulative                                                                                                                                                              |
+| R to C | `{ t: "acked", through_seq }`                                             |                                                                                                                                                                         |
+| R to C | `{ t: "nudge", head_seq }`                                                | new mail for a connected host                                                                                                                                           |
 
 A second connection for a host id is refused with `duplicate_host` while the
 first still answers pings. If the first has been silent for 20 seconds, the

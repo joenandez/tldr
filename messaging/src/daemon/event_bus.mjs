@@ -68,6 +68,10 @@ export function createEventBus() {
       hostConnectionsByApp.delete(appId);
     },
 
+    hasInboxSubscriber(principalId) {
+      return (subscribersByPrincipal.get(principalId)?.size ?? 0) > 0;
+    },
+
     hasHost(appId) {
       return (hostConnectionsByApp.get(appId)?.size ?? 0) > 0;
     },

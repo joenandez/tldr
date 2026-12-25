@@ -1,4 +1,4 @@
-// Thread owners (ac-32qki PR 1): each side of a thread is owned by one session.
+// Thread owners: each side of a thread is owned by one session.
 // conversations.starter_owner_endpoint_id is the side that sent the first message,
 // target_owner_endpoint_id the other; NULL is a user side and every pre-existing thread.
 // Owners are written at thread start and when the thread is passed. A tldr restart writes nothing:
@@ -7,7 +7,7 @@
 // SELECTION RULE (the one place it is written). The holder-side owner is, among ALL open roots of
 // the thread, the open accepted custodian with the greatest delegation depth (attempt 1, its
 // delegation 2, a nested delegation 3, ...). Ties go to the latest start: the obligation's creation
-// (a reply, switch, transfer or retry makes a new attempt; an offer makes a delegation). When no
+// (a reply, switch, transfer or retry makes a new attempt; an offer makes a delegation; a runtime switch moves custody in place and keeps it). When no
 // open custodian remains the owner is the custodian of the latest attempt of the most recently
 // opened root (a delegate's end passes the side back to its delegator's lineage). Any change to an
 // obligation's status or custodian marks the conversation (performance_indexes.mjs);

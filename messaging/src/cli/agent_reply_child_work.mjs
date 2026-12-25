@@ -1,9 +1,33 @@
-// `agent reply` on a user request with work still out with a delegate (ac-jfv.332): delegate --to, or
+// `agent reply` on a user request with work still out with a delegate: delegate --to, or
 // a request opened with --parent-work. The reply cannot be the result: before the ack it is the ack,
 // after it it is refused with the verbs that keep the request open. The delegate's report wakes the
 // holder to send the result.
 import { AgentCommandError } from "./agent_commands.mjs";
-import { ackPending } from "./agent_reply_flow.mjs";
+
+const ackOwed = (chain) =>
+  Boolean(chain.ack_due_at) &&
+  !chain.ack_accepted_at &&
+  Boolean(chain.ack_message_id);
+// An ack already on its way to the user is not sent again (521.14).
+export const ackPending = (chain) =>
+  chain.status !== "done" && !chain.ack_in_flight && ackOwed(chain);
+
+/**
+ * Whether this session acts on the chain as a delegate: it reports to the session that delegated the
+ * work and owes the user nothing. Holding the request itself too, only naming the delegation counts.
+ */
+export function holdsAsDelegate(chain, session, workId) {
+  const mine = (node) =>
+    node.status === "open" &&
+    node.custodian_endpoint_id === session.endpoint_id;
+  const holdsRequest = (chain.attempts ?? []).some(mine);
+  return (chain.delegations ?? []).some(
+    (node) => mine(node) && (!holdsRequest || node.obligation_id === workId),
+  );
+}
+
+export const owesUserAck = (chain, session, workId) =>
+  ackPending(chain) && !holdsAsDelegate(chain, session, workId);
 
 const hasOpenChildWork = (chain) =>
   (chain.delegations ?? []).some((node) => node.status === "open") ||
@@ -17,12 +41,19 @@ function refuseOverOpenDelegation(chain) {
   );
 }
 
-/** The reply run as the ack when child work is open and the ack is owed; null with no open child work. */
+/** A delegate's reply run as its report; the reply run as the ack when child work is open and the ack is owed; else null. */
 export async function replyOverOpenChildWork(
   { runOnce, client, session },
   command,
   chain,
 ) {
+  if (holdsAsDelegate(chain, session, chain.root_obligation_id))
+    return runOnce(client, session, {
+      ...command,
+      command: "update",
+      workId: chain.root_obligation_id,
+      keyAs: command,
+    });
   if (!hasOpenChildWork(chain)) return null;
   if (!ackPending(chain)) refuseOverOpenDelegation(chain);
   return runOnce(client, session, {

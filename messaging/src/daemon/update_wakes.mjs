@@ -58,7 +58,7 @@ function subtreeIds(db, nodeId) {
     .map((row) => row.id);
 }
 
-// A user request (ac-9akau) keeps its park or eta wake across an update that names none: a quiet
+// A user request keeps its park or eta wake across an update that names none: a quiet
 // status is not a report to the user. An ask waits on the user and leaves no wake.
 const pendingAtWake = (db, attemptId) =>
   db
@@ -67,7 +67,7 @@ const pendingAtWake = (db, attemptId) =>
     )
     .get(attemptId)?.wake_at ?? null;
 
-// A quiet status (ac-9akau) tells the user nothing, so it is not a report: a fired wake keeps its
+// A quiet status tells the user nothing, so it is not a report: a fired wake keeps its
 // 1 h check. Only an update that sets its own wake replaces it.
 const keepsFiredWake = (effect, quiet) => quiet && !effect.wake_at;
 

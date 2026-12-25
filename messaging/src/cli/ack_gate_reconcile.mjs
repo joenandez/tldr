@@ -1,7 +1,7 @@
 // hnbc 1.9.1: the armed PreToolUse branch decides from local files only
 // (hook_ack_gate.mjs); this module hands the boundary's daemon work (the
 // drain) to the detached worker and tracks the drain's deferral. The daemon
-// op ack.gate.check is gone (ac-jfv.156), so nothing here reconciles armed ids
+// op ack.gate.check is gone, so nothing here reconciles armed ids
 // with the daemon: the local gate's caps and expiry bound an armed id.
 
 import fs from "node:fs";

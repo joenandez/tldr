@@ -1,4 +1,4 @@
-// ac-32qki PR 2: on an owned thread a session post is admitted only from the newest session of an
+// On an owned thread a session post is admitted only from the newest session of an
 // owner, as an offered session's accept or decline, or as work the sender holds; the rest is refused.
 import { TightbeamError } from "../../protocol/envelope.mjs";
 import { tightbeamCommandName } from "../../cli/package_context.mjs";
@@ -26,7 +26,7 @@ function holdsNamedWork(db, { conversationId, effect, requireCustody }) {
   }
 }
 
-// An operator superseded this thread's work into closed work the sender had asked for (acad-48 T3):
+// An operator superseded this thread's work into closed work the sender had asked for:
 // its plain follow-ups are the point of the link, so they are admitted here.
 const followsSupersededWork = (db, { conversationId, effect }) =>
   effect.type === "none" &&
@@ -41,7 +41,7 @@ const principalOf = (db, endpointId) =>
   db.prepare("SELECT principal_id FROM endpoints WHERE id = ?").get(endpointId)
     ?.principal_id;
 
-// ac-9akau: any session of an agent may post a plain follow-up (a `none` effect) in a thread where a
+// Any session of an agent may post a plain follow-up (a `none` effect) in a thread where a
 // user wrote to that agent, so it never forks a new thread. Work effects keep their custody check
 // (actsOnOwnWork), and agent-to-agent threads keep one writer per side.
 const userWroteHere = (db, conversationId) =>

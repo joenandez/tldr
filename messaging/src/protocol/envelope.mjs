@@ -72,6 +72,8 @@ export const MESSAGING_SUPERSEDE_V1 = 'messaging.supersede.v1';
 export const MESSAGING_OPERATOR_NUDGE_V1 = 'messaging.operator-nudge.v1';
 // `conversation.events.append` and `conversation.events.subscribe`: a per-conversation event stream pushed as `conversation.event` frames.
 export const CONVERSATION_EVENTS_V1 = 'conversation.events.v1';
+// `agent status --work a --work b --operator` reads many works in one process.
+export const MESSAGING_OPERATOR_STATUS_BATCH_V1 = 'messaging.operator-status-batch.v1';
 
 // Stable names for the narrow operations introduced by those capabilities.
 // Keeping them at the protocol boundary prevents adapters from rebuilding
@@ -114,6 +116,7 @@ export const BASELINE_CAPABILITIES = Object.freeze([
   MESSAGING_SUPERSEDE_V1,
   MESSAGING_OPERATOR_NUDGE_V1,
   CONVERSATION_EVENTS_V1,
+  MESSAGING_OPERATOR_STATUS_BATCH_V1,
 ]);
 
 export class TightbeamError extends Error {

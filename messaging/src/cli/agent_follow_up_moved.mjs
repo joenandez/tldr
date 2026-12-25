@@ -1,4 +1,4 @@
-// Superseded work (acad-48 T3): when the daemon's `owed_by` names a thread other than the one the caller
+// Superseded work: when the daemon's `owed_by` names a thread other than the one the caller
 // named, the debt moved to the open successor's holder and thread (thread.history follows the operator's
 // supersede chain), so the follow-up is committed there and says where the work moved from.
 

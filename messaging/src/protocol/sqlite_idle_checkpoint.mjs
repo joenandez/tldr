@@ -1,4 +1,4 @@
-// Idle WAL checkpoint for a long-lived node:sqlite database in WAL mode (acad-104).
+// Idle WAL checkpoint for a long-lived node:sqlite database in WAL mode.
 //
 // Why: a host that snapshots only files whose size or mtime changed (Boat cloud stop) can restore a
 // stale `-shm` (SQLite writes it through mmap, so its mtime may not move), and the next open reports

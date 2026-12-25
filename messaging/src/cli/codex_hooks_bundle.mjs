@@ -1,4 +1,4 @@
-// The frozen tldr-hooks Codex plugin (ac-8v19). Codex pins hook approval to a
+// The frozen tldr-hooks Codex plugin. Codex pins hook approval to a
 // fingerprint of the whole plugin folder, so tldr's hooks live in a folder that
 // holds only the hook wiring and is byte-identical across tldr builds. Hook
 // commands call the stable launcher ~/.local/bin/tldr-agents instead of the

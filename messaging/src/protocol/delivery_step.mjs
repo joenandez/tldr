@@ -54,7 +54,7 @@ export function deliveryStepFor(rows, { holderEndpointId = null } = {}) {
 
   const newestByRecipient = new Map();
   for (const row of ordered) newestByRecipient.set(recipientOf(row), row);
-  // A copy skipped by policy carries nothing: another channel delivered the message (ac-jfv.55).
+  // A copy skipped by policy carries nothing: another channel delivered the message.
   const live = [...newestByRecipient.values()].filter((row) => !row.replacement_delivery_id && !row.skipped);
   if (live.some((row) => row.state === 'failed')) return 'failed';
   if (live.some((row) => row.state === 'expired')) return 'timed_out';

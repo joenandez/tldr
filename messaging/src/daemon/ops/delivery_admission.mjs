@@ -9,13 +9,13 @@ import { notificationContext } from './notification_context.mjs';
 // Admission order: unread that still asks something first, then what asks
 // nothing (closedWorkNoticeSql: a request cancelled or an offer expired before
 // receipt, a notice of closed work), each oldest first. So a head whose work
-// closed without a receipt never holds the rest of the queue (ac-jfv.217).
+// closed without a receipt never holds the rest of the queue.
 
 /**
  * SQL predicate: unread delivery `earlier` is admitted before `later`.
  * Shaped so the closed-work test runs only on rows received before `later`
  * when `later` asks something (the common case); an endpoint with thousands
- * of unread rows must not pay it per row (ac-jfv.171 perf check).
+ * of unread rows must not pay it per row (perf check).
  */
 // closedWorkNoticeSql holds only for a typed notice or a message with an
 // open, offer or cancel effect; testing that first keeps plain rows cheap.

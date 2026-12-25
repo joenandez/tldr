@@ -1,4 +1,4 @@
-// A short JSON-RPC session with `codex app-server` (ac-8v19). Codex owns its config.toml: tldr asks
+// A short JSON-RPC session with `codex app-server`. Codex owns its config.toml: tldr asks
 // Codex to read and write it instead of parsing TOML itself.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";

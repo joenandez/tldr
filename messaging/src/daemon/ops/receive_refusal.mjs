@@ -1,4 +1,4 @@
-// What message.receive answers when no receipt path matched (ac-jfv.171).
+// What message.receive answers when no receipt path matched.
 // A bare "not granted" left agents asking the user to resend; each case an
 // agent can act on gets its own reason and words. All read-only.
 

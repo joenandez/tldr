@@ -1,4 +1,4 @@
-// F34 (moved from retirement_executor.mjs; ac-jfv.204 added the second look): an interactive idle row whose owner already exited goes back to dead.
+// F34 (moved from retirement_executor.mjs; a later change added the second look): an interactive idle row whose owner already exited goes back to dead.
 import { withTransaction } from "./db.mjs";
 import { confirmedLiveness } from "./owner_absence.mjs";
 import { ownerProcessTupleIssue } from "./owner_process_contract.mjs";
@@ -12,7 +12,7 @@ import { ownerProcessTupleIssue } from "./owner_process_contract.mjs";
 // again: routing only enqueues for an idle interactive session. Back to
 // `dead`, exactly where the exit left it, so the next message wakes it. Only
 // when the second look (owner_absence.mjs) confirms the owner gone: a marker
-// left by a false exit (ac-jfv.204) belongs to a live owner, and one snapshot
+// left by a false exit belongs to a live owner, and one snapshot
 // missing it proves nothing. A turn in progress (`busy`) is never touched, and neither is a headless
 // session (`non_interactive` idle is already resumable on its own branch).
 export const REVIVED_IDLE_ENDPOINTS = `

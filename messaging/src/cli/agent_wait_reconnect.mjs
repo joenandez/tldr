@@ -1,4 +1,4 @@
-// Keeps `agent wait` alive across a daemon restart (every tldr install restarts it, ac-jfv.333).
+// Keeps `agent wait` alive across a daemon restart (every tldr install restarts it).
 // The wait's link to the daemon is replaced in place; its actionId, journal and deadline carry on.
 import {
   BACKOFF_START_MS,

@@ -37,7 +37,7 @@ const unresumable = (endpoint) =>
  *
  * An exit of an endpoint with a bound provider session id retains custody:
  * `clean_exit_resumable_session`, or `abnormal_exit_resumable_session` for a
- * crash or kill (ac-4p2j0): the resumer relaunches a launch that died before
+ * crash or kill: the resumer relaunches a launch that died before
  * its brief, and holder_death.mjs resumes one that died after it.
  */
 export function decideSupervisedExit(

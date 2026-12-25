@@ -4,11 +4,9 @@ import {
   existsSync,
   cpSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   statSync,
-  unlinkSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { writeJsonAtomic, appendJsonLine } from "./durable_file_io.mjs";
@@ -243,18 +241,31 @@ function migrateLegacyWorkspaceConfig(scope) {
   copyPathIfMissing(join(legacyRoot, "jobs.json"), jobsPath(scope));
 }
 
+const SCOPE_META_FIELDS = ["scope_id", "scope_hash", "cwd", "storage_root"];
+
+// scope.json is identity, not liveness: write it only when missing or when a
+// structural field changes. It used to be rewritten (with a fresh updated_at)
+// on every runtime save and read, which flooded fseventsd.
 export function saveScopeMeta(scope) {
   ensureGlobalRuntimeDirs();
   mkdirSync(scopeRuntimeRoot(scope), { recursive: true });
   const path = scopeMetaPath(scope);
-  writeJsonAtomic(path, {
+  const next = {
     version: "1.0",
     scope_id: scope.scope_id,
     scope_hash: scopeHash(scope),
     cwd: scope.cwd,
     storage_root: scope.storage_root,
-    updated_at: new Date().toISOString(),
-  });
+  };
+  const current = readJsonIfExists(path, null);
+  if (
+    current?.version === next.version &&
+    SCOPE_META_FIELDS.every((field) => current[field] === next[field])
+  ) {
+    return false;
+  }
+  writeJsonAtomic(path, { ...next, updated_at: new Date().toISOString() });
+  return true;
 }
 
 export function ensureScopeRuntimeDirs(scope) {
@@ -473,8 +484,56 @@ export function saveJobs(scope, jobs, { durable = false } = {}) {
   }
 }
 
+export function dispatchIdleObservationsPath() {
+  return join(serviceRoot(), "dispatch-idle-observations.json");
+}
+
+// The daemon stamps every settled idle scope's "observed idle" liveness in one
+// file per tick, so runtime.json changes only on a transition.
+let idleObservationsCache = null;
+
+function loadObservations(path) {
+  let stat;
+  try {
+    stat = statSync(path);
+  } catch {
+    return null;
+  }
+  // Each atomic rewrite is a new inode, so ino catches same-mtime rewrites.
+  const key = `${path}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+  if (idleObservationsCache?.key !== key) {
+    idleObservationsCache = { key, value: readJsonIfExists(path, null) };
+  }
+  return idleObservationsCache.value;
+}
+
+// A stamp applies only while runtime.json still records that idle observation
+// from the same daemon process, and only when it is newer.
+function overlayDispatchIdleObservation(runtime, scopeId, path) {
+  if (
+    runtime?.last_dispatch_status !== "idle" ||
+    runtime.last_dispatch_observed_reason !== "idle"
+  ) {
+    return runtime;
+  }
+  const observations = loadObservations(path);
+  const observedAt = observations?.scopes?.[scopeId];
+  if (
+    typeof observedAt !== "string" ||
+    Number(observations.daemon_pid) !== Number(runtime.daemon_pid) ||
+    !(Date.parse(observedAt) > Date.parse(runtime.last_dispatch_observed_at))
+  ) {
+    return runtime;
+  }
+  return { ...runtime, last_dispatch_observed_at: observedAt };
+}
+
 export function loadRuntime(scope) {
-  return readJsonIfExists(runtimePath(scope), null);
+  return overlayDispatchIdleObservation(
+    readJsonIfExists(runtimePath(scope), null),
+    scope.scope_id,
+    dispatchIdleObservationsPath(),
+  );
 }
 
 export function saveRuntime(scope, runtime) {
@@ -482,8 +541,8 @@ export function saveRuntime(scope, runtime) {
   writeJsonAtomic(runtimePath(scope), runtime);
 }
 
+// Reads never create scope dirs or scope.json; saveActiveRuns does.
 export function loadActiveRuns(scope) {
-  ensureScopeRuntimeDirs(scope);
   return loadActiveRunsReadOnly(scope);
 }
 
@@ -604,65 +663,4 @@ export function loadScopesRegistry() {
 export function saveScopesRegistry(scopes) {
   ensureGlobalRuntimeDirs();
   writeJsonAtomic(scopesRegistryPath(), { version: "1.0", scopes });
-}
-
-export function pruneOldData(retainDays, dryRun = false) {
-  const cutoff = new Date(Date.now() - retainDays * 86400000);
-  const cutoffDate = cutoff.toISOString().slice(0, 10);
-  let eventsDeleted = 0;
-  let logFilesDeleted = 0;
-  let bytesFreed = 0;
-
-  const evDir = eventsRoot();
-  if (existsSync(evDir)) {
-    for (const file of readdirSync(evDir)) {
-      if (!file.endsWith(".jsonl")) continue;
-      const fileDate = file.replace(".jsonl", "");
-      if (fileDate < cutoffDate) {
-        const fullPath = join(evDir, file);
-        try {
-          const stat = statSync(fullPath);
-          bytesFreed += stat.size;
-          if (!dryRun) unlinkSync(fullPath);
-          eventsDeleted++;
-        } catch {
-          /* file may have been removed concurrently */
-        }
-      }
-    }
-  }
-
-  const wsRoot = workspacesRoot();
-  if (existsSync(wsRoot)) {
-    for (const wsHash of readdirSync(wsRoot)) {
-      const logsBase = join(wsRoot, wsHash, "logs");
-      if (!existsSync(logsBase)) continue;
-      for (const jobDir of readdirSync(logsBase)) {
-        const jobLogsPath = join(logsBase, jobDir);
-        try {
-          for (const runFile of readdirSync(jobLogsPath)) {
-            const fullPath = join(jobLogsPath, runFile);
-            try {
-              const stat = statSync(fullPath);
-              if (stat.mtime < cutoff) {
-                bytesFreed += stat.size;
-                if (!dryRun) unlinkSync(fullPath);
-                logFilesDeleted++;
-              }
-            } catch {
-              /* skip inaccessible files */
-            }
-          }
-        } catch {
-          /* skip inaccessible dirs */
-        }
-      }
-    }
-  }
-
-  return {
-    events_deleted: eventsDeleted,
-    log_files_deleted: logFilesDeleted,
-    bytes_freed: bytesFreed,
-  };
 }

@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 // An old immutable install snapshot must not re-pin a Helm launchd service to
-// itself while another snapshot is the active install (ac-498gc). The active
+// itself while another snapshot is the active install. The active
 // install is the one record ~/.tldr-agents/active-runtime.json (runtime_root).
 const SNAPSHOT_RE =
   /^(.*[\\/]local-release[\\/]snapshots[\\/][^\\/]+)(?:[\\/]|$)/;
